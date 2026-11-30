@@ -1718,10 +1718,12 @@ int coli_cuda_block_elems(int fmt){
 }
 
 const ColiCudaChainOps *coli_cuda_chain_ops(void){
+    if(!coli_cuda_load()) return NULL;
     if(!g_cuda.available || !g_cuda.chain_ops) return NULL;   /* older DLL: no chain, the per-matrix path */
     return g_cuda.chain_ops();
 }
 const CuTierOps *coli_cuda_tier_ops(void){
+    if(!coli_cuda_load()) return NULL;
     if(!g_cuda.available || !g_cuda.tier_ops) return NULL;   /* older DLL: no CUDA tier, the experts on the CPU */
     return g_cuda.tier_ops();
 }
