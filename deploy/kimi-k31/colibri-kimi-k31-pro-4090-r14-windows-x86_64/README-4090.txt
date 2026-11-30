@@ -15,7 +15,9 @@ Unzip anywhere (e.g. C:\colibri) and start one model at a time:
                            with every model file on both drives, prompts and decode 6% sooner, and each start
                            copies to C: what it lacks of D:'s files (README-KIMI-K31-PRO-4090.md, release r12);
                            reasoning_effort low, medium, high or max (the default) reaches the model, and Kimi Code
-                           offers the levels (README-KIMI-K31-PRO-4090.md, release r13)
+                           offers the levels (README-KIMI-K31-PRO-4090.md, release r13);
+                          the CUDA loader initializes its chain/tier tables before use, and Kimi tool arguments
+                          keep trailing data (release r14)
   START-MIMO.cmd           MiMo-V2.6-Pro-MOPD (tools\start_mimo_cuda_4090.ps1)  README-MIMO-4090.md
   START-MIMO-HERETIC.cmd   MiMo-V2.6-Pro-MOPD-heretic (the same launcher, -Model heretic)
 

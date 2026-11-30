@@ -9,9 +9,10 @@ row attends only the 2,048 earlier rows its layer's indexer scores highest. Ever
 format) is K3's. Sources: the model card and TokenSpeed's implementation,
 [lightseekorg/tokenspeed#3015](https://github.com/lightseekorg/tokenspeed/pull/3015).
 
-**This install carries the K3.1 engine**, release kimi-k31-pro-4090-r13: `kimi_k3.exe` and
-`coli_cuda_k3.dll` here were built on the RTX 4090 machine and checked there on the model
-itself (BUILD-INFO-K31.txt: the commit, the toolchain, the checks). Release kimi-k3-4090-r1's
+**This install carries the K3.1 engine**, release kimi-k31-pro-4090-r14: `kimi_k3.exe` and
+`coli_cuda_k3.dll` come from the RTX 4090 machine; BUILD-INFO-K31.txt records the commit,
+toolchain and checks. Earlier pairs were checked on the model itself; r14's real-model smoke
+test is included but was not run during this build. Release kimi-k3-4090-r1's
 `kimi_k3.exe` does not read `dsa_config`: it would run every MLA layer dense, which is K3.1's
 attention up to 2,048 positions and another one past them, and `START-KIMI-K31-PRO.cmd`
 refuses such a `kimi_k3.exe`. `..\build-windows.ps1` builds the pair again from a checkout
@@ -281,6 +282,20 @@ What release r13 adds (2026-11-23):
   level changes is read again from its start (Kimi Code says so too), and a conversation from
   before this release is read again once. Only `openai_server.py` changed; how it works:
   `docs/kimi_k3.md`, "Chat, API, and Web".
+
+What release r14 adds (2026-11-30):
+
+- **The CUDA loader initializes its chain and expert-tier tables before use.** An early caller no longer
+  caches a false "no chain" result before the DLL has been asked to initialize. `coli_cuda_chain_ops()` and
+  `coli_cuda_tier_ops()` now load the backend first; older DLLs keep the per-matrix fallback.
+- **Kimi tool arguments keep trailing data.** The argument parser accepts only whitespace after the closing
+  JSON object. If any other trailing bytes are present, the complete original argument string is preserved
+  through the JSON fallback instead of silently accepting the object and dropping its tail.
+- **Checks:** two Kimi argument tests and three loader tests with a stub DLL passed. The real-checkpoint
+  smoke test is included as `tools\check_kimi_k31_real.py`; it starts `START-KIMI-K31-PRO.cmd` on a separate
+  port, checks a plain answer and a tool call with trailing argument data, writes `server.log` and
+  `summary.json`, and stops only its own process tree. It was prepared for a later manual run and was not run
+  during this build.
 
 ---
 
