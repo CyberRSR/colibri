@@ -122,6 +122,7 @@
 #include "hybrid_split.h"                    /* KV prefix reuse (shared) */
 #include "serve_codec.h"
 #include "serve_budget.h"
+#include "argmax_first.h"   /* serve_sample's greedy pick */
 #ifdef COLI_SEGMENT_ADAPTER
 #include "segment_runtime.h"
 #include "segment_adapters.h"
@@ -2247,7 +2248,7 @@ static void k3_vk_tier_start(Model *m){
                     expert_read(m,pl[i],pe[i],&tmp);
                     VktExpertSrc src=k3_vk_src(m,tmp.buf);
                     vkt_put(pl[i],pe[i],&src);
-                    free(tmp.base);
+                    compat_aligned_free(tmp.base);   /* expert_read's posix_memalign: _aligned_malloc on Windows (compat.h), never free() (#2311) */
                 }
                 vkt_put_done();
                 fprintf(stderr,"[VK] tier kimi_k3: warm start, %d experts from the history in %.1fs\n",n,now_s()-t0);
@@ -2858,8 +2859,13 @@ static float *k3_step_rows(Model *m, const K3Row *rows, const int *ids, int S){
     return logits;
 }
 
+#include "coli_kv_plan.h"   /* the KV cache for the whole context at once (COLI_KV_PLAN) */
 static void kv_alloc(Model *m, int max_t){
     Cfg *c=&m->c;
+    {   /* planned (coli_kv_plan.h): the whole context (K3_MAXT) at the first, where the RAM holds it */
+        int top=getenv("K3_MAXT")?atoi(getenv("K3_MAXT")):8192;
+        if(max_t<top && coli_kv_plan_host((double)top*c->n_layers*(c->kv_lora+c->qk_rope)*4.0,compat_mem_available_gb()*1e9)) max_t=top;
+    }
     /* Serve calls this once per request, and it used to calloc Lc/Rc over the
      * old pointers without freeing them: n_layers x max_t x (kv_lora +
      * qk_rope) floats leaked every turn, hundreds of MB over a conversation on
@@ -2916,7 +2922,7 @@ static int sample_prob_desc(const void *a,const void *b){
     return d>0?1:d<0?-1:0;
 }
 static int sample_tok(const float *lo, int V, float temp, float top_p){
-    if(temp<=0.f){ int b=0; for(int i=1;i<V;i++) if(lo[i]>lo[b]) b=i; return b; }
+    if(temp<=0.f) return argmax_first(lo, V);
     SampleProb *rank=malloc((size_t)V*sizeof(SampleProb)); float mx=lo[0];
     if(!rank){ fprintf(stderr,"OOM sampling\n"); exit(1); }
     for(int i=1;i<V;i++) if(lo[i]>mx) mx=lo[i];
@@ -4364,13 +4370,13 @@ static void kimi_segment_model_destroy(KimiSegmentEngine *engine) {
         if (model->ecache) {
             LCache *cache = &model->ecache[layer];
             for (int slot = 0; slot < cache->cap; slot++)
-                free(cache->s[slot].base);
+                compat_aligned_free(cache->s[slot].base);   /* expert_read's posix_memalign */
             free(cache->slot_by_expert); free(cache->s);
         }
     }
     for (size_t slot = 0; slot < sizeof(model->ws) / sizeof(model->ws[0]);
          slot++)
-        free(model->ws[slot].base);
+        compat_aligned_free(model->ws[slot].base);
     free(model->final_norm); free(model->out_sw);
     w_release_host(&model->lm_head);
     free(model->kstate); free(model->cwq); free(model->cwk); free(model->cwv);
