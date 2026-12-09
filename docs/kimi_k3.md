@@ -84,7 +84,8 @@ synchronous handle are serialized (the four loader threads this replaced read on
 expert of a layer's shard at a time there). With the checkpoint cut over two
 drives every layer's reads go to both at once: on the RTX 4090 machine
 (docs/kimi_k3-4090.md) 17.5 MB reads at three readers give 10.3 GB/s on `C:`
-and 6.6 on `D:` together, 16.9 GB/s.
+and 6.6 on `D:` together, 16.9 GB/s. The same per-device queues support three or
+four physical drives (up to eight); a RAID volume counts as one device.
 
 **Next-layer prefetch** (`K3_PREFETCH`, default on in decode steps of up to
 `K3_PREFETCH_ROWS`, 4, rows): after a step's attention in layer i, layer i+1's
@@ -119,6 +120,60 @@ drops the low-weight tail of the top-16 (renormalized; quality-gate any
 setting with a `K3_LOGITS` A/B first). Note that K3's router was trained with Quantile Balancing (deliberately
 flat expert usage), so LRU hit rates are structurally lower than on models
 with skewed routing — expect the expert tier to be bandwidth-bound.
+
+## Three or four drives
+
+`tools/k3_download.py` splits **every MoE layer** between up to eight physical
+drives. Pass one `--drive FOLDER=WEIGHT` per drive; weights are relative read
+speeds, not percentages, and may be omitted for equal shares. The first folder is
+the primary model directory and holds config, tokenizer, embeddings and the head.
+Each expert remains contiguous and unchanged; only its containing shard is split
+at expert boundaries.
+
+For Kimi K3.1 Pro, the PowerShell wrapper accepts optional third and fourth
+folders. This example uses equal shares; replace them with measured relative
+speeds when the drives differ:
+
+```powershell
+.\c\tools\download_kimi_k31_pro_4090.ps1 -DryRun `
+  -ModelDir 'C:\AI\Kimi-K3.1-Pro' -ModelWeight 1 `
+  -ShardDir 'D:\AI\Kimi-K3.1-Pro' -ShardWeight 1 `
+  -ShardDir3 'E:\AI\Kimi-K3.1-Pro' -ShardWeight3 1 `
+  -ShardDir4 'F:\AI\Kimi-K3.1-Pro' -ShardWeight4 1
+```
+
+Remove `-DryRun` to download, and rerun the same command after an interruption.
+For three drives, omit `ShardDir4`. `-Verify` checks the published bytes;
+`-Join` reconstructs the original shards. Existing weights must be joined before
+they can be split with this tool.
+
+Run the engine with the first folder as `COLI_MODEL` and **only the other
+folders** in `K3_DIRS`, separated by semicolons. Do not repeat the primary folder
+and do not append drive weights to `K3_DIRS`:
+
+```powershell
+$env:COLI_MODEL = 'C:\AI\Kimi-K3.1-Pro'
+$env:K3_DIRS = 'D:\AI\Kimi-K3.1-Pro;E:\AI\Kimi-K3.1-Pro;F:\AI\Kimi-K3.1-Pro'
+$env:K3_IO_PER_DRIVE = '2'
+python .\c\coli chat
+```
+
+The RTX 4090 launcher takes the same additional folders directly:
+
+```powershell
+.\START-KIMI-K31-PRO.cmd `
+  -ModelDir 'C:\AI\Kimi-K3.1-Pro' `
+  -ShardDir 'D:\AI\Kimi-K3.1-Pro;E:\AI\Kimi-K3.1-Pro;F:\AI\Kimi-K3.1-Pro' `
+  -NoMirror -NoFill
+```
+
+`-NoMirror -NoFill` is important for a split layout: mirroring is for additional
+whole copies, and fill would copy the other drives' parts back to the primary.
+Windows paths need no escaping inside PowerShell's single quotes. Use complete
+folder paths, not just drive roots; every folder must exist and contain its
+`.safetensors` parts. `K3_IO_PER_DRIVE=2` is the default for a split layout:
+three drives get six readers and four drives get eight. The startup line
+`[K3] expert readers: N on M device(s)` confirms the physical devices detected.
 
 ## Repacked container (`tools/k3_repack.py`)
 
@@ -217,7 +272,7 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 | `K3_DIRECT` | 1 | O_DIRECT expert reads (0 = buffered + WILLNEED) |
 | `K3_IDOT` | 1 | int8-activation expert matmuls (0 = exact-float kernel) |
 | `K3_PIPE` | 1 | expert reads on reader threads, beside the compute |
-| `K3_IO_PER_DRIVE` | 2; 3 with copies | readers per storage device the shards are on (3 when every expert file is whole on two drives, `K3_MIRROR`: a third reader slowed the cut layout's decode and sped up the copies') |
+| `K3_IO_PER_DRIVE` | 2; 3 with copies | readers per physical storage device (up to 8 devices; 3 when every expert file is whole on two drives, `K3_MIRROR`: a third reader slowed the cut layout's decode and sped up the copies') |
 | `K3_IO_THREADS` | — | that many readers on one queue instead (`K3_LOAD_THREADS`, the old loader's size, is read as this); 0 = reads on the caller |
 | `K3_LOAD_PARALLEL` | 4 prepared / 1 BF16 | the dense weights of this many layers read at once while the model loads: 4 where each matrix is one straight read (a repacked U8 or GGUF container), 1 where the load loop is busy quantizing a BF16 checkpoint on every core instead (the layers then go one after the other, each matrix over the whole team); `K3_MMAP=1` forces it |
 | `K3_DENSE_CACHE` | off | `1`: `<model dir>/k3_dense_cache.bin`, or a path. The quantized dense matrices written by the first start and read by the next ones instead of reading and quantizing a BF16 checkpoint (Kimi K3.1 Pro: 33.9 GB; the start 28 -> 9.7 s on the RTX 4090 machine). A matrix comes from the file only when its name, shape, bits and its source's place in the checkpoint are the record's and its bytes sum to what was written ([the start](#kimi-k31)) |

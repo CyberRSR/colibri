@@ -244,6 +244,25 @@ class DownloadTest(unittest.TestCase):
                 self.assertEqual(got, case["greedy_new_ids"], case_name)
         self.assert_published()
 
+    def test_four_drive_cut_engine_and_join(self):
+        drives = [self.a, self.b, Path(self.tmp.name) / "drive-c" / "k3",
+                  Path(self.tmp.name) / "drive-d" / "k3"]
+        self.assertEqual(self.run_tool(drives=[f"{d}=1" for d in drives]), 0)
+        for name, entry in self.layout()["files"].items():
+            if entry.get("parts"):
+                self.assertEqual([p["experts"] for p in entry["parts"]], [2, 2, 2, 2])
+        self.assertEqual(self.run_tool("--verify", drives=[f"{d}=1" for d in drives]), 0)
+        binary = engine_binary()
+        if binary:
+            ref = json.loads((self.fixture / "ref.json").read_text())
+            env = dict(ref["engine_env"], K3_DIRS=";".join(str(d) for d in drives[1:]))
+            for case_name, case in ref["cases"].items():
+                got = run_engine(binary, self.a, case["prompt_ids"], case["max_new_tokens"], env)
+                self.assertEqual(got, case["greedy_new_ids"], case_name)
+        self.assertEqual(self.run_tool("--join", drives=[f"{d}=1" for d in drives]), 0)
+        for name in self.shards:
+            self.assertEqual((self.a / name).read_bytes(), (self.src / name).read_bytes(), name)
+
     def test_rerun_fetches_nothing(self):
         self.assertEqual(self.run_tool(), 0)
         before = self.cdn_requests()

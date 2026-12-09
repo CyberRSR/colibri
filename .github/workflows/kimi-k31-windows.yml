@@ -14,7 +14,7 @@ name: Kimi K3.1 Pro install (Windows, RTX 4090)
 
 on:
   push:
-    branches: [claude/kimi-k31-dsa]
+    branches: [main]
     paths:
       - c/kimi_k3.c
       - c/Makefile
@@ -46,13 +46,13 @@ on:
         default: false
       tag:
         description: 'the release tag'
-        default: kimi-k31-pro-4090-r14
+        default: kimi-k31-pro-4090-r15
 
 permissions:
   contents: read
 
 env:
-  BUNDLE: colibri-kimi-k31-pro-4090-r14-windows-x86_64
+  BUNDLE: colibri-kimi-k31-pro-4090-r15-windows-x86_64
 
 jobs:
   build:
@@ -130,6 +130,7 @@ jobs:
           python tools/make_kimi_k3_tiny.py --output ./kimi_k31_tiny --force --dsa
           python tests/test_kimi_k3_tiny.py --binary ./kimi_k3.exe --fixture ./kimi_k3_tiny
           python tests/test_kimi_k31_dsa.py --binary ./kimi_k3.exe --fixture ./kimi_k31_tiny --k3-fixture ./kimi_k3_tiny
+          python -m unittest tests.test_k3_download
       - name: kimi_k3.exe for the target CPU
         shell: msys2 {0}
         run: |
@@ -146,6 +147,10 @@ jobs:
           mkdir -p dist
           cp -r "deploy/kimi-k31/$BUNDLE" dist/
           cp c/kimi_k3.exe c/coli_cuda_k3.dll "dist/$BUNDLE/"
+          cp c/tools/download_kimi_k31_pro_4090.ps1 c/tools/k3_download.py "dist/$BUNDLE/tools/"
+          cp c/tools/start_kimi_k31_pro_4090.ps1 "dist/$BUNDLE/tools/"
+          mkdir -p "dist/$BUNDLE/docs"
+          cp docs/kimi_k3.md "dist/$BUNDLE/docs/"
           cp deploy/kimi-k31/build-windows.ps1 deploy/kimi-k31/build-windows.cmd "dist/$BUNDLE/"
           {
             echo "Kimi K3.1 Pro's engine, built by GitHub Actions run $GITHUB_RUN_ID ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
@@ -153,7 +158,7 @@ jobs:
             echo "kimi_k3.exe: make kimi_k3.exe CUDA_DLL=1 VK=0 ARCH=$CPU on the msvcrt C runtime, which coli_cuda_k3.dll's exp_f and tanhf tables match ($(gcc --version | head -1))"
             echo "coli_cuda_k3.dll: c\\build_k3_cuda.bat, CUDA 12.8.1, CUDA_ARCH=$CUDA_ARCH"
             echo "coli_cuda.dll and the other engines: release kimi-k3-4090-r1's (unchanged by K3.1)"
-            echo "checks on the runner's CPU (x86-64-v3 build): test_k3_dsa, test_kimi_k3_tiny, test_kimi_k31_dsa"
+            echo "checks on the runner's CPU (x86-64-v3 build): test_k3_dsa, test_kimi_k3_tiny, test_kimi_k31_dsa, test_k3_download (including four drives)"
             echo "not run here (no GPU): tests\\test_k3_cuda_experts.exe --dsa; build-windows.ps1 runs it on the card"
             echo
             (cd "dist/$BUNDLE" && sha256sum kimi_k3.exe coli_cuda_k3.dll coli_cuda.dll)

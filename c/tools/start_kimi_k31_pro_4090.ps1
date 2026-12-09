@@ -2,10 +2,11 @@
 # K3.1 Pro is Kimi K3 post-trained, with a DSA lightning indexer on each of its 24 MLA layers
 # (dsa_config): past 2,048 positions a query row attends the 2,048 rows its layer's indexer
 # picks. kimi_k3.exe needs to be a build that reads dsa_config (checked below); the rest is K3's
-# profile. The checkpoint as tools/download_kimi_k31_pro_4090.ps1 lays it out: the model folder on C:
-# and every MoE layer's other part on D:, read by two readers per drive -- or every file on both
-# drives, each expert then read from both at once (-MirrorSplit; the engine copies to C: at every
-# start what it lacks of D:'s files, -NoFill). The largest
+# profile. The checkpoint as tools/download_kimi_k31_pro_4090.ps1 lays it out: the model folder and
+# every MoE layer's other parts on up to seven additional drives, read by two readers per drive --
+# or whole copies on two drives, each expert then read from both at once (-MirrorSplit; the engine
+# copies to the model folder at every start what it lacks, -NoFill). For three or four split folders
+# pass them all in -ShardDir and use -NoMirror -NoFill. The largest
 # dense matrices go to the GPU (K3_CUDA_DENSE), their host copies released for the
 # expert cache. A decode step's routed experts run on the CPU, which reads them in place;
 # a prompt step's go to the GPU too as they are read, with its other dense matrices
@@ -13,7 +14,8 @@
 param(
     # The engine's model folder (config, tokenizer, 61% of every layer's experts -- or all of them)
     [string]$ModelDir = 'C:\AI\Kimi-K3.1-Pro',
-    # The other drive's folders, ';'-separated (K3_DIRS); "" for a model in one folder
+    # Additional drives' folders, ';'-separated (K3_DIRS); "" for a model in one folder.
+    # For a split layout on 3-4 drives, list every additional folder and pass -NoMirror -NoFill
     [string]$ShardDir = 'D:\AI\Models\Kimi-K3.1-Pro',
     # The model name the API answers to
     [string]$ModelId = 'kimi-k3.1-pro',
