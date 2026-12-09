@@ -98,7 +98,9 @@ jobs:
           $url = "https://github.com/brechtsanders/winlibs_mingw/releases/download/$tag/$asset.7z"
           $archive = Join-Path $env:RUNNER_TEMP 'winlibs-msvcrt.7z'
           Invoke-WebRequest -Uri $url -OutFile $archive
-          $want = ((Invoke-WebRequest -Uri "$url.sha256").Content -split '\s+')[0].ToLower()
+          $checksum = (Invoke-WebRequest -Uri "$url.sha256").Content
+          if ($checksum -notmatch '(?i)\b[0-9a-f]{64}\b') { throw "no SHA-256 in $url.sha256" }
+          $want = $Matches[0].ToLower()
           $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLower()
           if ($want -ne $got) { throw "${asset}: sha256 $got, the release says $want" }
           $dst = $env:MINGW -replace '/', '\'
