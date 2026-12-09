@@ -53,6 +53,7 @@ permissions:
 
 env:
   BUNDLE: colibri-kimi-k31-pro-4090-r15-windows-x86_64
+  BASE_BUNDLE: colibri-kimi-k31-pro-4090-r14-windows-x86_64
 
 jobs:
   build:
@@ -148,7 +149,7 @@ jobs:
         run: |
           export PATH="$(cygpath -u "$MINGW")/bin:$PATH"
           mkdir -p dist
-          cp -r "deploy/kimi-k31/$BUNDLE" dist/
+          cp -r "deploy/kimi-k31/$BASE_BUNDLE" "dist/$BUNDLE"
           cp c/kimi_k3.exe c/coli_cuda_k3.dll "dist/$BUNDLE/"
           cp c/tools/download_kimi_k31_pro_4090.ps1 c/tools/k3_download.py "dist/$BUNDLE/tools/"
           cp c/tools/start_kimi_k31_pro_4090.ps1 "dist/$BUNDLE/tools/"
