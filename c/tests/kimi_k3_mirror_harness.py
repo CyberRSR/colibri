@@ -37,7 +37,7 @@ from pathlib import Path
 # a cache of 2 experts a layer (the tiny model has 8, of about 1.4 KB): the decode keeps reading
 ENV = {"COLI_TEMP": "0", "AUTOPIN": "0", "USAGE_SAVE": "0", "K3_MAXT": "4096", "K3_EXPERT_GB": "0.00002",
        "K3_LOGITS_DECODE": "1", "K3_CHUNK": "16", "K3_PIPE": "1", "K3_IO_PER_DRIVE": "2", "K3_PREFETCH": "1"}
-CLEAR = ("K3_DIRS", "K3_MIRROR", "K3_MIRROR_SPLIT", "K3_MIRROR_ANY", "K3_FILL", "K3_FILL_KEEP_GB", "K3_DIRECT",
+CLEAR = ("K3_DIRS", "K3_MIRROR", "K3_MIRROR_SPLIT", "K3_MIRROR_SPLITS", "K3_MIRROR_ANY", "K3_FILL", "K3_FILL_KEEP_GB", "K3_DIRECT",
          "K3_IO_DELAY_US", "K3_IO_THREADS", "K3_LOAD_THREADS", "K3_DRAFT", "K3_DRAFT_ORACLE")
 DTYPE_ORDER = ["BOOL", "U8", "I8", "F8_E5M2", "F8_E4M3", "I16", "U16", "F16", "BF16",
                "I32", "U32", "F32", "F64", "I64", "U64"]
@@ -126,13 +126,13 @@ def same(what, got, ref):
                              f"{len(ref[0])} bytes, the first difference at byte {n})\n{got[2][-2000:]}")
 
 
-def mirrored(what, err, want, of, full=True):
-    """want of `of` files with a copy; full: every expert file has one, so a decode step's reads are cut in two
-    (else every read of a file with a copy goes whole to the shorter queue)"""
+def mirrored(what, err, want, of, full=True, ndrives=2):
+    """want of `of` files with a copy; full: every expert file has one, so a decode step's reads are cut
+    (else every read of a file with a copy goes whole to the shorter queue); ndrives: the folders read from"""
     m = re.search(r"\[K3-MIRROR\] (\d+) of (\d+) shard files", err)
     if not m or (int(m.group(1)), int(m.group(2))) != (want, of):
         raise AssertionError(f"{what}: expected {want} of {of} shard files with a copy:\n{err[-2000:]}")
-    said = "cut in two" if full else "some files have no copy"
+    said = "cut into a piece per drive" if full else "some files have no copy"
     if said not in err:
         raise AssertionError(f"{what}: the readers' line does not say '{said}':\n{err[-2000:]}")
     # every device the decode read from, and its bytes
@@ -140,8 +140,8 @@ def mirrored(what, err, want, of, full=True):
     if not line:
         raise AssertionError(f"{what}: no '[K3] reads (the decode)' line:\n{err[-2000:]}")
     drives = re.findall(r"(\S+) ([\d.]+) GB in (\d+) reads", line.group(1))
-    if len(drives) != 2 or any(int(n) == 0 for _, _, n in drives):
-        raise AssertionError(f"{what}: the decode read from {drives}, not from both folders")
+    if len(drives) != ndrives or any(int(n) == 0 for _, _, n in drives):
+        raise AssertionError(f"{what}: the decode read from {drives}, not from {ndrives} folders")
     return drives
 
 
@@ -178,9 +178,26 @@ def check(binary, fixture, vocab, root):
 
     got = run(binary, a, ids, ngen, dict(two, K3_MIRROR="0"))
     same("K3_MIRROR=0", got, ref)
-    if "K3-MIRROR" in got[2] or "cut in two" in got[2]:
+    if "K3-MIRROR" in got[2] or "cut into a piece" in got[2]:
         raise AssertionError(f"K3_MIRROR=0 used a copy:\n{got[2][-1500:]}")
     print("ok K3_MIRROR=0: no copy used, the same logits and tokens")
+
+    # N-way: a third folder, every file whole on all three; the read cut into three pieces
+    c3 = root / "drive-c" / "k3"
+    copy_dir(a, c3)
+    three = {"K3_DIRS": f"{b};{c3}", "K3_MIRROR_ANY": "1"}
+    got = run(binary, a, ids, ngen, three)
+    same("every file on three", got, ref)
+    mirrored("every file on three", got[2], n, n, ndrives=3)
+    print(f"ok N-way, three folders equal: the same logits and tokens")
+    for what, extra in (("weighted shares", {"K3_MIRROR_SPLITS": "2;1;1"}),
+                        ("a slow third drive", {"K3_MIRROR_SPLITS": "1;1;0.25"}),
+                        ("whole reads by the shorter queue", {"K3_MIRROR_ROWS": "0"}),
+                        ("slow readers", {"K3_IO_DELAY_US": "3000", "K3_IO_PER_DRIVE": "1"})):
+        got = run(binary, a, ids, ngen, dict(three, **extra))
+        same(f"N-way, {what}", got, ref)
+        mirrored(f"N-way, {what}", got[2], n, n, ndrives=3)
+        print(f"ok N-way, {what}: the same logits and tokens")
 
     partial = root / "drive-b" / "partial"
     copy_dir(b, partial, skip={names[2]})

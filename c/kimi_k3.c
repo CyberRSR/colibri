@@ -66,10 +66,13 @@
  *                        the files have copies on another drive, K3_MIRROR)
  *   K3_IO_THREADS=N      that many readers on one queue instead (K3_LOAD_THREADS
  *                        alike); 0 = reads on the caller
- *   K3_MIRROR=0|1        a shard file whole in a K3_DIRS folder on another drive too (the
- *                        same size and header): each expert's read cut in two, a piece
- *                        from each drive at once (default 1; k3_mirror.h)
- *   K3_MIRROR_SPLIT=F    the model folder's share of such a read (default 0.6)
+ *   K3_MIRROR=0|1        a shard file whole in K3_DIRS folders on other drives too (the
+ *                        same size and header): each expert's read cut into a piece per
+ *                        drive, all of them at once (default 1; k3_mirror.h)
+ *   K3_MIRROR_SPLITS=W   the drives' shares of such a read, ';'-separated weights (the
+ *                        model folder, then each copy in K3_DIRS's order; default equal)
+ *   K3_MIRROR_SPLIT=F    with one copy, the model folder's share (default 0.6; overruled
+ *                        by K3_MIRROR_SPLITS)
  *   K3_MIRROR_ROWS=N     a step of more rows reads each expert whole, from the drive whose
  *                        queue is shorter (default 16: a prompt's; -1 every read cut)
  *   K3_FILL=0|1          at the start, copy to the model's folder every *.safetensors of
@@ -276,7 +279,8 @@ typedef struct { int eid; uint8_t *buf, *base; uint64_t used; int pinned;
                  _Atomic int state;   /* K3S_LOADING while a reader fills it (K3_PIPE), else K3S_READY */
                  int pref;            /* read ahead by the prefetcher, not asked for yet */
                  int qd; unsigned qp; /* a queued read: its drive and its place in that drive's queue */
-                 int qd2; unsigned qp2;  /* a read cut in two (K3_MIRROR): its second piece's drive and place */
+                 int qd2; unsigned qp2;  /* the second piece's drive and place (a read cut across the drives) */
+                 int qdx[ST_MAX_MIR-1]; unsigned qpx[ST_MAX_MIR-1]; /* the 3rd..5th pieces' (N-way mirror) */
                  int qparts, qalloc;  /* its pieces still to land; a reader making base for them (g_io.mx) */
                  int busy;           /* the MoE step being computed still needs it (k3_moe_waves) */
                  int li;              /* the layer it was read for */
@@ -3865,7 +3869,7 @@ static void cache_promote(Model *m,int li,Slot *dst,Slot *loaded){
  * descriptors went past them in the middle of a prompt (an open failed, and two readers that
  * called exit() at once waited for each other in k3_io_stop). Elsewhere a reader reads through
  * the engine's descriptors (pread runs concurrently on them) and has no table. */
-typedef struct { intptr_t h[2][2][ST_MAX_SHARDS]; } K3Own;   /* [rep][direct][file]: 0 not opened yet, -1 cannot be */
+typedef struct { intptr_t h[K3_MIRROR_MAX+1][2][ST_MAX_SHARDS]; } K3Own;   /* [rep][direct][file]: 0 not opened yet, -1 cannot be */
 #ifdef _WIN32
 static void k3_win_read(HANDLE h, void *buf, int64_t n, int64_t off, const char *what){
     HANDLE ev=CreateEventA(NULL,TRUE,FALSE,NULL);
@@ -3892,18 +3896,18 @@ static void k3_win_read(HANDLE h, void *buf, int64_t n, int64_t off, const char 
     CloseHandle(ev);
 }
 #endif
-/* n bytes at off of shard fi (rep 1: its copy on another drive) into buf, unbuffered (direct: buf,
- * off and n 4 KiB multiples) or not: through the reader's own handle (own, Windows), else the
- * engine's descriptor. A copy that cannot be opened gives way to the model folder's file, and a
- * missing unbuffered twin to the buffered one: the same bytes either way. */
+/* n bytes at off of shard fi (rep 1..K3_MIRROR_MAX: its r-th copy on another drive) into buf,
+ * unbuffered (direct: buf, off and n 4 KiB multiples) or not: through the reader's own handle
+ * (own, Windows), else the engine's descriptor. A copy that cannot be opened gives way to the
+ * model folder's file, and a missing unbuffered twin to the buffered one: the same bytes either way. */
 static void k3_io_pread(Model *m, K3Own *own, int fi, int rep, int direct, void *buf, int64_t n, int64_t off, const char *what){
     if(n<=0) return;
-    if(rep&&!g_k3_mpath[fi]) rep=0;
+    if(rep&&(rep>K3_MIRROR_MAX||!g_k3_mpath[rep-1][fi])) rep=0;
 #ifdef _WIN32
     if(own){
         intptr_t *h=&own->h[rep][direct][fi];
         if(!*h){
-            const char *path=rep?g_k3_mpath[fi]:m->S.paths[fi];
+            const char *path=rep?g_k3_mpath[rep-1][fi]:m->S.paths[fi];
             HANDLE w=CreateFileA(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,
                                  FILE_FLAG_OVERLAPPED|(direct?FILE_FLAG_NO_BUFFERING:0),NULL);
             *h=w==INVALID_HANDLE_VALUE?-1:(intptr_t)w;
@@ -3915,15 +3919,16 @@ static void k3_io_pread(Model *m, K3Own *own, int fi, int rep, int direct, void 
 #else
     (void)own;
 #endif
-    int fd=rep?(direct?m->S.mdfds[0][fi]:m->S.mfds[0][fi]):(direct?m->S.dfds[fi]:m->S.fds[fi]);
+    int fd=rep?(direct?m->S.mdfds[rep-1][fi]:m->S.mfds[rep-1][fi]):(direct?m->S.dfds[fi]:m->S.fds[fi]);
     if(fd<0&&rep){ k3_io_pread(m,NULL,fi,0,direct,buf,n,off,what); return; }
     if(fd<0&&direct) fd=m->S.fds[fi];
     st_pread_full(fd,buf,n,off,what);
 }
 /* The bytes of expert eid of layer li into slot s (s->buf: where they start). Called by
  * the readers with their handles, and on the caller's thread (own NULL). part 0: the whole
- * expert; 1 and 2: the first and the second piece of a read cut in two (K3_MIRROR), from the
- * model folder's file and from its copy -- s->buf is then k3_io_main's to set, when both landed. */
+ * expert from the model folder's file; part 100+r: the whole from its r-th copy. part 1..nway:
+ * the k-th piece of a read cut across the drives (K3_MIRROR), from the model folder's file (k=1)
+ * or its (k-1)-th copy -- s->buf is then k3_io_main's to set, when every piece landed. */
 static void expert_read_h0(Model *m, int li, int eid, Slot *s, K3Own *own, int part);
 static void expert_read_h(Model *m, int li, int eid, Slot *s, K3Own *own){
     expert_read_h0(m,li,eid,s,own,0);
@@ -3968,15 +3973,25 @@ static void expert_read_h0(Model *m, int li, int eid, Slot *s, K3Own *own, int p
     ERef *er=&m->eref[(int64_t)li*m->c.n_experts+eid];
     int64_t sizes[6]={m->e_w1p,m->e_w1s,m->e_w2p,m->e_w2s,m->e_w1p,m->e_w1s};
     if(er->fd[0]<0){ fprintf(stderr,"[K3] expert L%d E%d missing on disk\n",li,eid); exit(1); }
-    if(part){   /* a piece: [0, cut) of the window from the model folder's file, [cut, dlen) and the
-                 * tail from its copy (part 3: all of it from the copy); the same bytes at the same
-                 * places as the whole read's */
+    if(part>=100){   /* the whole window and tail from the (part-100)-th copy */
+        const int rep=part-100;
         int64_t a0, pad, dlen, want;
         k3_expert_window(m,er,&a0,&pad,&dlen,&want);
-        const int64_t cut=part==3?0:k3_mirror_cut(dlen), lo=part==1?0:cut, hi=part==1?cut:dlen;
-        const int rep=part!=1;
+        k3_io_pread(m,own,er->fi[0],rep,g_k3_direct?1:0,s->base,dlen,a0,"pread expert whole copy");
+        k3_io_pread(m,own,er->fi[0],rep,0,s->base+dlen,want-dlen,a0+dlen,"pread expert tail");
+        s->buf=s->base+pad; s->li=li;
+        return;
+    }
+    if(part){   /* the k-th piece: [cut(k-1), cut(k)) of the window from the model folder's file
+                 * (k=1) or its (k-1)-th copy; the last piece also reads the tail past it. The same
+                 * bytes at the same places as the whole read's */
+        int64_t a0, pad, dlen, want;
+        k3_expert_window(m,er,&a0,&pad,&dlen,&want);
+        const int k=part, last=(k>=g_k3_mnway);
+        const int64_t lo=k3_mirror_cut(dlen,k-1), hi=last?dlen:k3_mirror_cut(dlen,k);
+        const int rep=k-1;
         k3_io_pread(m,own,er->fi[0],rep,g_k3_direct?1:0,s->base+lo,hi-lo,a0+lo,"pread expert piece");
-        if(part!=1) k3_io_pread(m,own,er->fi[0],rep,0,s->base+dlen,want-dlen,a0+dlen,"pread expert tail");
+        if(last) k3_io_pread(m,own,er->fi[0],rep,0,s->base+dlen,want-dlen,a0+dlen,"pread expert tail");
         return;
     }
     s->li=li;
@@ -4120,21 +4135,21 @@ static VktExpertSrc k3_vk_src(const Model *m, int li, const uint8_t *b){
  * the same bytes, and a step adds its experts in the union's order as before. What
  * changes is when the bytes arrive and which experts stay cached.
  *
- * With the shard files whole on two drives (k3_mirror.h) a read is cut in two: its first
- * piece queued on the model folder's drive, its second on the copy's, at the same priority,
- * and the slot is K3S_READY when the second of them lands (qparts). */
+ * With the shard files whole on the drives (k3_mirror.h) a read is cut into a piece per drive:
+ * its first piece queued on the model folder's drive, each next on its copy's, at the same
+ * priority, and the slot is K3S_READY when the last of them lands (qparts). */
 #define LP_MAX 64
 #define K3_IOQ 4096
 #define K3_IO_DRIVES 8
-typedef struct { Slot *s; int li, eid, part; int64_t nb; } K3IoJob;   /* part: expert_read_h0's (0 whole, 1/2 a piece,
-                                                                       * 3 whole from the copy); nb: its bytes */
+typedef struct { Slot *s; int li, eid, part; int64_t nb; } K3IoJob;   /* part: expert_read_h0's (0 whole, 1..nway a piece,
+                                                                       * 100+r whole from the r-th copy); nb: its bytes */
 static struct {
     pthread_t th[64];
     int nth, started, quit, ndrive;
     pthread_mutex_t mx;
     pthread_cond_t job, done;
     int drive_of[ST_MAX_SHARDS];                  /* a shard's device: its queue pair */
-    int mdrive_of[ST_MAX_SHARDS];                 /* its copy's device (K3_MIRROR), -1: none */
+    int mdrive_of[K3_MIRROR_MAX][ST_MAX_SHARDS];  /* its r-th copy's device (K3_MIRROR), -1: none */
     K3IoJob q[K3_IO_DRIVES][2][K3_IOQ];           /* [drive][0: demands, 1: prefetches], rings head..tail */
     unsigned head[K3_IO_DRIVES][2], tail[K3_IO_DRIVES][2];
     unsigned long long finished;                  /* reads completed */
@@ -4196,7 +4211,7 @@ static void *k3_io_main(void *arg){
     }
     pthread_mutex_unlock(&g_io.mx);
 #ifdef _WIN32
-    for(int r=0;r<2;r++) for(int k=0;k<2;k++) for(int i=0;i<ST_MAX_SHARDS;i++)
+    for(int r=0;r<K3_MIRROR_MAX+1;r++) for(int k=0;k<2;k++) for(int i=0;i<ST_MAX_SHARDS;i++)
         if(own->h[r][k][i]&&own->h[r][k][i]!=-1) CloseHandle((HANDLE)own->h[r][k][i]);
 #endif
     free(own);
@@ -4230,7 +4245,7 @@ static void k3_io_start(Model *m){
         if(!m->L[li].sparse) continue;
         for(int e=0;e<m->c.n_experts;e++){
             const int fi=m->eref[(int64_t)li*m->c.n_experts+e].fi[0];
-            if(fi>=0&&(fi>=ST_MAX_SHARDS||!g_k3_mpath[fi])){ g_k3_mirror_full=0; break; }
+            if(fi>=0&&(fi>=ST_MAX_SHARDS||!g_k3_mnrep[fi])){ g_k3_mirror_full=0; break; }
         }
     }
     const char *pe=getenv("K3_IO_PER_DRIVE"), *te=getenv("K3_IO_THREADS");
@@ -4240,14 +4255,15 @@ static void k3_io_start(Model *m){
     if(g_k3_io_delay_us<0) g_k3_io_delay_us=0;
     long long dev[K3_IO_DRIVES];
     g_io.ndrive=0;
-    for(int i=0;i<2*ST_MAX_SHARDS;i++){   /* the shards' files, then their copies on other drives */
-        const int fi=i%ST_MAX_SHARDS, rep=i>=ST_MAX_SHARDS;
-        if(fi>=m->S.nfd){ if(rep) g_io.mdrive_of[fi]=-1; continue; }
-        const char *path=rep?g_k3_mpath[fi]:m->S.paths[fi];
-        if(!path){ g_io.mdrive_of[fi]=-1; continue; }
+    for(int i=0;i<(K3_MIRROR_MAX+1)*ST_MAX_SHARDS;i++){   /* the shards' files, then each copy on other drives */
+        const int fi=i%ST_MAX_SHARDS, rep=i/ST_MAX_SHARDS;   /* rep 0: the model folder's file; 1..: its copies */
+        if(fi>=m->S.nfd){ if(rep) g_io.mdrive_of[rep-1][fi]=-1; continue; }
+        const char *path=rep?g_k3_mpath[rep-1][fi]:m->S.paths[fi];
+        if(rep&&!g_k3_mnrep[fi]){ g_io.mdrive_of[rep-1][fi]=-1; continue; }
+        if(!path){ if(rep) g_io.mdrive_of[rep-1][fi]=-1; continue; }
         struct stat sb;
         long long id=stat(path,&sb)==0?(long long)sb.st_dev:-1;
-        if(rep&&id>=0&&k3m_any()) id+=1LL<<40;   /* tests: the copies' folder as a drive of its own */
+        if(rep&&id>=0&&k3m_any()) id+=(long long)rep<<40;   /* tests: each copy's folder a drive of its own */
         int k=0;
         while(k<g_io.ndrive&&dev[k]!=id) k++;
         if(k==g_io.ndrive){
@@ -4261,7 +4277,7 @@ static void k3_io_start(Model *m){
             }
             else k=0;
         }
-        if(rep) g_io.mdrive_of[fi]=k; else g_io.drive_of[fi]=k;
+        if(rep) g_io.mdrive_of[rep-1][fi]=k; else g_io.drive_of[fi]=k;
     }
     if(!g_io.ndrive){ g_io.ndrive=1; snprintf(g_io.dname[0],sizeof g_io.dname[0],"#0"); }
     int n=total>=0?total:per*g_io.ndrive;
@@ -4280,15 +4296,15 @@ static void k3_io_start(Model *m){
         g_io.nth++;
     }
     if(g_io.nth&&g_io.nth<g_io.ndrive){   /* too few to give each drive one: one shared queue */
-        for(int i=0;i<ST_MAX_SHARDS;i++){ g_io.drive_of[i]=0; if(g_io.mdrive_of[i]>0) g_io.mdrive_of[i]=0; }
+        for(int i=0;i<ST_MAX_SHARDS;i++){ g_io.drive_of[i]=0; for(int r=0;r<K3_MIRROR_MAX;r++) if(g_io.mdrive_of[r][i]>0) g_io.mdrive_of[r][i]=0; }
         g_io.ndrive=1;
     }
     atexit(k3_io_stop);
     int nm=0;
-    for(int i=0;i<m->S.nfd&&i<ST_MAX_SHARDS;i++) nm+=g_io.mdrive_of[i]>=0;
+    for(int i=0;i<m->S.nfd&&i<ST_MAX_SHARDS;i++) nm+=g_k3_mnrep[i]>0;
     fprintf(stderr,"[K3] expert readers: %d on %d device(s)%s\n",g_io.nth,g_io.ndrive,
             !(g_k3_mirror_on&&nm&&g_io.nth>1)?"":
-            g_k3_mirror_full?"; a read of a file with a copy on another drive is cut in two, a piece on each":
+            g_k3_mirror_full?"; a read of a file with copies is cut into a piece per drive":
             "; some files have no copy: a read of a file with one goes whole to the drive whose queue is shorter");
 }
 /* each drive's reads so far: what its readers read and the seconds their reads took (a snapshot,
@@ -4354,8 +4370,7 @@ static int k3_io_room(int d, int p, unsigned need){
 }
 /* Slot s gets expert eid of layer li: queued for a reader (K3S_LOADING until it is
  * complete), or read now when there is no reader. The caller owns s->eid. A shard file with
- * a copy on another drive (K3_MIRROR): two jobs, the read's first piece on the file's drive
- * and its second on the copy's. */
+ * copies on other drives (K3_MIRROR): a job per drive, the read's k-th piece on the k-th drive. */
 static void k3_io_submit(Model *m, Slot *s, int li, int eid, int prefetch){
     if(!g_io.started) k3_io_start(m);
     if(!g_io.nth){
@@ -4365,56 +4380,80 @@ static void k3_io_submit(Model *m, Slot *s, int li, int eid, int prefetch){
     }
     const ERef *er=&m->eref[(int64_t)li*m->c.n_experts+eid];
     int fi=er->fi[0];
-    int d=fi>=0?g_io.drive_of[fi]:0, p=prefetch?1:0;
-    int d2=g_k3_mirror_on&&fi>=0&&g_k3_mpath[fi]&&er->contig&&!m->gx&&g_io.nth>1?g_io.mdrive_of[fi]:-1;
-    int part=0;
-    int64_t nb=m->e_slot, nb2=0;
+    const int p=prefetch?1:0;
+    const int nrep=(g_k3_mirror_on&&fi>=0&&er->contig&&!m->gx&&g_io.nth>1)?g_k3_mnrep[fi]:0;
     const int whole=g_k3_io_whole||!g_k3_mirror_full;   /* a large step's read, or copies of some files only */
-    if(d2>=0&&!whole){   /* cut in two: the window's first piece here, the rest and the tail from the copy */
-        int64_t a0, pad, dlen, want;
-        k3_expert_window(m,er,&a0,&pad,&dlen,&want);
-        const int64_t cut=k3_mirror_cut(dlen);
-        part=1; nb=cut; nb2=dlen-cut+(want>dlen?want-dlen:0);
-    }
+    int nway=(nrep>0&&!whole)?nrep+1:1;                 /* a cut read's pieces: one per drive */
+    int drv[K3_MIRROR_MAX+1];                           /* each piece's device */
+    drv[0]=fi>=0?g_io.drive_of[fi]:0;
+    for(int r=0;r<nrep;r++) drv[r+1]=g_io.mdrive_of[r][fi];
+    int64_t a0=0, pad=0, dlen=0, want=0;
+    if(nway>1) k3_expert_window(m,er,&a0,&pad,&dlen,&want);
     atomic_store_explicit(&s->state,K3S_LOADING,memory_order_relaxed);
     pthread_mutex_lock(&g_io.mx);
-    if(d2>=0&&whole){   /* whole, from the drive whose queue is shorter for its share */
-        const double e=(double)m->e_slot;
-        if((g_io.qbytes[d2]+e)/(1.0-g_k3_msplit)<(g_io.qbytes[d]+e)/g_k3_msplit){ part=3; d=d2; }
-        d2=-1;
+    int part0=0;
+    if(nrep>0&&whole){   /* whole, from the drive whose queue is shorter for its share */
+        double best=-1; int bk=0;
+        for(int k=0;k<=nrep;k++){
+            const double share=g_k3_mfrac[k]>0?g_k3_mfrac[k]:1.0/(nrep+1);
+            const double v=(g_io.qbytes[drv[k]]+(double)m->e_slot)/share;
+            if(best<0||v<best){ best=v; bk=k; }
+        }
+        part0=100+bk;   /* the whole from copy bk (100: the model folder's file) */
+        nway=1;
+        const int d=drv[bk]; for(int k=0;k<=nrep;k++) drv[k]=d;   /* one job, on that drive */
     }
-    if(!k3_io_room(d,p,d2==d?2:1)||(d2>=0&&d2!=d&&!k3_io_room(d2,p,1))){
-        pthread_mutex_unlock(&g_io.mx);   /* exit's k3_io_stop takes it: held, the process hung there */
-        fprintf(stderr,"[K3] reader queue overflow\n"); exit(1);
+    /* the queue room: one job per piece */
+    for(int k=0;k<nway;k++){
+        const int need=1;
+        if(!k3_io_room(drv[k],p,need)){
+            pthread_mutex_unlock(&g_io.mx);   /* exit's k3_io_stop takes it: held, the process hung there */
+            fprintf(stderr,"[K3] reader queue overflow\n"); exit(1);
+        }
     }
-    s->qparts=d2>=0?2:1; s->qd2=d2;
-    s->qd=d; s->qp=g_io.tail[d][p];
-    g_io.q[d][p][g_io.tail[d][p]++%K3_IOQ]=(K3IoJob){s,li,eid,part,nb};
-    g_io.qbytes[d]+=(double)nb;
-    if(d2>=0){
-        s->qp2=g_io.tail[d2][p];
-        g_io.q[d2][p][g_io.tail[d2][p]++%K3_IOQ]=(K3IoJob){s,li,eid,2,nb2};
-        g_io.qbytes[d2]+=(double)nb2;
+    s->qparts=nway;
+    for(int k=0;k<nway;k++){
+        const int d=drv[k];
+        int part; int64_t nb;
+        if(part0>=100){ part=part0; nb=m->e_slot; }
+        else if(nway==1){ part=0; nb=m->e_slot; }
+        else {
+            part=k+1;
+            const int64_t lo=k3_mirror_cut(dlen,k), hi=(k+1>=nway)?dlen:k3_mirror_cut(dlen,k+1);
+            nb=hi-lo+((k+1>=nway&&want>dlen)?want-dlen:0);
+        }
+        const unsigned qp=g_io.tail[d][p];
+        g_io.q[d][p][g_io.tail[d][p]++%K3_IOQ]=(K3IoJob){s,li,eid,part,nb};
+        g_io.qbytes[d]+=(double)nb;
+        if(k==0){ s->qd=d; s->qp=qp; }
+        else if(k==1){ s->qd2=d; s->qp2=qp; }
+        else { s->qdx[k-2]=d; s->qpx[k-2]=qp; }
     }
     pthread_cond_broadcast(&g_io.job);
     pthread_mutex_unlock(&g_io.mx);
 }
-/* is s's prefetch still in its queue (no reader has taken it)? k 1: its second piece's. Under g_io.mx */
+/* the drive and place of s's k-th piece (0: the model folder's file's, 1: its first copy's, ...) */
+static void k3_io_piece(Slot *s, int k, int *d, unsigned *qp){
+    if(k==0){ *d=s->qd; *qp=s->qp; }
+    else if(k==1){ *d=s->qd2; *qp=s->qp2; }
+    else { *d=s->qdx[k-2]; *qp=s->qpx[k-2]; }
+}
+/* is s's prefetch's k-th piece still in its queue (no reader has taken it)? Under g_io.mx */
 static int k3_io_queued_k(Slot *s, int k){
-    const int d=k?s->qd2:s->qd;
-    const unsigned qp=k?s->qp2:s->qp;
+    int d; unsigned qp;
+    k3_io_piece(s,k,&d,&qp);
     if(d<0) return 0;
     const K3IoJob *j=&g_io.q[d][1][qp%K3_IOQ];
-    return qp-g_io.head[d][1]<g_io.tail[d][1]-g_io.head[d][1] && j->s==s && (j->part==2)==(k==1);
+    return qp-g_io.head[d][1]<g_io.tail[d][1]-g_io.head[d][1] && j->s==s && j->part==k+1;
 }
 /* A prefetch the step asks for, still queued: it moves to the demands (each piece still queued). */
 static void k3_io_promote(Slot *s){
     if(!g_io.nth) return;
     pthread_mutex_lock(&g_io.mx);
-    for(int k=0;k<2;k++){
+    for(int k=0;k<s->qparts;k++){
         if(!k3_io_queued_k(s,k)) continue;
-        const int d=k?s->qd2:s->qd;
-        const unsigned qp=k?s->qp2:s->qp;
+        int d; unsigned qp;
+        k3_io_piece(s,k,&d,&qp);
         if(g_io.tail[d][0]-g_io.head[d][0]>=K3_IOQ) continue;   /* demands full: it is read where it waits */
         g_io.q[d][0][g_io.tail[d][0]++%K3_IOQ]=g_io.q[d][1][qp%K3_IOQ];
         g_io.q[d][1][qp%K3_IOQ].s=NULL;
@@ -4424,16 +4463,20 @@ static void k3_io_promote(Slot *s){
 }
 /* A prefetch its layer's step did not ask for, still queued: it leaves the queue and its
  * slot is free (1). 0 when a reader holds it already (the read finishes, the slot goes
- * first) -- or one of its two pieces. Left queued it would be read before the next layer's
+ * first) -- or one of its pieces. Left queued it would be read before the next layer's
  * prefetches. */
 static int k3_io_cancel(Model *m, int li, Slot *s){
     if(!g_io.nth) return 0;
     pthread_mutex_lock(&g_io.mx);
-    int queued=k3_io_queued_k(s,0)&&(s->qd2<0||k3_io_queued_k(s,1));
+    int queued=1;
+    for(int k=0;k<s->qparts;k++) if(!k3_io_queued_k(s,k)){ queued=0; break; }
     if(queued){
-        K3IoJob *j=&g_io.q[s->qd][1][s->qp%K3_IOQ];
-        g_io.qbytes[s->qd]-=(double)j->nb; j->s=NULL;
-        if(s->qd2>=0){ j=&g_io.q[s->qd2][1][s->qp2%K3_IOQ]; g_io.qbytes[s->qd2]-=(double)j->nb; j->s=NULL; }
+        for(int k=0;k<s->qparts;k++){
+            int d; unsigned qp;
+            k3_io_piece(s,k,&d,&qp);
+            K3IoJob *j=&g_io.q[d][1][qp%K3_IOQ];
+            g_io.qbytes[d]-=(double)j->nb; j->s=NULL;
+        }
     }
     pthread_mutex_unlock(&g_io.mx);
     if(!queued) return 0;
@@ -4627,8 +4670,10 @@ static void k3_prefetch_pending(Model *m){
     pthread_mutex_lock(&g_io.mx);
     for(int d=0;d<g_io.ndrive;d++){
         if(!g_k3_mirror_on){ waiting+=g_io.tail[d][1]-g_io.head[d][1]; continue; }
-        for(unsigned k=g_io.head[d][1];k!=g_io.tail[d][1];k++)   /* a read cut in two counts once */
-            waiting+=g_io.q[d][1][k%K3_IOQ].part!=2||!g_io.q[d][1][k%K3_IOQ].s;
+        for(unsigned k=g_io.head[d][1];k!=g_io.tail[d][1];k++){   /* a read cut across the drives counts once */
+            const int pt=g_io.q[d][1][k%K3_IOQ].part;
+            waiting+=(pt<=1||pt>=100)||!g_io.q[d][1][k%K3_IOQ].s;
+        }
     }
     pthread_mutex_unlock(&g_io.mx);
     int room=m->ecache[li].cap/2;

@@ -28,20 +28,26 @@
 #include <sys/statvfs.h>
 #endif
 
-static int g_k3_mirror_on;                  /* copies registered: an expert's read is cut in two */
-static double g_k3_msplit = 0.6;            /* K3_MIRROR_SPLIT: the model folder's share of each read */
-static char *g_k3_mpath[ST_MAX_SHARDS];     /* shard fi's copy on another drive; NULL: none */
+static int g_k3_mirror_on;                  /* copies registered: an expert's read is cut across the drives */
+#define K3_MIRROR_MAX ST_MAX_MIR            /* the most copies of a shard beside the model folder's file */
+static int g_k3_mnrep[ST_MAX_SHARDS];       /* shard fi's copies on other drives (0..K3_MIRROR_MAX) */
+static char *g_k3_mpath[K3_MIRROR_MAX][ST_MAX_SHARDS]; /* its r-th copy's path; NULL: none */
+/* Each read of a file with copies is cut into g_k3_mnrep+1 pieces, one per drive, in proportion to
+ * g_k3_mfrac (K3_MIRROR_SPLITS, the weights; default equal). With one copy the first piece is
+ * K3_MIRROR_SPLIT of the bytes, as before. */
+static double g_k3_mfrac[K3_MIRROR_MAX+1];  /* the model folder's share, then each copy's; sums to 1 */
+static int g_k3_mnway = 1;                  /* the shares above: 1 + the most copies any shard has */
 /* A large step (more than K3_MIRROR_ROWS rows, 16: a prompt's) reads each expert whole, from the drive
- * whose queue is shorter for its speed: such a step keeps both drives busy whatever it does, and two
- * half-size reads take 3-4% longer than one (measured, a 3,759-token prompt). A small step's reads --
- * a decode step's and its drafts' -- are cut in two: its layer waits for the last of a few of them.
+ * whose queue is shorter for its speed: such a step keeps the drives busy whatever it does, and the
+ * pieces of a cut read take 3-4% longer than one (measured, a 3,759-token prompt). A small step's reads --
+ * a decode step's and its drafts' -- are cut across the drives: its layer waits for the last of a few of them.
  * K3_MIRROR_ROWS=-1: every read cut; 0: every read whole. moe_forward sets it for its step. */
 static int g_k3_mirror_rows = 16;
 static volatile int g_k3_io_whole;
 /* Every file a routed expert is read from has a copy (k3_io_start): only then is a small step's read cut
- * in two. With copies of some files only -- the cut layout after K3_FILL brought D:'s parts to C:, D:
- * still lacking C:'s -- the files without one keep all their reads on their drive, and cutting the others
- * 60/40 would pile 85% of a decode token's bytes on C: (61% in the cut layout); there every read of a file
+ * across the drives. With copies of some files only -- the cut layout after K3_FILL brought D:'s parts to
+ * C:, D: still lacking C:'s -- the files without one keep all their reads on their drive, and cutting the
+ * others would pile most of a decode token's bytes on the model folder's drive; there every read of a file
  * with a copy goes whole to the drive whose queue is shorter, which balances around them instead. */
 static int g_k3_mirror_full;
 /* K3_MIRROR_ANY=1 (tests, a machine with one drive): a folder on the model's own drive counts as
@@ -233,9 +239,10 @@ static void k3_fill(const char *snap){
     free(dirs);
 }
 
-/* After st_init_multi: every shard file of the model's folder whose copy is on another drive (a
- * K3_DIRS folder, the same size and header) gets that copy as replica 1 (st.h's mirror fds, for
- * the readers' pread elsewhere than Windows; the readers on Windows open their own handles). */
+/* After st_init_multi: every shard file of the model's folder whose copies are on other drives
+ * (K3_DIRS folders, the same size and header) gets up to K3_MIRROR_MAX of them as replicas
+ * (st.h's mirror fds, for the readers' pread elsewhere than Windows; the readers on Windows open
+ * their own handles). A read of such a file is then cut into a piece per drive (K3_MIRROR_SPLITS). */
 static void k3_mirror_setup(Model *m){
     const char *on=getenv("K3_MIRROR");
     if(on&&!atoi(on)) return;
@@ -244,14 +251,14 @@ static void k3_mirror_setup(Model *m){
     const int nd=k3m_dirs(getenv("K3_DIRS"),dirs,8);
     shards *S=&m->S;
     if(!nd||S->nrep){ free(dirs); return; }
-    for(int i=0;i<ST_MAX_SHARDS;i++){ S->mfds[0][i]=-1; S->mdfds[0][i]=-1; }
+    for(int r=0;r<K3_MIRROR_MAX;r++) for(int i=0;i<ST_MAX_SHARDS;i++){ S->mfds[r][i]=-1; S->mdfds[r][i]=-1; }
     int n=0, other=0;
     double bytes=0;
     for(int i=0;i<S->nfd&&i<ST_MAX_SHARDS;i++){
         struct stat ps;
         if(stat(S->paths[i],&ps)!=0) continue;
         K3mHead hp; int have_hp=0;
-        for(int k=0;k<nd;k++){
+        for(int k=0;k<nd&&g_k3_mnrep[i]<K3_MIRROR_MAX;k++){
             char mp[2100]; snprintf(mp,sizeof mp,"%s/%s",dirs[k],k3m_base(S->paths[i]));
             struct stat ms;
             if(stat(mp,&ms)!=0) continue;
@@ -263,45 +270,75 @@ static void k3_mirror_setup(Model *m){
             const int same=hm.size==S->sizes[i]&&hp.size==S->sizes[i]&&k3m_same_head(&hm,&hp);
             free(hm.hdr);
             if(!same){ other++; continue; }
+            const int r=g_k3_mnrep[i];
 #ifndef _WIN32
             /* the readers read through these; on Windows each opens its own (Windows) handles of
              * the copy instead, and msvcrt's 2,048 C descriptors are kept for the rest */
             int fd=open(mp,COMPAT_O_RDONLY);
             if(fd<0) continue;
-            S->mfds[0][i]=fd;
-            S->mdfds[0][i]=compat_open_direct(mp);
+            S->mfds[r][i]=fd;
+            S->mdfds[r][i]=compat_open_direct(mp);
 #endif
-            g_k3_mpath[i]=strdup(mp);
-            n++; bytes+=(double)S->sizes[i];
-            break;
+            g_k3_mpath[r][i]=strdup(mp);
+            g_k3_mnrep[i]++;
+            if(!r){ n++; bytes+=(double)S->sizes[i]; }
         }
         if(have_hp) free(hp.hdr);
     }
     free(dirs);
     if(other) fprintf(stderr,"[K3-MIRROR] %d file(s) of the same name on another drive differ in size or header: not used\n",other);
     if(!n) return;
-#ifndef _WIN32
-    S->nmirror[0]=n; S->nrep=1;
-#endif
     g_k3_mirror_on=1;
-    const char *sp=getenv("K3_MIRROR_SPLIT");
-    if(sp&&atof(sp)>0.02&&atof(sp)<0.98) g_k3_msplit=atof(sp);
+    /* the most copies any shard has: a read is cut into at most this many+1 pieces */
+    g_k3_mnway=1;
+    for(int i=0;i<S->nfd&&i<ST_MAX_SHARDS;i++) if(g_k3_mnrep[i]+1>g_k3_mnway) g_k3_mnway=g_k3_mnrep[i]+1;
+#ifndef _WIN32
+    S->nrep=g_k3_mnway-1;
+    for(int r=0;r<S->nrep;r++){ int c=0; for(int i=0;i<S->nfd&&i<ST_MAX_SHARDS;i++) c+=g_k3_mnrep[i]>r; S->nmirror[r]=c; }
+#endif
+    /* the shares: K3_MIRROR_SPLITS="w0;w1;..." (the model folder, then each copy in K3_DIRS's
+     * order), or K3_MIRROR_SPLIT for one copy (the model folder's share, as before). Default equal. */
+    for(int k=0;k<=K3_MIRROR_MAX;k++) g_k3_mfrac[k]=0;
+    const char *ss=getenv("K3_MIRROR_SPLITS");
+    if(ss&&*ss){
+        double w[K3_MIRROR_MAX+1]={0}; int nw=0;
+        char buf[256]; snprintf(buf,sizeof buf,"%s",ss);
+        char *p=buf;
+        while(p&&*p&&nw<=K3_MIRROR_MAX){
+            char *sep=p; while(*sep&&*sep!=';'&&*sep!=',') sep++;
+            int last=(*sep==0); *sep=0;
+            if(*p){ double v=atof(p); if(v>0) w[nw++]=v; }
+            p=last?NULL:sep+1;
+        }
+        if(nw==g_k3_mnway){ double t=0; for(int k=0;k<nw;k++) t+=w[k]; for(int k=0;k<nw;k++) g_k3_mfrac[k]=w[k]/t; }
+        else fprintf(stderr,"[K3-MIRROR] K3_MIRROR_SPLITS has %d weight(s), the drives are %d: equal shares\n",nw,g_k3_mnway);
+    }
+    if(!g_k3_mfrac[0]){
+        const char *sp=getenv("K3_MIRROR_SPLIT");
+        if(g_k3_mnway==2&&sp&&atof(sp)>0.02&&atof(sp)<0.98){ g_k3_mfrac[0]=atof(sp); g_k3_mfrac[1]=1.0-g_k3_mfrac[0]; }
+        else for(int k=0;k<g_k3_mnway;k++) g_k3_mfrac[k]=1.0/g_k3_mnway;
+    }
     const char *rows=getenv("K3_MIRROR_ROWS");
     if(rows&&*rows) g_k3_mirror_rows=atoi(rows);
     char whole[160]="";
     if(g_k3_mirror_rows>=0)
         snprintf(whole,sizeof whole,"; in a step of more than %d rows each whole, from the drive whose queue is shorter (K3_MIRROR_ROWS)",
                  g_k3_mirror_rows);
-    fprintf(stderr,"[K3-MIRROR] %d of %d shard files (%.0f GB) also on another drive: an expert's read takes %.0f%% "
-                   "of its bytes from the model's folder and %.0f%% from the copy at once (K3_MIRROR_SPLIT)%s\n",
-            n,S->nfd,bytes/1e9,100.0*g_k3_msplit,100.0*(1.0-g_k3_msplit),whole);
+    char shares[256]=""; int off=0;
+    for(int k=0;k<g_k3_mnway;k++) off+=snprintf(shares+off,sizeof shares-off,"%s%.0f%%",k?"/":"",100.0*g_k3_mfrac[k]);
+    fprintf(stderr,"[K3-MIRROR] %d of %d shard files (%.0f GB) also on another drive: an expert's read is cut into %d piece(s) "
+                   "across the drives at once, %s of its bytes each (K3_MIRROR_SPLITS)%s\n",
+            n,S->nfd,bytes/1e9,g_k3_mnway,shares,whole);
 }
 
-/* where a read of dlen bytes (a 4 KiB multiple) is cut: a 4 KiB multiple inside it, or dlen for a
- * read of less than two blocks (the first piece is all of it, the second only the tail past it) */
-static int64_t k3_mirror_cut(int64_t dlen){
+/* where a read of dlen bytes (a 4 KiB multiple) is cut before piece k (1..nway-1): a 4 KiB multiple
+ * inside it, the cumulative share of the pieces before it. k3_mirror_cut(dlen,0)=0, (dlen,nway)=dlen. */
+static int64_t k3_mirror_cut(int64_t dlen, int k){
+    if(k<=0) return 0;
+    if(k>=g_k3_mnway) return dlen;
     if(dlen<8192) return dlen>0?dlen:0;
-    int64_t c=(int64_t)((double)dlen*g_k3_msplit)&~(int64_t)4095;
+    double frac=0; for(int j=0;j<k;j++) frac+=g_k3_mfrac[j];
+    int64_t c=(int64_t)((double)dlen*frac)&~(int64_t)4095;
     if(c<4096) c=4096;
     if(c>dlen-4096) c=dlen-4096;
     return c;

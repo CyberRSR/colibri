@@ -34,6 +34,10 @@ param(
     # GB/s here, D: 6.3 (17.5 MB reads, four in flight)
     [switch]$NoMirror,
     [ValidateRange(0.05,0.95)][double]$MirrorSplit = 0.6,
+    # The drives' shares of a mirrored read, ';'-separated weights (the model folder, then each
+    # -ShardDir folder in order). With 4 drives and equal speeds: '1;1;1;1'. A slower drive gets a
+    # smaller weight: '1.2;1;0.8;0.5'. Overrules -MirrorSplit (which is the 2-drive shorthand).
+    [string]$MirrorSplits = '',
     # At every start the engine copies to -ModelDir each model file of -ShardDir it lacks (K3_FILL:
     # D:'s parts, or a file deleted from C:), while C: keeps -FillKeepGB free (0: the conversations'
     # -SessionDiskGB plus 64); what does not fit is read from D:. -NoFill: nothing is copied
@@ -194,6 +198,7 @@ $env:K3_DRAFT_MAX = [string]$DraftMax
 $env:K3_DIRS = $shardDirs -join ';'
 $env:K3_MIRROR = $(if ($NoMirror) { '0' } else { '1' })
 $env:K3_MIRROR_SPLIT = [string]$MirrorSplit
+if ($MirrorSplits) { $env:K3_MIRROR_SPLITS = $MirrorSplits } else { Remove-Item -LiteralPath Env:K3_MIRROR_SPLITS -ErrorAction SilentlyContinue }
 $env:K3_FILL = $(if ($NoFill -or !$shardDirs.Count) { '0' } else { '1' })
 $fillKeep = $(if ($FillKeepGB -gt 0) { $FillKeepGB } elseif ($Sessions -gt 0) { $SessionDiskGB + 64 } else { 64 })
 $env:K3_FILL_KEEP_GB = [string]$fillKeep
@@ -239,7 +244,7 @@ foreach ($key in @('K3_LAYERS', 'K3_TRACE', 'K3_LOGITS', 'K3_X0', 'K3_MMAP', 'K3
 }
 Write-Host "Kimi K3.1 Pro: $ModelDir$(if ($shardDirs.Count) { '; experts also from ' + ($shardDirs -join '; ') })"
 if ($shardDirs.Count) {
-    Write-Host "Files on both drives: $(if ($NoMirror) { 'each read from one drive (-NoMirror)' } else { "an expert read $([math]::Round(100 * $MirrorSplit))% from the model folder, the rest from the copy" }); $(if ($NoFill) { 'nothing copied at the start (-NoFill)' } else { "what $ModelDir lacks of them copied there at the start (keeping $fillKeep GB free)" })"
+    Write-Host "Files on the drives: $(if ($NoMirror) { 'each read from one drive (-NoMirror)' } elseif ($MirrorSplits) { "an expert read cut across the drives at weights $MirrorSplits" } else { "an expert read $([math]::Round(100 * $MirrorSplit))% from the model folder, the rest from the copy" }); $(if ($NoFill) { 'nothing copied at the start (-NoFill)' } else { "what $ModelDir lacks of them copied there at the start (keeping $fillKeep GB free)" })"
 }
 Write-Host "RAM $RamGB GB, CPU $Threads, readers $(if ($IoPerDrive -gt 0) { $IoPerDrive } else { '2 (3 with the files on both drives)' }) per drive, prefetch $Prefetch, $(if ($env:K3_CUDA_DENSE -eq '1') { "dense matrices on the GPU up to $DenseGB GiB" } else { 'dense matrices on the CPU' })$(if ($env:K3_GPU_EXPERTS -eq '1') { ', a prompt step''s experts on the GPU too' })"
 Write-Host "K3.1's index scores and picks: $(if ($indexerOnGpu) { 'on the GPU (k3cu_dsa_mask)' } elseif ($Cpu -or $CpuExperts) { 'on the CPU, as asked' } else { 'ON THE CPU: a long prompt waits here, see coli_cuda_k3.dll' })"

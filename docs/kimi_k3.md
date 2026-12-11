@@ -175,6 +175,27 @@ folder paths, not just drive roots; every folder must exist and contain its
 three drives get six readers and four drives get eight. The startup line
 `[K3] expert readers: N on M device(s)` confirms the physical devices detected.
 
+## Mirrored on four drives (every file whole on each)
+
+For a **mirror** layout -- every model file whole on every drive, 1.45 TB each -- the engine cuts
+each expert's read into a piece per drive, in proportion to `K3_MIRROR_SPLITS`. This is the
+alternative to the split layout above: it needs the full model on each drive, but every read uses
+all of them at once. Two readers per drive (`K3_IO_PER_DRIVE=2`):
+
+```powershell
+.\START-KIMI-K31-PRO.cmd `
+  -ModelDir 'E:\AI\Kimi-K3.1-Pro' `
+  -ShardDir 'F:\AI\Kimi-K3.1-Pro;C:\AI\Kimi-K3.1-Pro;D:\AI\Models\Kimi-K3.1-Pro' `
+  -MirrorSplits '1;1;1;1' -IoPerDrive 2 -NoFill
+```
+
+`-MirrorSplits` weights are the model folder first, then each `-ShardDir` folder in order; equal
+shares are the default, so `-MirrorSplits '1;1;1;1'` may be omitted. Give a slower drive a smaller
+weight (`'1.2;1;0.8;0.5'`). `-NoFill` keeps the start from copying the other drives' files back to
+the primary (they are all whole already). The startup line
+`[K3-MIRROR] 188 of 188 shard files ... cut into 4 piece(s) across the drives at once, 25%/25%/25%/25%`
+confirms the layout. With one copy the old `-MirrorSplit 0.6` still works (the model folder's share).
+
 ## Repacked container (`tools/k3_repack.py`)
 
 ```
@@ -293,8 +314,9 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 | `K3_CHUNK` | 32 | the most prompt tokens a prefill step takes, at most 16384 (1 = token-at-a-time; forced 1 under `K3_TRACE`). A prompt's steps are of one size and none is short: up to an eighth past `K3_CHUNK` is one step, more is equal steps. Past 512 rows a step holds 1.4 MB of activations a row, borrowed from the expert cache while it runs (`K3_LEND`) |
 | `K3_THINK` | 1 | chat mode: open the structural think channel (0 = response-only) |
 | `K3_DIRS` | — | extra shard directories (multi-drive split, no duplication; `tools/k3_download.py` cuts every layer over them) |
-| `K3_MIRROR` | 1 | a shard file of the model's folder whole in a `K3_DIRS` folder on another drive too (the same size and header): each expert's read cut in two, a piece from each drive at once ("the weights on both drives", below); 0 = each file from one drive |
-| `K3_MIRROR_SPLIT` | 0.6 | the model folder's share of such a read |
+| `K3_MIRROR` | 1 | a shard file of the model's folder whole in `K3_DIRS` folders on other drives too (the same size and header): each expert's read cut into a piece per drive, all of them at once ("the weights on the drives", below); 0 = each file from one drive |
+| `K3_MIRROR_SPLITS` | equal | the drives' shares of such a read, ';'-separated weights (the model folder, then each copy in `K3_DIRS`'s order). With 4 drives: `1;1;1;1`; a slower drive gets a smaller weight |
+| `K3_MIRROR_SPLIT` | 0.6 | with one copy, the model folder's share (overruled by `K3_MIRROR_SPLITS`) |
 | `K3_MIRROR_ROWS` | 16 | a step of more rows (a prompt's) reads each expert whole instead, from the drive whose queue is shorter for its share; -1: every read cut, 0: none |
 | `K3_FILL` | 0 | at the start, every `*.safetensors` of the `K3_DIRS` folders that the model's folder lacks is copied there first (the launcher: 1) |
 | `K3_FILL_KEEP_GB` | 64 | ... as long as its drive keeps this much free (the launcher: the session files' `-SessionDiskGB` plus 64) |
@@ -1154,38 +1176,40 @@ prompt 1-2% longer, and the dense matrices on the card are 18.1 GiB instead of 2
 `tests/kimi_k3_draft_harness.py` checks the blocks on the tiny fixture with drafts read from a
 file (`K3_DRAFT_ORACLE`: right ones, wrong ones, mixed, at a temperature) on any build.
 
-## Kimi K3.1: the weights on both drives (`k3_mirror.h`, `K3_MIRROR`, `K3_FILL`)
+## Kimi K3.1: the weights on the drives (`k3_mirror.h`, `K3_MIRROR`, `K3_FILL`)
 
 `tools/k3_download.py` cuts every MoE layer's shard over the drives in proportion to their speeds
 (61% of each layer's experts on `C:`, the rest on `D:` on the 4090 machine), so an expert is read
 from one drive, and a layer waits for whichever drive got more of its reads: a decode token's
 16 experts a layer are drawn at random, so one layer finds most of its misses on `D:` and the
-next most on `C:`. With every file on both drives instead -- the model's folder and a `K3_DIRS`
-folder each holding all of them, 1.45 TB each -- an expert is read from both at once:
+next most on `C:`. With every file on the drives instead -- the model's folder and `K3_DIRS`
+folders each holding all of them, 1.45 TB each -- an expert is read from all of them at once,
+in proportion to `K3_MIRROR_SPLITS` (equal shares by default):
 
-- **A small step's read cut in two.** In a decode step (and its drafts' rows: up to
+- **A small step's read cut across the drives.** In a decode step (and its drafts' rows: up to
   `K3_MIRROR_ROWS`, 16, rows) a layer waits for the last of a few reads, so `k3_io_submit` queues
-  an expert's read as two jobs: the first `K3_MIRROR_SPLIT` (0.6) of its unbuffered window, cut at
-  a 4 KiB boundary, on the model folder's drive, the rest and the buffered tail on the copy's, each
-  at the read's priority (a demand or a prefetch). Each drive's `K3_IO_PER_DRIVE` readers take
-  their pieces; the slot is complete when the second piece lands. A prefetch the step asks for
-  moves both of its queued pieces to the demands; one it did not ask for leaves the queues only
-  when neither piece was taken. Each drive then carries its share of every layer's bytes, whatever
-  experts the layer chose.
-- **A large step's read whole.** A prompt's step keeps both drives busy whatever it does, and two
-  half-size reads take longer than one there (a 3,759-token prompt 107 -> 111 s with every read
-  cut), so in a step of more than `K3_MIRROR_ROWS` rows each expert is read whole, from the drive
-  whose queued bytes, over its share, are fewer (`moe_forward` sets the mode for its step;
+  an expert's read as one job per drive: the k-th share (`K3_MIRROR_SPLITS`, cumulative, cut at
+  4 KiB boundaries) of its unbuffered window on the k-th drive, the last piece also taking the
+  buffered tail, each at the read's priority (a demand or a prefetch). Each drive's
+  `K3_IO_PER_DRIVE` readers take their pieces; the slot is complete when the last piece lands.
+  A prefetch the step asks for moves all of its queued pieces to the demands; one it did not ask
+  for leaves the queues only when no piece was taken. Each drive then carries its share of every
+  layer's bytes, whatever experts the layer chose. With one copy the first piece is
+  `K3_MIRROR_SPLIT` (0.6) of the bytes, as before.
+- **A large step's read whole.** A prompt's step keeps the drives busy whatever it does, and the
+  pieces of a cut read take longer than one there (a 3,759-token prompt 107 -> 111 s with every
+  read cut), so in a step of more than `K3_MIRROR_ROWS` rows each expert is read whole, from the
+  drive whose queued bytes, over its share, are fewest (`moe_forward` sets the mode for its step;
   `K3_MIRROR_ROWS=-1` cuts every read, 0 none).
 - **Copies of some files only.** Reads are cut only when every file a routed expert is read from
   has its copy (`k3_io_start` looks). The cut layout after the fill below -- `D:`'s parts copied to
-  `C:`, `D:` still without `C:`'s -- has copies of the parts only, and cutting their reads 60/40
-  while the other files' stay on `C:` would put 85% of a decode token's bytes on `C:` (61% in the
-  cut layout); there every read of a file with a copy goes whole by queue instead, balancing around
-  the others, and `K3_IO_PER_DRIVE` stays 2.
-- **Which copies count.** After the shards are indexed, a file of the model's folder gets a
-  replica when a `K3_DIRS` folder on another device holds a file of the same name, size and
-  safetensors header (`st_mirror_add`'s rule: the same header names the same offsets). A file
+  `C:`, `D:` still without `C:`'s -- has copies of the parts only, and cutting their reads
+  while the other files' stay on `C:` would pile most of a decode token's bytes on `C:`; there
+  every read of a file with a copy goes whole by queue instead, balancing around the others, and
+  `K3_IO_PER_DRIVE` stays 2.
+- **Which copies count.** After the shards are indexed, a file of the model's folder gets up to
+  `K3_MIRROR_MAX` (4) replicas, one per `K3_DIRS` folder on another device that holds a file of
+  the same name, size and safetensors header (the same header names the same offsets). A file
   without one is read from where it is, as before, so the cut layout's own parts (found through
   `K3_DIRS`) and a partial copy work as they did. The bytes read are the same in every case;
   `K3_MIRROR=0` reads each file from one drive.

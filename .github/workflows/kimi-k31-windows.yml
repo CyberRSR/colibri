@@ -46,13 +46,13 @@ on:
         default: false
       tag:
         description: 'the release tag'
-        default: kimi-k31-pro-4090-r15
+        default: kimi-k31-pro-4090-r16
 
 permissions:
   contents: read
 
 env:
-  BUNDLE: colibri-kimi-k31-pro-4090-r15-windows-x86_64
+  BUNDLE: colibri-kimi-k31-pro-4090-r16-windows-x86_64
   BASE_BUNDLE: colibri-kimi-k31-pro-4090-r14-windows-x86_64
 
 jobs:
@@ -105,11 +105,18 @@ jobs:
           $dst = $env:MINGW -replace '/', '\'
           & 7z x "-o$dst" $archive | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "unpacking $asset failed (exit $LASTEXITCODE)" }
+          # winlibs unpacks to a single top folder (mingw64); find ITS gcc, never a gcc already on
+          # the runner. r15 took the runner's MinGW-Builds 14.2.0 (a UCRT build): the engine then
+          # kept every prompt on the CPU. Pin the toolchain to the archive's own bin\gcc.exe.
           $gcc = Get-ChildItem -LiteralPath $dst -Filter gcc.exe -Recurse |
                  Where-Object { $_.DirectoryName.EndsWith('\bin') } | Select-Object -First 1 -ExpandProperty FullName
           if (!$gcc) { Get-ChildItem -LiteralPath $dst | Out-String | Write-Host; throw "gcc.exe not found in $dst" }
           $env:MINGW = Split-Path -Parent (Split-Path -Parent $gcc)
-          (& $gcc --version)[0]
+          $version = (& $gcc --version)[0]
+          $version
+          # MinGW-Builds and MSYS2 ucrt64 are UCRT; winlibs is the msvcrt one. The _UCRT check below
+          # is the real gate; this names a wrong archive before the build, not after it.
+          if ($version -match 'MinGW-Builds|MSYS2|ucrt') { throw "$asset: the archive's gcc is not winlibs: $version" }
           if ((& $gcc -dM -E -x c NUL) -match '#define _UCRT') { throw "$asset is a UCRT build after all" }
       - name: coli_cuda_k3.dll (nvcc + MSVC)
         shell: cmd
