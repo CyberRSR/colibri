@@ -4,40 +4,39 @@
 # picks. kimi_k3.exe needs to be a build that reads dsa_config (checked below); the rest is K3's
 # profile. The checkpoint as tools/download_kimi_k31_pro_4090.ps1 lays it out: the model folder and
 # every MoE layer's other parts on up to seven additional drives, read by two readers per drive --
-# or whole copies on two drives, each expert then read from both at once (-MirrorSplit; the engine
-# copies to the model folder at every start what it lacks, -NoFill). For three or four split folders
-# pass them all in -ShardDir and use -NoMirror -NoFill. The largest
+# or whole copies on every drive, each expert then read from all of them at once (-MirrorSplits;
+# the engine copies to the model folder at every start what it lacks, -NoFill). For three or four
+# split folders pass them all in -ShardDir and use -NoMirror -NoFill. The largest
 # dense matrices go to the GPU (K3_CUDA_DENSE), their host copies released for the
 # expert cache. A decode step's routed experts run on the CPU, which reads them in place;
 # a prompt step's go to the GPU too as they are read, with its other dense matrices
 # (coli_cuda_k3.dll, the CPU's bytes), unless -CpuExperts.
 param(
-    # The engine's model folder (config, tokenizer, 61% of every layer's experts -- or all of them)
-    [string]$ModelDir = 'C:\AI\Kimi-K3.1-Pro',
+    # The engine's model folder (config, tokenizer, and its share of every layer's experts -- or all of them)
+    [string]$ModelDir = 'E:\AI\Kimi-K3.1-Pro',
     # Additional drives' folders, ';'-separated (K3_DIRS); "" for a model in one folder.
     # For a split layout on 3-4 drives, list every additional folder and pass -NoMirror -NoFill
-    [string]$ShardDir = 'D:\AI\Models\Kimi-K3.1-Pro',
+    [string]$ShardDir = 'F:\AI\Kimi-K3.1-Pro;C:\AI\Kimi-K3.1-Pro;D:\AI\Models\Kimi-K3.1-Pro',
     # The model name the API answers to
     [string]$ModelId = 'kimi-k3.1-pro',
     # The whole process's RAM ceiling, GB: the expert cache gets what the rest leaves
     [ValidateRange(16,190)][double]$RamGB = 174,
-    [ValidateRange(1,32)][int]$Threads = 16,
+    [ValidateRange(1,32)][int]$Threads = 28,
     # Readers per drive; 0: the engine's choice -- 2, or 3 when the files are on both drives (a third
     # reader slowed the cut layout's decode and sped up the copies')
     [ValidateRange(0,8)][int]$IoPerDrive = 0,
-    # Every model file whole on both drives (the model folder and -ShardDir each holding all of
-    # them): a decode step's expert read then takes -MirrorSplit of its bytes from the model
-    # folder's drive and the rest from the copy on the other at once, and a prompt step's goes
-    # whole to the drive with less to do (K3_MIRROR); a 3,759-token prompt 107 -> 100.5 s, a decode
-    # token 1.21 -> 1.14 s here. A copy is used when its size and header are the model folder's
-    # file's; the bytes read are the same. -NoMirror: each file from one drive. 0.6: C: reads 9.4
-    # GB/s here, D: 6.3 (17.5 MB reads, four in flight)
+    # Every model file whole on every drive (the model folder and each -ShardDir folder holding all
+    # of them): a decode step's expert read is then cut into a piece per drive, in proportion to
+    # -MirrorSplits (the model folder, then each -ShardDir folder in order), and a prompt step's
+    # goes whole to the drive whose queue, over its share, is shortest (K3_MIRROR). A copy is used
+    # when its size and header are the model folder's file's; the bytes read are the same.
+    # -NoMirror: each file from one drive.
     [switch]$NoMirror,
-    [ValidateRange(0.05,0.95)][double]$MirrorSplit = 0.6,
+    [ValidateRange(0.05,0.95)][double]$MirrorSplit = 0.5,
     # The drives' shares of a mirrored read, ';'-separated weights (the model folder, then each
-    # -ShardDir folder in order). With 4 drives and equal speeds: '1;1;1;1'. A slower drive gets a
-    # smaller weight: '1.2;1;0.8;0.5'. Overrules -MirrorSplit (which is the 2-drive shorthand).
-    [string]$MirrorSplits = '',
+    # -ShardDir folder in order). Here E: and F: get 1.4 each, C: 0.8, D: 0.4 (35%/35%/20%/10%).
+    # Overrules -MirrorSplit (which is the 2-drive shorthand).
+    [string]$MirrorSplits = '1.2;1.2;1.0;0.6',
     # At every start the engine copies to -ModelDir each model file of -ShardDir it lacks (K3_FILL:
     # D:'s parts, or a file deleted from C:), while C: keeps -FillKeepGB free (0: the conversations'
     # -SessionDiskGB plus 64); what does not fit is read from D:. -NoFill: nothing is copied
@@ -56,9 +55,9 @@ param(
     # -Context takes its 8.8 GB out of the expert cache as it goes (K3_KV_GROW=0: all of it up
     # front). RamGB stays the ceiling either way: what the caches grow into is what the experts
     # give back, so a long conversation does not overrun the process' budget.
-    [ValidateRange(512,1048576)][int]$Context = 131072,
+    [ValidateRange(512,1048576)][int]$Context = 1048576,
     # The most tokens a reply may have when a request does not ask for fewer (reasoning included)
-    [ValidateRange(256,1048576)][int]$MaxOutput = 32768,
+    [ValidateRange(256,1048576)][int]$MaxOutput = 65536,
     # Prompt tokens a prefill step takes at once. A step reads each expert it needs once for all
     # its rows, and a few hundred rows already need most of them (1.4 TB at 4,096 rows), so a
     # prompt costs about one pass over the drives per step: the fewer steps, the better. The
@@ -94,7 +93,7 @@ param(
     # the longest unused conversation's first. 0 = off
     [ValidateRange(0,64)][int]$Sessions = 16,
     [string]$SessionDir = '',
-    [ValidateRange(1,4096)][int]$SessionDiskGB = 128,
+    [ValidateRange(1,4096)][int]$SessionDiskGB = 256,
     # Half of every layer's expert cache seeded at the start from the experts the history used
     # most (AUTOPIN) and never evicted. Off here: K3's router spreads its use evenly, so the
     # history's favourites are found little more often than any others (5.7% of a prompt's
