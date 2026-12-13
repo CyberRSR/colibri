@@ -5,6 +5,8 @@ import argparse
 import codecs
 import collections
 import contextlib
+import email.parser
+import email.policy
 import hashlib
 import json
 import math
@@ -47,7 +49,9 @@ def default_engine(family=None):
     return HERE / family.engine_artifact
 END = b"\x01\x01END\x01\x01\n"
 READY = b"\x01\x01READY\x01\x01\n"
-MAX_BODY = 4 << 20
+MAX_BODY = 64 << 20
+MAX_UPLOADS = 32
+MAX_FILE_BYTES = 16 << 20
 PROFILE_TURNS = 120           # rolling window of per-turn PROF snapshots kept for /profile
 DEFAULT_CORS_ORIGINS = (
     "http://127.0.0.1:8000",
@@ -3662,6 +3666,19 @@ def _client_blob_bytes(url):
     return None
 
 
+def _image_bytes_from_part(part, server):
+    """An OpenAI image part's bytes, including a /v1/files reference."""
+    if part.get("type") == "image_file":
+        file_id = part.get("file_id")
+        if not isinstance(file_id, str) and isinstance(part.get("image_file"), dict):
+            file_id = part["image_file"].get("file_id")
+        if not isinstance(file_id, str) or not file_id:
+            raise APIError(400, "`image_file` requires a string `file_id`.", "messages")
+        return server.uploaded_image(file_id)
+    kind = part.get("type")
+    return _image_bytes_from_url(_image_part_url(part, kind))
+
+
 def _image_bytes_from_url(url):
     """data: URI, file:// o percorso sul disco -> i byte dell'immagine.
 
@@ -3688,6 +3705,8 @@ def _image_bytes_from_url(url):
             return base64.b64decode(payload, validate=True)
         except Exception:
             raise APIError(400, "image_url.url is not valid base64.", "messages")
+    if url.startswith("file-"):
+        raise APIError(400, "image_url.url is a file id; send it as `image_file.file_id`.", "messages")
     if url.startswith("blobref:"):
         data = _client_blob_bytes(url)
         if data is None:
@@ -3770,7 +3789,7 @@ def _text_part(part, index, position):
     return text
 
 
-def expand_qwen38_images(messages, model_dir, max_tokens=None, pad=QWEN38_IMAGE_PAD):
+def expand_qwen38_images(messages, model_dir, max_tokens=None, pad=QWEN38_IMAGE_PAD, server=None):
     """Replace image parts with their placeholders and pull out the patches.
 
     Returns (rewritten messages, images). The messages come back as plain text,
@@ -3789,9 +3808,8 @@ def expand_qwen38_images(messages, model_dir, max_tokens=None, pad=QWEN38_IMAGE_
             kind = part.get("type")
             if kind == "text":
                 pieces.append(_text_part(part, index, position))
-            elif kind in ("image_url", "input_image"):
-                url = _image_part_url(part, kind)
-                data = _image_bytes_from_url(url)
+            elif kind in ("image_url", "input_image", "image_file"):
+                data = _image_bytes_from_part(part, server)
                 patches, grid_h, grid_w = _preprocess_qwen38_image(
                     data, model_dir, max_tokens)
                 tokens = (grid_h // 2) * (grid_w // 2)
@@ -3825,7 +3843,7 @@ def _preprocess_ml4_image(data, model_dir, max_tokens=None):
 ML4_MAX_IMAGE_TOKENS = 256   # merged tokens a picture at most (ML4_MAX_IMAGE_TOKENS): the tower runs on the CPU
 
 
-def expand_ml4_images(messages, model_dir, max_tokens=None):
+def expand_ml4_images(messages, model_dir, max_tokens=None, server=None):
     """Mistral-Large-4: each picture becomes its [IMG] rows (a row of merged tokens closed by
     [IMG_BREAK], the last by [IMG_END], tools/mistral_image.py's placeholder) and its patches.
     The other parts stay as they are (an assistant turn's thinking chunks among them), for
@@ -3837,16 +3855,17 @@ def expand_ml4_images(messages, model_dir, max_tokens=None):
     images, rewritten = [], []
     for message in messages:
         content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, list) or not any(isinstance(p, dict) and p.get("type") in ("image_url", "input_image")
-                                                    for p in content):
+        if not isinstance(content, list) or not any(
+                isinstance(p, dict) and p.get("type") in ("image_url", "input_image", "image_file")
+                for p in content):
             rewritten.append(message)
             continue
         parts = []
         for part in content:
             kind = part.get("type") if isinstance(part, dict) else None
-            if kind in ("image_url", "input_image"):
-                url = _image_part_url(part, kind)
-                patches, grid_h, grid_w = _preprocess_ml4_image(_image_bytes_from_url(url), model_dir, max_tokens)
+            if kind in ("image_url", "input_image", "image_file"):
+                patches, grid_h, grid_w = _preprocess_ml4_image(
+                    _image_bytes_from_part(part, server), model_dir, max_tokens)
                 images.append((patches, grid_h * MERGE, grid_w * MERGE))
                 parts.append({"type": "text", "text": placeholder(grid_h, grid_w)})
             else:
@@ -3898,7 +3917,7 @@ class KimiPicture(dict):
     """A picture part expand_kimi_images placed: its size and its rows, for render_chat_kimi."""
 
 
-def expand_kimi_images(messages, model_dir, max_tokens=KIMI_MAX_IMAGE_TOKENS):
+def expand_kimi_images(messages, model_dir, max_tokens=KIMI_MAX_IMAGE_TOKENS, server=None):
     """Every picture of the conversation -- the user's, a tool result's (Kimi Code's Computer
     Use screenshots), one an Anthropic tool_result carried -- becomes a KimiPicture part in
     place, and its pixels go to the engine in the conversation's order. Returns (messages,
@@ -3914,7 +3933,8 @@ def expand_kimi_images(messages, model_dir, max_tokens=KIMI_MAX_IMAGE_TOKENS):
     for index, message in enumerate(messages if isinstance(messages, list) else ()):
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list) or not any(
-                isinstance(part, dict) and part.get("type") in ("image_url", "input_image") for part in content):
+                isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image_file")
+                for part in content):
             out.append(message)
             continue
         if message.get("role") == "assistant":
@@ -3922,10 +3942,10 @@ def expand_kimi_images(messages, model_dir, max_tokens=KIMI_MAX_IMAGE_TOKENS):
         parts = []
         for position, part in enumerate(content):
             kind = part.get("type") if isinstance(part, dict) else None
-            if kind in ("image_url", "input_image"):
+            if kind in ("image_url", "input_image", "image_file"):
                 url = _image_part_url(part, kind)
                 try:
-                    data = _image_bytes_from_url(url)
+                    data = _image_bytes_from_part(part, server)
                 except APIError as refused:
                     # A picture the server cannot read -- a client's own handle for it (Kimi Code's
                     # blobref: or kimi-file:// after a restart), or a path or a URL in a tool's
@@ -4037,13 +4057,13 @@ def has_image_parts(messages):
     for message in messages if isinstance(messages, list) else ():
         content = message.get("content") if isinstance(message, dict) else None
         if isinstance(content, list) and any(
-                isinstance(part, dict) and part.get("type") in ("image_url", "input_image")
+                isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image_file")
                 for part in content):
             return True
     return False
 
 
-def expand_glm53_images(messages, model_dir):
+def expand_glm53_images(messages, model_dir, server=None):
     """Sostituisce le parti immagine coi loro segnaposto e ne estrae le patch.
 
     Restituisce (messaggi riscritti, patch). I messaggi tornano con contenuto
@@ -4062,9 +4082,8 @@ def expand_glm53_images(messages, model_dir):
             kind = part.get("type")
             if kind == "text":
                 pieces.append(_text_part(part, index, position))
-            elif kind in ("image_url", "input_image"):
-                url = _image_part_url(part, kind)
-                data = _image_bytes_from_url(url)
+            elif kind in ("image_url", "input_image", "image_file"):
+                data = _image_bytes_from_part(part, server)
                 patches, grid_h, grid_w = _preprocess_image(data, model_dir)
                 tokens = (grid_h // 2) * (grid_w // 2)
                 images.append((patches, grid_h, grid_w))
@@ -4084,7 +4103,7 @@ def expand_glm53_images(messages, model_dir):
 DSV41_IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 
 
-def expand_dsv41_images(messages, model_dir, max_tokens=None):
+def expand_dsv41_images(messages, model_dir, max_tokens=None, server=None):
     """Replace image parts with their placeholder span and pull out the patches."""
     images, rewritten = [], []
     for index, message in enumerate(messages):
@@ -4099,9 +4118,8 @@ def expand_dsv41_images(messages, model_dir, max_tokens=None):
             kind = part.get("type")
             if kind == "text":
                 pieces.append(_text_part(part, index, position))
-            elif kind in ("image_url", "input_image"):
-                url = _image_part_url(part, kind)
-                data = _image_bytes_from_url(url)
+            elif kind in ("image_url", "input_image", "image_file"):
+                data = _image_bytes_from_part(part, server)
                 patches, grid_h, grid_w, llm_h, llm_w = _preprocess_dsv41_image(
                     data, model_dir, max_tokens)
                 span = 1 + (llm_w + 1) * llm_h + 1
@@ -8040,6 +8058,8 @@ class APIServer(ThreadingHTTPServer):
         # context compaction: the summaries written, the context ceiling (the engine's,
         # then the one its errors report) and the measured tokens per prompt character
         self.compactions = CompactionMemory()
+        self.uploads = collections.OrderedDict()
+        self._uploads_lock = threading.Lock()
         self.context_limit = None
         self.tokens_per_char = None
         # serve() starts a dead engine again (keep_engine); an embedder that does not run
@@ -8065,6 +8085,27 @@ class APIServer(ThreadingHTTPServer):
             info = getattr(self.engine, "info", None) or {}
             entry["image"] = {key: info.get(key) for key in IMAGE_OPTION_KEYS}
         return entry
+
+    def store_upload(self, data, filename, content_type):
+        file_id = "file-" + uuid.uuid4().hex
+        with self._uploads_lock:
+            self.uploads[file_id] = (data, filename, content_type)
+            while len(self.uploads) > MAX_UPLOADS:
+                self.uploads.popitem(last=False)
+        return file_id
+
+    def uploaded_image(self, file_id):
+        with self._uploads_lock:
+            upload = self.uploads.get(file_id)
+            if upload is not None:
+                self.uploads.move_to_end(file_id)
+        if upload is None:
+            raise APIError(400, f"The image file `{file_id}` does not exist or is no longer retained.",
+                           "messages", "invalid_file_id")
+        data, _filename, content_type = upload
+        if not content_type.startswith("image/"):
+            raise APIError(400, f"The file `{file_id}` is not an image.", "messages", "invalid_file_type")
+        return data
 
     def state_seen(self, state, capacity=256):
         """True if `state` was scored before (and remember it either way)."""
@@ -8493,7 +8534,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 "host when the bind is already public." % (name or "(empty)", name or "<host>"),
                 None, "forbidden")
 
-    def read_json(self):
+    def read_body(self):
         # No transfer decoder lives here: accepting TE+CL would choose CL even
         # though HTTP gives TE precedence. Multiple CL fields are likewise not
         # a boundary we should guess. Refuse before engine work and never reuse
@@ -8510,11 +8551,50 @@ class APIHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise APIError(400, "Invalid Content-Length header.")
         if length < 1 or length > MAX_BODY:
+            self.close_connection = True
             raise APIError(400, f"Request body must be between 1 and {MAX_BODY} bytes.")
         raw = self.rfile.read(length)
         # Only a full read leaves nothing to drain; a short read means the peer went away
         # mid-body, and the drain will notice the EOF and close (#597 item 3).
         self._body_read = len(raw) == length
+        return raw
+
+    def read_multipart(self):
+        content_type = self.headers.get("Content-Type", "")
+        if not content_type.lower().startswith("multipart/form-data"):
+            raise APIError(400, "Send /v1/files as multipart/form-data with an image `file` and `purpose`.")
+        raw = self.read_body()
+        message = email.parser.BytesParser(policy=email.policy.default).parsebytes(
+            b"Content-Type: " + content_type.encode("latin-1") + b"\r\nMIME-Version: 1.0\r\n\r\n" + raw)
+        if not message.is_multipart():
+            raise APIError(400, "The multipart request is malformed.")
+        files, purposes = [], []
+        for part in message.iter_parts():
+            if part.get_content_disposition() != "form-data":
+                continue
+            name = part.get_param("name", header="content-disposition")
+            if name == "file":
+                files.append(part)
+            elif name == "purpose":
+                purposes.append(part.get_content())
+        if len(files) != 1:
+            raise APIError(400, "Send exactly one image in the multipart `file` field.", "file")
+        if purposes and purposes[0] not in ("vision", "user_data"):
+            raise APIError(400, "`purpose` must be `vision` or `user_data`.", "purpose")
+        part = files[0]
+        data = part.get_payload(decode=True)
+        if not data or len(data) > MAX_FILE_BYTES:
+            raise APIError(400, f"The image file must be between 1 and {MAX_FILE_BYTES} bytes.", "file")
+        content_type = part.get_content_type()
+        if not content_type.startswith("image/"):
+            raise APIError(400, "The uploaded file must have an image media type.", "file")
+        filename = part.get_filename() or "image"
+        file_id = self.server.store_upload(data, filename, content_type)
+        return {"id": file_id, "object": "file", "bytes": len(data), "created_at": int(time.time()),
+                "filename": filename, "purpose": purposes[0] if purposes else "vision"}
+
+    def read_json(self):
+        raw = self.read_body()
         try:
             # parse_constant: NaN/Infinity/-Infinity are Python extensions, not JSON.
             body = json.loads(raw, parse_constant=_reject_json_constant)
@@ -8715,6 +8795,9 @@ class APIHandler(BaseHTTPRequestHandler):
             self._check_host()
             self.require_auth()
             try:
+                if urlsplit(self.path).path == "/v1/files":
+                    self.send_json(200, self.read_multipart(), request_id)
+                    return
                 body = self.read_json()
             except TimeoutError:
                 # Only request intake is on this deadline. A later timeout
@@ -10105,7 +10188,8 @@ class APIHandler(BaseHTTPRequestHandler):
             if getattr(self.server.engine, "vision", None) is True:
                 ceiling = os.environ.get("K3_MAX_IMAGE_TOKENS")
                 return expand_kimi_images(messages, model_dir,
-                                          int(ceiling) if ceiling else KIMI_MAX_IMAGE_TOKENS)
+                                          int(ceiling) if ceiling else KIMI_MAX_IMAGE_TOKENS,
+                                          self.server)
             return text_only_tool_results(messages), None
         if getattr(self.server.engine, "vision", None) is False and has_image_parts(messages):
             # The engine said at its handshake that it loaded no tower. Refuse here,
@@ -10117,35 +10201,36 @@ class APIHandler(BaseHTTPRequestHandler):
                                 "vision weights, or send text only.",
                            "messages", "unsupported_content_type")
         if ARCH == "glm53":
-            messages, images = expand_glm53_images(messages, model_dir)
+            messages, images = expand_glm53_images(messages, model_dir, self.server)
         elif ARCH == "deepseek_v41":
             ceiling = os.environ.get("V41_MAX_IMAGE_TOKENS")
             messages, images = expand_dsv41_images(messages, model_dir,
-                                                   int(ceiling) if ceiling else None)
+                                                   int(ceiling) if ceiling else None, self.server)
         elif ARCH == "mimo":
             # MiMo-V2.6's ViT reads the Qwen2-VL processor's patches, with the same
             # placeholders: the Qwen expander serves it unchanged.
             ceiling = os.environ.get("MIMO_MAX_IMAGE_TOKENS")
             messages, images = expand_qwen38_images(messages, model_dir,
-                                                    int(ceiling) if ceiling else None)
+                                                    int(ceiling) if ceiling else None, server=self.server)
         elif CHAT_FLAVOR == "mistral_large4" and ml4_has_vision(model_dir):
             # Mistral-Large-4: Pixtral's patches (14, merge 2), [IMG] rows closed by [IMG_BREAK] / [IMG_END]
             ceiling = os.environ.get("ML4_MAX_IMAGE_TOKENS")
             messages, images = expand_ml4_images(messages, model_dir,
-                                                 int(ceiling) if ceiling else ML4_MAX_IMAGE_TOKENS)
+                                                 int(ceiling) if ceiling else ML4_MAX_IMAGE_TOKENS,
+                                                 self.server)
         elif ARCH == "qwen36" and CHAT_FLAVOR == "lfm3" and qwen36_has_vision(model_dir):
             # LFM3-VL: the Qwen processor's patches (16, merge 2, two frames), its own placeholder
             ceiling = os.environ.get("LFM3_MAX_IMAGE_TOKENS")
             messages, images = expand_qwen38_images(messages, model_dir,
                                                     int(ceiling) if ceiling else LFM3_MAX_IMAGE_TOKENS,
-                                                    pad=LFM3_IMAGE_PAD)
+                                                    pad=LFM3_IMAGE_PAD, server=self.server)
         elif ARCH == "qwen38" or (ARCH == "qwen36" and qwen36_has_vision(model_dir)):
             # Qwen3.5/3.6/3.8 share the tower and the preprocessor, so qwen36
             # checkpoints converted with their tower take the same path (#1757).
             ceiling = os.environ.get("Q38_MAX_IMAGE_TOKENS" if ARCH == "qwen38"
                                      else "Q36_MAX_IMAGE_TOKENS")
             messages, images = expand_qwen38_images(messages, model_dir,
-                                                    int(ceiling) if ceiling else None)
+                                                    int(ceiling) if ceiling else None, server=self.server)
         else:
             # no image path for this family: a tool's picture becomes a line in its result
             return text_only_tool_results(messages), None

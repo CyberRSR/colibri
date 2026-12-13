@@ -119,9 +119,14 @@ below). Audio is accepted only by Inkling checkpoints with audio support. The
 default bind address is localhost; set `COLI_API_KEY` before exposing the
 server beyond the machine.
 
-Request bodies must fit within 4 MiB and the running Python JSON parser's
+Request bodies must fit within 64 MiB and the running Python JSON parser's
 limits. An integer or nesting depth the runtime cannot parse receives HTTP
-400 before engine work; the gateway preserves the runtime's limits.
+400 before engine work; the gateway preserves the runtime's limits. An image
+can be sent inline as a base64 `data:` URI in an `image_url` part, or uploaded
+as multipart form data to `POST /v1/files` with `file` and `purpose: vision`.
+The upload may be at most 16 MiB; the latest 32 uploads are retained in the
+server process. Reference one as `{"type": "image_file", "file_id": "file-..."}`
+in a message's content parts. `/v1/files` accepts images only.
 
 The hosted-platform bookkeeping fields `store`, `metadata`, `service_tier`,
 `user`, `safety_identifier`, `parallel_tool_calls`, `prompt_cache_key`,

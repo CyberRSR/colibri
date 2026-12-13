@@ -283,6 +283,19 @@ What release r13 adds (2026-11-23):
   before this release is read again once. Only `openai_server.py` changed; how it works:
   `docs/kimi_k3.md`, "Chat, API, and Web".
 
+What release r17 adds (2026-12-13):
+
+- **Image requests no longer stop at the 4 MiB JSON body limit.** Request bodies may be up to
+  64 MiB, so a screenshot can be sent as a base64 `data:` URI in an `image_url` part.
+- **`POST /v1/files` accepts an image upload.** Send multipart form data with `file` and
+  `purpose: vision`, then reference the returned id as
+  `{"type": "image_file", "file_id": "file-..."}` in the message's content parts. An upload
+  may be up to 16 MiB; the latest 32 are retained in the server process. The same file reference
+  works with every vision family's image expander. The engine and its vision tower are unchanged.
+- **Checks:** the complete OpenAI gateway suite (484 tests, one skipped) and the same 11 vision
+  tests against the installed gateway passed, including multipart upload and a data URI above
+  4 MiB through to the tower's RGB frame.
+
 What release r14 adds (2026-11-30):
 
 - **The CUDA loader initializes its chain and expert-tier tables before use.** An early caller no longer

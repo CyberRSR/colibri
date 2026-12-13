@@ -1103,7 +1103,12 @@ the file `agents/<agent>/blobs/<sha256>` of its session): the gateway reads it f
 are the hash's. A picture the gateway cannot read in a tool result, or a client's handle
 (`blobref:`, `kimi-file://`) anywhere, becomes a line saying so instead of an HTTP 400: the
 conversation holds it, and every next request would have been refused ("local image paths are
-disabled", a Kimi Code session stopped for good). `tests/kimi_k3_vision_harness.py` checks the path on the tiny fixture with
+disabled", a Kimi Code session stopped for good). Request bodies may be up to 64 MiB, so a
+screenshot can also be sent as a base64 `data:` URI above the old 4 MiB ceiling. A client that
+uploads files sends one image as multipart form data to `POST /v1/files` (`file`, `purpose:
+vision`), then uses `{"type": "image_file", "file_id": "file-..."}` in the message. Uploads
+are at most 16 MiB each and the last 32 are retained in the server process.
+`tests/kimi_k3_vision_harness.py` checks the path on the tiny fixture with
 a tiny tower of its own (numpy's reading of the modeling code for the rows, the builder, the
 reuse, the refusals).
 

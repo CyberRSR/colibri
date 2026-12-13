@@ -8696,6 +8696,71 @@ class ServedModalityTest(unittest.TestCase):
         Image.fromarray(pixels).save(buffer, "PNG")
         return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
 
+    def test_kimi_uploaded_file_and_large_data_uri_reach_the_tower(self):
+        pictures = []
+
+        class SeeingEngine(FakeEngine):
+            vision = True
+
+            def generate(self, prompt, *args, image=None, **kwargs):
+                pictures.append(image)
+                return FakeEngine.generate(self, prompt, *args, **kwargs)
+
+        with patch("openai_server.ARCH", "kimi"):
+            engine = SeeingEngine()
+            base = _spawn_test_server(self, engine)
+            png = self.kimi_png(60, 40).split(",", 1)[1]
+            import base64
+            raw = base64.b64decode(png)
+            boundary = "colibri-image-boundary"
+            multipart = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\n"
+                         "vision\r\n"
+                         f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+                         "filename=\"shot.png\"\r\nContent-Type: image/png\r\n\r\n").encode() + \
+                        raw + f"\r\n--{boundary}--\r\n".encode()
+            with urlopen(Request(base + "/v1/files", data=multipart, headers={
+                    "Authorization": "Bearer secret",
+                    "Content-Type": f"multipart/form-data; boundary={boundary}"}), timeout=5) as response:
+                uploaded = json.load(response)
+            self.assertEqual(uploaded["object"], "file")
+            self.assertEqual(uploaded["bytes"], len(raw))
+            self.assertEqual(uploaded["filename"], "shot.png")
+            self.assertEqual(uploaded["purpose"], "vision")
+            body = {"model": "test-model", "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_file", "file_id": uploaded["id"]}]}]}
+            with self.request(base, "/v1/chat/completions", body) as response:
+                self.assertEqual(response.status, 200)
+            self.assertIn("I 60 40 6\n", engine.calls[-1][0])
+            self.assertEqual(len(pictures[-1]), 1)
+            self.assertEqual(pictures[-1][0][0].shape, (56, 84, 3))
+
+            large = "data:image/png;base64," + base64.b64encode(raw + b"\0" * (4 << 20)).decode()
+            body["messages"][0]["content"][1] = {"type": "image_url", "image_url": {"url": large}}
+            with self.request(base, "/v1/chat/completions", body) as response:
+                self.assertEqual(response.status, 200)
+            self.assertEqual(len(pictures[-1]), 1)
+            self.assertEqual(pictures[-1][0][0].shape, (56, 84, 3))
+
+    def test_kimi_file_errors_are_named_client_errors(self):
+        class SeeingEngine(FakeEngine):
+            vision = True
+
+        with patch("openai_server.ARCH", "kimi"):
+            engine = SeeingEngine()
+            base = _spawn_test_server(self, engine)
+            for content in ({"type": "image_file", "file_id": "file-missing"},
+                            {"type": "image_file"},
+                            {"type": "image_url", "image_url": {"url": "file-missing"}}):
+                with self.subTest(content=content):
+                    with self.assertRaises(HTTPError) as caught:
+                        self.request(base, "/v1/chat/completions", {
+                            "model": "test-model", "messages": [{"role": "user", "content": [content]}]})
+                    with caught.exception as response:
+                        self.assertEqual(response.status, 400)
+                        self.assertEqual(json.load(response)["error"]["type"], "invalid_request_error")
+            self.assertEqual(engine.calls, [])
+
     def test_kimi_pictures_reach_the_tower_in_their_places(self):
         """Kimi K3.1 with its tower (the engine's CAPS vision=1): every picture of the
         conversation -- the user's and a tool result's, Kimi Code's Computer Use screenshot --
