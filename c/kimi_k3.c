@@ -88,7 +88,8 @@
  *                        process-wide.
  *   K3_PREFETCH=0|1      read the next MoE layer's predicted experts ahead in decode
  *                        steps of up to K3_PREFETCH_ROWS (4) rows (default 1)
- *   K3_PREFETCH_TOP=N    the experts a row's prediction reads ahead (default 12)
+ *   K3_PREFETCH_TOP=N    candidates per row (12, or 8 on K3.1 with four full mirrors)
+ *   K3_RA_CACHE=0|1      use idle prompt read-ahead slots for evicted K3.1 experts (opt in)
  *   K3_PREFETCH_MIX=0|1  predict from the next layer's own mix of the blocks (default 1)
  *   K3_WAVES=0|1         a MoE step's experts computed in waves as they arrive (default 1)
  *   K3_CUDA_DENSE=1      (a CUDA build) the largest dense matrices on the GPU, up to
@@ -285,9 +286,9 @@ typedef struct { int eid; uint8_t *buf, *base; uint64_t used; int pinned;
                  int qalloc;          /* a reader making base for the pieces (g_io.mx) */
                  int busy;           /* the MoE step being computed still needs it (k3_moe_waves) */
                  int li;              /* the layer it was read for */
-                 int pin_ok, pin_mem; /* a cache or working-set slot, whose bytes may be pinned
-                                       * memory (K3_GPU_PIN_GB); base is that, not posix_memalign's */
-                 int ra;              /* a read-ahead slot holding (li, eid), or reading it */
+                 int pin_ok, pin_mem; /* pin budget class (1 cache, 2 prompt pool) travels with base.
+                                       * pin_mem marks a GPU allocation instead of posix_memalign. */
+                 int ra;              /* 1: prompt read-ahead, 2: ready expert in a spare pool slot */
                  uint64_t ck; int ck_li, ck_eid;   /* K3_CHECK: the bytes' sampled hash as the read landed, and what was read */
                } Slot;
 /* pinned: seeded from .coli_usage at startup and never evicted. The LRU adapts to
@@ -357,6 +358,8 @@ typedef struct {
      * file's blocks, and e_slot is the largest layer's. */
     int gx; int *gx_t; int64_t *gx_len;
     uint64_t clock, hits, miss, ebytes;
+    int spare_cap, spare_on;               /* idle prompt slots available to K3.1 decode */
+    uint64_t spare_hits, joined;           /* spare hits and already issued reads still in flight */
     double t_attn, t_moe, t_eload, t_head;
     /* t_moe's parts: the router and the step's issue, the latent projections, the shared
      * experts, the routed experts' waves (t_eload is its waits) */
@@ -2684,15 +2687,15 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
     /* expert LRU cache, per-layer slots from the global budget */
     double egb = getenv("K3_EXPERT_GB")?atof(getenv("K3_EXPERT_GB")):8.0;
     int nmoe=0; for(int i=0;i<c->n_layers;i++) if(m->L[i].sparse) nmoe++;
-    int cap=(int)((egb*1e9)/((double)m->e_slot*(nmoe?nmoe:1)));
+    double requested=egb*1e9/((double)m->e_slot*(nmoe?nmoe:1));
+    int cap=requested>=c->n_experts?c->n_experts:requested>=1?(int)requested:1;
     /* floor 1, NOT topk: experts are loaded and consumed one at a time inside
      * a token, so slots never need to hold a whole top-k set. A topk floor
      * would silently commit topk*nmoe slots (~26 GB on the 93-layer model)
      * regardless of K3_EXPERT_GB. */
-    if(cap<1) cap=1;
-    if(cap>c->n_experts) cap=c->n_experts;
     if(expert_cap_override>0 && cap>expert_cap_override)
         cap=expert_cap_override;
+    const int requested_cap=cap;
 
     /* ---- RAM budget (#855) --------------------------------------------------
      * K3_EXPERT_GB used to be the whole story: cap = egb / slot / layers, with
@@ -2828,6 +2831,11 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
             }
         }
     }
+    /* A spare lives inside the existing read-ahead budget and never
+     * increases the number of experts requested via K3_EXPERT_GB. */
+    if(!segment_mode&&c->index_hd&&!m->gx&&g_k3_pipe&&k3_lend_on()&&requested_cap>cap&&
+       k3_ra_gb()>0&&getenv("K3_RA_CACHE")&&atoi(getenv("K3_RA_CACHE")))
+        m->spare_cap=(requested_cap-cap)*nmoe;
     g_k3_kv_row_bytes=k3_kv_rows_bytes(m);
     if(k3_kv_grow_on())
         fprintf(stderr,"[K3] KV: the caches grow with the conversation (K3_KV_GROW=0: allocated whole at the first "
@@ -3950,7 +3958,7 @@ static void k3_ck_slot(Model *m, Slot *s, int li, int eid, int j, const char *wh
     uint64_t h=k3_ck_bytes(s->buf,(size_t)m->e_slot);
     if(s->ck_li!=li||s->ck_eid!=eid||h!=s->ck){
         long n=atomic_fetch_add(&g_k3_ck_bad,1);
-        int pool=g_k3ra&&s>=g_k3ra&&s<g_k3ra+g_k3ra_n;
+        int pool=s->ra!=0;
         if(n<50) fprintf(stderr,"[K3-CHECK] %.3fs %s: layer %d expert %d (j %d): slot %s %d read layer %d expert %d, "
                          "hash %016llx then, %016llx now; state %d busy %d ra %d li %d eid %d\n",
                          now_s()-g_k3_ck_t0,where,li,eid,j,pool?"pool":"cache",
@@ -3962,7 +3970,7 @@ static void k3_ck_slot(Model *m, Slot *s, int li, int eid, int j, const char *wh
 static void k3_slot_base(Model *m, Slot *s){
     if(s->base) return;
 #ifdef COLI_K3_CUDA
-    if(s->pin_ok&&g_k3g_on&&(s->base=k3_pin_bytes((size_t)m->e_slot+8192,g_k3ra&&s>=g_k3ra&&s<g_k3ra+g_k3ra_n))) s->pin_mem=1; else
+    if(s->pin_ok&&g_k3g_on&&(s->base=k3_pin_bytes((size_t)m->e_slot+8192,s->pin_ok==2))) s->pin_mem=1; else
 #endif
     if(posix_memalign((void**)&s->base,4096,(size_t)m->e_slot+8192)){
         fprintf(stderr,"OOM expert slot\n"); exit(1); }
@@ -4154,7 +4162,7 @@ typedef struct { Slot *s; int li, eid, part; int64_t nb; } K3IoJob;   /* part: e
                                                                        * 100+r whole from the r-th copy); nb: its bytes */
 static struct {
     pthread_t th[64];
-    int nth, started, quit, ndrive;
+    int nth, started, quit, ndrive, min_ways;
     pthread_mutex_t mx;
     pthread_cond_t job, done;
     int drive_of[ST_MAX_SHARDS];                  /* a shard's device: its queue pair */
@@ -4257,11 +4265,15 @@ static void k3_io_start(Model *m){
     pthread_cond_init(&g_io.done,NULL);
     if(!g_k3_pipe) return;
     g_k3_mirror_full=g_k3_mirror_on;   /* k3_mirror.h: a copy of every file a routed expert is in? */
+    g_io.min_ways=g_k3_mnway;
     for(int li=0;li<m->c.n_layers&&g_k3_mirror_full;li++){
         if(!m->L[li].sparse) continue;
         for(int e=0;e<m->c.n_experts;e++){
             const int fi=m->eref[(int64_t)li*m->c.n_experts+e].fi[0];
-            if(fi>=0&&(fi>=ST_MAX_SHARDS||!g_k3_mnrep[fi])){ g_k3_mirror_full=0; break; }
+            if(fi<0) continue;
+            const int ways=fi<ST_MAX_SHARDS?1+g_k3_mnrep[fi]:1;
+            if(ways<g_io.min_ways) g_io.min_ways=ways;
+            if(ways==1){ g_k3_mirror_full=0; break; }
         }
     }
     const char *pe=getenv("K3_IO_PER_DRIVE"), *te=getenv("K3_IO_THREADS");
@@ -4621,7 +4633,7 @@ static void k3_router_scores(Moe *o, float *sco, const float *x, int C, int D, i
 /* defaults measured on the RTX 4090 machine (docs/experiments/kimi-k3-4090-2026-10-31): 12
  * experts a row and the next layer's mix read fewer unused experts than the routing's 16
  * from this layer's mix (12.2 against 14.4 GB a token) and wait less (314 against 371 ms) */
-static int g_k3_pf=-1, g_k3_pf_rows=4, g_k3_pf_limit=64, g_k3_pf_top=12, g_k3_pf_mix=1;
+static int g_k3_pf=-1, g_k3_pf_rows=4, g_k3_pf_limit=64, g_k3_pf_top=12, g_k3_pf_mix=1, g_k3_pf_explicit;
 static int k3_prefetch_on(void){
     if(g_k3_pf<0){
         const char *e=getenv("K3_PREFETCH");
@@ -4629,7 +4641,7 @@ static int k3_prefetch_on(void){
         if(getenv("K3_PREFETCH_ROWS")) g_k3_pf_rows=atoi(getenv("K3_PREFETCH_ROWS"));
         if(getenv("K3_PREFETCH_LIMIT")) g_k3_pf_limit=atoi(getenv("K3_PREFETCH_LIMIT"));
         /* K3_PREFETCH_TOP: the experts a row's prediction names (16: the routing's top-k) */
-        if(getenv("K3_PREFETCH_TOP")) g_k3_pf_top=atoi(getenv("K3_PREFETCH_TOP"));
+        if(getenv("K3_PREFETCH_TOP")){ g_k3_pf_top=atoi(getenv("K3_PREFETCH_TOP")); g_k3_pf_explicit=1; }
         if(getenv("K3_PREFETCH_MIX")) g_k3_pf_mix=atoi(getenv("K3_PREFETCH_MIX"));
     }
 #ifdef COLI_VULKAN
@@ -4650,13 +4662,20 @@ static Slot *k3_prefetch_slot(Model *m, int li){
     }
     return lru>=0?&lc->s[lru]:NULL;
 }
+static Slot *k3_ra_find(int li, int eid, int E);
+static void k31_keep_evicted(Model *m, int li, Slot *s);
+static int k31_predict_count(const Cfg *c){
+    if(!g_k3_pf_explicit&&c->index_hd&&c->topk==16&&g_k3_mirror_full&&g_io.min_ways>=4&&g_io.ndrive>=4) return 8;
+    return g_k3_pf_top>0&&g_k3_pf_top<c->n_experts?g_k3_pf_top:c->topk;
+}
 /* the prediction itself, from the rows k3_layers_forward_range left in pf_x */
 static void k3_prefetch_pending(Model *m){
     int n=m->pf_n, li=m->pf_li;
     m->pf_n=0;
     if(n<1||li<0||li>=m->c.n_layers||!m->L[li].sparse) return;
     Cfg *c=&m->c; Moe *o=&m->L[li].moe;
-    int D=c->hidden, E=c->n_experts, K=g_k3_pf_top>0&&g_k3_pf_top<E?g_k3_pf_top:c->topk;
+    k3_io_start(m);
+    int D=c->hidden, E=c->n_experts, K=k31_predict_count(c);
     double t0=now_s();
     float *xn=falloc((int64_t)n*D), *sco=falloc((int64_t)n*E);
     for(int t=0;t<n;t++) rmsnorm_(xn+(int64_t)t*D,m->pf_x+(int64_t)t*D,m->L[li].post_ln,D,c->eps);
@@ -4683,17 +4702,16 @@ static void k3_prefetch_pending(Model *m){
         order[b]=e;
     }
     unsigned waiting=0;
-    k3_io_start(m);
     pthread_mutex_lock(&g_io.mx);
     waiting=g_io.waiting;
     pthread_mutex_unlock(&g_io.mx);
     int room=m->ecache[li].cap/2;
     for(int k=0;k<no&&room>0&&waiting<(unsigned)g_k3_pf_limit;k++){
         int e=order[k];
-        if(slot_lookup(m,li,e)) continue;
+        if(slot_lookup(m,li,e)||(m->spare_on&&k3_ra_find(li,e,E))) continue;
         Slot *s=k3_prefetch_slot(m,li);
         if(!s) break;
-        if(s->eid>=0) cache_unindex(m,li,s);
+        if(s->eid>=0){ cache_unindex(m,li,s); if(m->spare_on) k31_keep_evicted(m,li,s); }
         s->eid=e; s->used=0; s->pref=1;
         cache_index(m,li,s);
         m->ebytes+=(uint64_t)m->e_slot; m->pf_issued++;
@@ -5056,7 +5074,7 @@ static void k3_waves_take(Model *m, int li, K3Waves *w){
     for(;w->next<w->nm;w->next++){
         int jj=w->miss[w->next]; Slot *s=k3_step_slot(m,li);
         if(!s) break;
-        if(s->eid>=0) cache_unindex(m,li,s);
+        if(s->eid>=0){ cache_unindex(m,li,s); if(m->spare_on) k31_keep_evicted(m,li,s); }
         s->eid=w->uids[jj]; s->used=w->stamp; s->busy=1; s->pref=0;
         cache_index(m,li,s); w->sl[jj]=s;
         m->ebytes+=(uint64_t)m->e_slot;
@@ -5075,6 +5093,7 @@ static void k3_waves_take(Model *m, int li, K3Waves *w){
 static int *g_k3ra_of;                    /* [layer][expert]: its pool slot, -1 */
 static int *g_k3ra_free, g_k3ra_nfree;    /* the pool's free slots (a stack) */
 static int g_k3ra_ln=-1, g_k3ra_next;     /* the layer it reads for, the next expert to look at */
+static int g_k31_spares, g_k31_hand;
 static uint64_t g_k3ra_issued, g_k3ra_used;
 static pthread_mutex_t g_k3ra_mx=PTHREAD_MUTEX_INITIALIZER;   /* the pool's state: steps' threads (the GPU feeder) */
 static Slot *k3_ra_find(int li, int eid, int E){
@@ -5084,6 +5103,7 @@ static Slot *k3_ra_find(int li, int eid, int E){
 /* pool slot i holds nothing again */
 static void k3_ra_drop(Slot *s, int E){
     int i=(int)(s-g_k3ra);
+    if(s->ra==2) g_k31_spares--;
     if(s->ra&&s->li>=0&&s->eid>=0) g_k3ra_of[(int64_t)s->li*E+s->eid]=-1;
     s->ra=0; s->li=-1; s->eid=-1;
     g_k3ra_free[g_k3ra_nfree++]=i;
@@ -5105,20 +5125,84 @@ static void k3_ra_fill_locked(Model *m){
         g_k3ra_issued++;
     }
 }
-/* a step of layer li (a large one) reads the next MoE layer's experts ahead from here on */
-static void k3_ra_start(Model *m, int li){
+static void k3_ra_init(Model *m){
     const int E=m->c.n_experts;
     if(g_k3ra_n<0){
-        g_k3ra_n=(int)(k3_ra_gb()*1e9/(double)m->e_slot);
+        const double count=k3_ra_gb()*1e9/(double)(m->e_slot+(m->c.index_hd?8192:0));
+        const int max_slots=m->c.n_layers*E;
+        g_k3ra_n=count>=max_slots?max_slots:count>=1?(int)count:0;
         if(g_k3ra_n>0){
             g_k3ra=calloc((size_t)g_k3ra_n,sizeof(Slot));
             g_k3ra_free=malloc((size_t)g_k3ra_n*sizeof(int));
             g_k3ra_of=malloc((size_t)m->c.n_layers*E*sizeof(int));
             if(!g_k3ra||!g_k3ra_free||!g_k3ra_of){ fprintf(stderr,"OOM read-ahead slots\n"); exit(1); }
             for(int64_t k=0;k<(int64_t)m->c.n_layers*E;k++) g_k3ra_of[k]=-1;
-            for(int i=g_k3ra_n-1;i>=0;i--){ g_k3ra[i].eid=-1; g_k3ra[i].li=-1; g_k3ra[i].pin_ok=1; g_k3ra_free[g_k3ra_nfree++]=i; }
+            for(int i=g_k3ra_n-1;i>=0;i--){ g_k3ra[i].eid=-1; g_k3ra[i].li=-1; g_k3ra[i].pin_ok=2; g_k3ra_free[g_k3ra_nfree++]=i; }
         }
     }
+}
+/* The step thread alone owns this pool in small CPU steps. Keep the
+ * evicted expert by swapping descriptors, including allocation ownership.
+ * The old slot is already unindexed. Never move a reader's or a wave's slot. */
+static void k31_keep_evicted(Model *m, int li, Slot *s){
+    if(!s->used||s->pref||s->busy||s->pinned||!slot_ready(s)||!s->base) return;
+#ifdef COLI_K3_CUDA
+    /* A large prompt streams these slots to CUDA. Never replace its pinned
+     * staging with pageable memory, even before the first large prompt. */
+    if(g_k3g_on&&!s->pin_mem) return;
+#endif
+    const int E=m->c.n_experts;
+    if(k3_ra_find(li,s->eid,E)) return;
+    Slot *v=NULL;
+    if(g_k3ra_nfree&&g_k31_spares<m->spare_cap){
+        v=&g_k3ra[g_k3ra_free[--g_k3ra_nfree]];
+        g_k31_spares++;
+    } else {
+        if(!g_k31_spares) return;
+        /* CLOCK: a recently reused expert gets a second chance. */
+        for(int i=0;i<2*g_k3ra_n;i++){
+            Slot *p=&g_k3ra[g_k31_hand++];
+            if(g_k31_hand==g_k3ra_n) g_k31_hand=0;
+            if(p->ra!=2||p->busy) continue;
+            if(p->used){ p->used=0; continue; }
+            v=p;
+            g_k3ra_of[(int64_t)v->li*E+v->eid]=-1;
+            break;
+        }
+    }
+    if(!v) return;
+    Slot tmp=*v; *v=*s; *s=tmp;
+    s->ra=0; v->ra=2; v->li=li; v->used=0;
+    g_k3ra_of[(int64_t)li*E+v->eid]=(int)(v-g_k3ra);
+}
+static int k3_waves_on(void);
+/* Called between steps, after the last GPU feeder joined. Clear the
+ * previous target even after cancellation. A prompt takes the pool back
+ * before any of its readers start. No weight buffers need to be freed. */
+static void k31_spare_step(Model *m, int C){
+    if(!m->spare_cap) return;
+    const int E=m->c.n_experts;
+    int small=(int64_t)C*m->c.topk<4*E&&k3_waves_on();
+#ifdef COLI_K3_CUDA
+    if(g_k3g_on&&C>=g_k3g_min_rows) small=0;
+#endif
+    if(small&&g_k3ra_n<0){
+        k3_ra_init(m);
+        fprintf(stderr,"[K3] K3_RA_CACHE: up to %d idle read-ahead slots for evictions\n",
+                g_k3ra_n<m->spare_cap?g_k3ra_n:m->spare_cap);
+    }
+    if(g_k3ra_n<=0) return;
+    if(!small&&g_k31_spares){
+        fprintf(stderr,"[K3] prompt reclaimed %d spare expert slots\n",g_k31_spares);
+        for(int i=0;i<g_k3ra_n;i++) if(g_k3ra[i].ra==2) k3_ra_drop(&g_k3ra[i],E);
+    }
+    if(small) g_k3ra_ln=-1;
+    m->spare_on=small;
+}
+/* a step of layer li (a large one) reads the next MoE layer's experts ahead from here on */
+static void k3_ra_start(Model *m, int li){
+    const int E=m->c.n_experts;
+    k3_ra_init(m);
     if(g_k3ra_n<=0||!g_k3_pipe) return;
     int ln=-1;
     for(int i=li+1;i<m->c.n_layers;i++) if(m->L[i].sparse){ ln=i; break; }
@@ -5127,7 +5211,7 @@ static void k3_ra_start(Model *m, int li){
         /* the slots of every other layer that no step uses and no read fills go back */
         for(int i=0;i<g_k3ra_n;i++){
             Slot *s=&g_k3ra[i];
-            if(s->ra&&s->li!=ln&&s->li!=li&&!s->busy&&slot_ready(s)) k3_ra_drop(s,E);
+            if(s->ra&&!s->busy&&slot_ready(s)&&s->li!=ln&&s->li!=li) k3_ra_drop(s,E);
         }
         g_k3ra_ln=ln; g_k3ra_next=0;
     }
@@ -5136,7 +5220,7 @@ static void k3_ra_start(Model *m, int li){
 }
 /* a step is done with slot s: a pool slot goes back, and the next layer's reads take it */
 static void k3_ra_done(Model *m, Slot *s){
-    if(!s->ra) return;
+    if(s->ra!=1) return;
     pthread_mutex_lock(&g_k3ra_mx);
     if(!s->busy){ k3_ra_drop(s,m->c.n_experts); k3_ra_fill_locked(m); }
     pthread_mutex_unlock(&g_k3ra_mx);
@@ -5157,15 +5241,19 @@ static void k3_waves_issue(Model *m, int li, int nu, const int *uids,
         ehit_mark(m,li,uids[j]);
         Slot *s=slot_lookup(m,li,uids[j]);   /* resident, or a prefetch on its way */
         if(!s&&g_k3ra_n>0&&(s=k3_ra_find(li,uids[j],c->n_experts))){   /* read ahead: a read, made or on its way */
-            m->miss++; g_k3ra_used++; s->busy++;
-            if(!slot_ready(s)) k3_io_promote(s);
+            s->busy++;
+            if(s->ra==2){ m->hits++; m->spare_hits++; s->used=1; }
+            else {
+                m->miss++; g_k3ra_used++;
+                if(!slot_ready(s)) k3_io_promote(s);
+            }
             w->sl[j]=s;
             continue;
         }
         if(s){
             m->hits++; s->used=w->stamp; s->busy++;
             if(s->pref){ s->pref=0; m->pf_used++; }
-            if(!slot_ready(s)) k3_io_promote(s);
+            if(!slot_ready(s)){ m->joined++; k3_io_promote(s); }
             w->sl[j]=s;
         } else { m->miss++; w->miss[w->nm++]=j; }
     }
@@ -6852,7 +6940,7 @@ static int k3_cache_retire_one(Model *m,int li,int pass,double *back){
     int v=-1;
     for(int i=0;i<lc->n;i++){
         Slot *s=&lc->s[i];
-        if(s->pinned==K3_SLOT_GONE||s->pin_mem||s->busy||s->pref||!slot_ready(s)) continue;
+        if(s->pinned==K3_SLOT_GONE||s->busy||s->pref||!slot_ready(s)||s->pin_mem) continue;
         if(pins_only&&s->pinned!=1) continue;
         if(!s->base&&s->eid<0){ v=i; break; }
         if(!s->base||(s->pinned&&pass==0)) continue;
@@ -6924,7 +7012,7 @@ static void k3_mem_make_room(Model *m,double alloc_bytes,const char *why){
                 LCache *lc=&m->ecache[li];
                 for(int i=0;i<lc->n;i++){
                     Slot *s=&lc->s[i];
-                    if(!s->base||s->pin_mem||s->busy||s->pref||!slot_ready(s)) continue;
+                    if(s->busy||s->pref||!slot_ready(s)||!s->base||s->pin_mem) continue;
                     if(s->pinned&&pass==0) continue;
                     if(bsi<0||s->used<coldest){ bsi=i; bli=li; coldest=s->used; }
                 }
@@ -7042,6 +7130,7 @@ static float *step_chunk_ex(Model *m, const int *ids, int pos0, int C,
     Cfg *c=&m->c; int D=c->hidden;
     if(cancelled) *cancelled=0;
     if(!m->mux_rows&&k3_kv_grow_on()) k3_kv_need(m,pos0+C);   /* the rows this step is about to write */
+    k31_spare_step(m,C);
 #ifdef COLI_K3_CUDA
     {   /* a prompt step on the card: its big buffers registered with it while it runs (K3_PIN_STEP) */
         static int pin_on=-1;
@@ -8144,7 +8233,8 @@ static void serve_emap(Model *m){
     for(int i=0;i<c->n_layers;i++){
         if(!m->L[i].sparse) continue;
         for(int e=0;e<E;e++){
-            int b=(XT(resident)(i,e)?2:slot_indexed(m,i,e)?1:0)<<6;
+            Slot *spare=m->spare_on?k3_ra_find(i,e,E):NULL;
+            int b=(XT(resident)(i,e)?2:slot_indexed(m,i,e)||(spare&&spare->ra==2)?1:0)<<6;
             hex[w++]="0123456789abcdef"[b>>4]; hex[w++]="0123456789abcdef"[b&15];
         }
     }
@@ -8167,6 +8257,23 @@ static void serve_hits(Model *m){
     printf("HITS %d %d %s\n",rows,E,hex); fflush(stdout); free(hex); free(bm);
 }
 
+/* Keep prompt and earlier turns out of decode statistics. An indexed
+ * prefetch still being read is a join, even though it avoids a new read. */
+typedef struct { uint64_t hit,miss,joined,spare,wasted,cancelled,used; } K31Reads;
+static K31Reads k31_reads(const Model *m){
+    return (K31Reads){m->hits,m->miss,m->joined,m->spare_hits,m->pf_wasted,m->pf_cancelled,m->pf_used};
+}
+static void k31_reads_report(const Model *m, K31Reads start){
+    if(!m->c.index_hd||!k3_waves_on()) return;
+    const uint64_t hits=m->hits-start.hit, joined=m->joined-start.joined, misses=m->miss-start.miss;
+    if(!hits&&!misses) return;
+    const uint64_t unused=m->pf_wasted-start.wasted-(m->pf_cancelled-start.cancelled);
+    fprintf(stderr,"[K3] decode lookups: %llu ready (%llu spare), %llu in flight, %llu misses. "
+            "Prefetch: %llu used, %llu unused reads (%.2f GB), %llu cancelled unread\n",
+            (unsigned long long)(hits-joined),(unsigned long long)(m->spare_hits-start.spare),
+            (unsigned long long)joined,(unsigned long long)misses,(unsigned long long)(m->pf_used-start.used),
+            (unsigned long long)unused,unused*m->e_slot/1e9,(unsigned long long)(m->pf_cancelled-start.cancelled));
+}
 /* When a request's prefill began, and the counters then: DONE and PROF report its share. */
 typedef struct { double t0, a0, e0, d0, h0; uint64_t hit0, miss0; K3IoStat io0; } K3ReqClock;
 /* A served prompt's stages. "MoE 3291s" alone says only that the experts spent it: this says
@@ -8460,6 +8567,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     double tg=now_s();
     int forwards=1;                       /* the prefill; decode steps are counted where they run */
     K3IoStat io_reply; k3_io_stat(&io_reply);
+    const K31Reads reply_reads=k31_reads(m);
     k3d_stats_reset();
     for(int s=0;s<q->max_tok&&!cancelled;s++){
         int tk=sample_tok(lo,m->c.vocab,q->temp,q->top_p);
@@ -8537,6 +8645,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
            dt,np,gen,disk,0.0,moe>disk?moe-disk:moe,m->t_attn-a0,m->t_head-h0,forwards);
     fflush(stdout);
     k3_io_report(m,"turn");
+    k31_reads_report(m,reply_reads);
     k3_io_drives_report("the turn's prompt",&clk.io0,&io_reply);
     k3_io_drives_report("the turn's reply",&io_reply,NULL);
     k3d_report("turn",gen);
@@ -8985,6 +9094,7 @@ int main(int argc, char **argv){
     }
     double tg=now_s(); int ntok=0;
     K3IoStat io_decode; k3_io_stat(&io_decode);
+    const K31Reads decode_reads=k31_reads(&m);
     char buf[512];
     /* chat print filter: hide the XTML structure, label the channels.
      * Structural runs are <|open|>/<|close|> TAGTEXT <|sep|> — suppress them
@@ -9054,6 +9164,7 @@ int main(int argc, char **argv){
         }
     }
     k3_io_report(&m,"run");
+    k31_reads_report(&m,decode_reads);
     k3_io_drives_report("the decode",&io_decode,NULL);
     k3d_report("run",ntok);
     k3_reuse_save(&m);

@@ -1,4 +1,4 @@
-# Kimi K3.1 Pro on the RTX 4090 / 192 GiB RAM / two-NVMe machine (docs/kimi_k3.md, Kimi K3.1).
+# Kimi K3.1 Pro on the RTX 4090 / 192 GiB RAM / four-NVMe machine (docs/kimi_k3.md, Kimi K3.1).
 # K3.1 Pro is Kimi K3 post-trained, with a DSA lightning indexer on each of its 24 MLA layers
 # (dsa_config): past 2,048 positions a query row attends the 2,048 rows its layer's indexer
 # picks. kimi_k3.exe needs to be a build that reads dsa_config (checked below); the rest is K3's
@@ -34,7 +34,7 @@ param(
     [switch]$NoMirror,
     [ValidateRange(0.05,0.95)][double]$MirrorSplit = 0.5,
     # The drives' shares of a mirrored read, ';'-separated weights (the model folder, then each
-    # -ShardDir folder in order). Here E: and F: get 1.4 each, C: 0.8, D: 0.4 (35%/35%/20%/10%).
+    # -ShardDir folder in order). Here E: and F: get 1.2 each, C: 1.0, D: 0.6 (30%/30%/25%/15%).
     # Overrules -MirrorSplit (which is the 2-drive shorthand).
     [string]$MirrorSplits = '1.2;1.2;1.0;0.6',
     # At every start the engine copies to -ModelDir each model file of -ShardDir it lacks (K3_FILL:
@@ -118,7 +118,11 @@ param(
     [switch]$CpuExperts,
     # Start even when coli_cuda_k3.dll cannot do K3.1's indexer: the picks then run on the CPU,
     # which is correct to the bit but keeps a long prompt's drives and card idle for minutes
-    [switch]$AllowCpuIndexer
+    [switch]$AllowCpuIndexer,
+    # Predict up to this many candidates per row. Omit for K3_PREFETCH_TOP or the engine default.
+    [ValidateRange(1,64)][int]$PrefetchTop,
+    # Reuse idle prompt slots for evicted experts. Short sessions can use more of RamGB.
+    [ValidateRange(0,1)][int]$ReadAheadCache
 )
 $ErrorActionPreference = 'Stop'
 $EngineDir = Split-Path -Parent $PSScriptRoot
@@ -217,6 +221,8 @@ $env:K3_DIRECT = '1'
 $env:K3_PIPE = '1'
 if ($IoPerDrive -gt 0) { $env:K3_IO_PER_DRIVE = [string]$IoPerDrive } else { Remove-Item -LiteralPath Env:K3_IO_PER_DRIVE -ErrorAction SilentlyContinue }
 $env:K3_PREFETCH = [string]$Prefetch
+if ($PSBoundParameters.ContainsKey('PrefetchTop')) { $env:K3_PREFETCH_TOP = [string]$PrefetchTop }
+if ($PSBoundParameters.ContainsKey('ReadAheadCache')) { $env:K3_RA_CACHE = [string]$ReadAheadCache }
 $env:COLI_K3_CKPT = [string]$Photos
 $sessionPath = $(if ($SessionDir) { $SessionDir } else { Join-Path $ModelDir 'k3_sessions' })
 $env:K3_SESSIONS = [string]$Sessions

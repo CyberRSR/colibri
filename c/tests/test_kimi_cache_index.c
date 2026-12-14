@@ -51,6 +51,20 @@ static void check_prefetch_queues(void){
     pthread_mutex_init(&g_io.mx,NULL); pthread_cond_init(&g_io.job,NULL);
     g_io.nth=4; g_io.started=1; g_io.ndrive=4;
     g_k3_mnway=4; g_k3_mnrep[0]=3; g_k3_mirror_full=1;
+    g_io.min_ways=4;
+    Cfg cfg={.index_hd=128,.topk=16,.n_experts=896};
+    CHECK(k31_predict_count(&cfg)==8,"four-drive K3.1 default");
+    g_io.min_ways=2;
+    CHECK(k31_predict_count(&cfg)==12,"uneven mirror default changed");
+    g_io.min_ways=4;
+    g_k3_pf_explicit=1;
+    CHECK(k31_predict_count(&cfg)==12,"explicit top ignored");
+    g_k3_pf_explicit=0;
+    g_io.ndrive=2;
+    CHECK(k31_predict_count(&cfg)==12,"two-drive default changed");
+    g_io.ndrive=4;
+    cfg.index_hd=0;
+    CHECK(k31_predict_count(&cfg)==12,"other checkpoint default changed");
     for(int k=0;k<4;k++){
         g_k3_mfrac[k]=0.25;
         if(k){ g_k3_mdir[k-1][0]=k; g_io.mdrive_of[k-1][0]=k; }
@@ -83,6 +97,44 @@ static void check_prefetch_queues(void){
     g_io.nth=g_io.started=0;
     pthread_cond_destroy(&g_io.job); pthread_mutex_destroy(&g_io.mx);
     free(lc->slot_by_expert); free(lc->s); free(m.ecache);
+}
+
+static void check_spare_slots(void){
+    Model m; init_cache(&m);
+    m.c.topk=1; m.c.index_hd=16; m.e_slot=8192; m.spare_cap=2;
+    g_k3ra_gb=2*(m.e_slot+8192)/1e9;
+    k31_spare_step(&m,1);
+    CHECK(m.spare_on&&g_k3ra_n==2&&g_k3ra_nfree==2,"two spare slots");
+    unsigned char bytes[4]={1,2,3,4};
+    Slot s={.eid=0,.used=2,.base=bytes,.buf=bytes,.pin_ok=1,.pin_mem=1};
+    k31_keep_evicted(&m,0,&s);
+    Slot *a=k3_ra_find(0,0,6);
+    CHECK(a&&a->base==bytes&&a->ra==2&&a->pin_mem&&!s.base&&!s.pin_mem&&s.pin_ok==2,"spare did not exchange buffers");
+    if(!a) return;
+    s=(Slot){.eid=1,.used=3,.base=bytes+1,.buf=bytes+1};
+    k31_keep_evicted(&m,0,&s);
+    Slot *b=k3_ra_find(0,1,6);
+    if(!b){ CHECK(0,"second spare missing"); return; }
+    a->busy=1; b->busy=1;
+    s=(Slot){.eid=2,.used=4,.base=bytes+2,.buf=bytes+2};
+    k31_keep_evicted(&m,0,&s);
+    CHECK(s.base==bytes+2&&!k3_ra_find(0,2,6),"busy slot moved");
+    b->busy=0; b->used=1;
+    k31_keep_evicted(&m,0,&s);
+    CHECK(s.base==bytes+1&&a->base==bytes&&!k3_ra_find(0,1,6)&&k3_ra_find(0,2,6)==b,
+          "clock replacement did not preserve the busy slot");
+    a->busy=0;
+    k31_spare_step(&m,24);
+    CHECK(!m.spare_on&&!g_k31_spares&&g_k3ra_nfree==2&&!k3_ra_find(0,0,6)&&!k3_ra_find(0,2,6),
+          "large step did not reclaim the pool");
+    CHECK(a->base==bytes&&a->pin_mem,"reclaim lost the pinned buffer");
+    k31_spare_step(&m,1);
+    s=(Slot){.eid=3,.used=5,.base=bytes+3,.buf=bytes+3};
+    k31_keep_evicted(&m,0,&s);
+    CHECK(g_k31_spares==1&&g_k3ra_nfree==1&&k3_ra_find(0,3,6),"spare not reusable after prompt");
+    free(g_k3ra); free(g_k3ra_of); free(g_k3ra_free);
+    g_k3ra=NULL; g_k3ra_of=NULL; g_k3ra_free=NULL; g_k3ra_n=-1;
+    free(m.ecache[0].s); free(m.ecache[0].slot_by_expert); free(m.ecache);
 }
 
 int main(void){
@@ -118,6 +170,7 @@ int main(void){
     check_lookup_scaling(44);
     check_lookup_scaling(219);
     check_prefetch_queues();
+    check_spare_slots();
     if(failures){ fprintf(stderr,"kimi cache index: %d failure(s)\n",failures); return 1; }
     puts("kimi cache index: ok");
     return 0;

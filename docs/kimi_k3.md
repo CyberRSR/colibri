@@ -91,8 +91,10 @@ four physical drives (up to eight); a RAID volume counts as one device.
 `K3_PREFETCH_ROWS`, 4, rows): after a step's attention in layer i, layer i+1's
 router applied to the blocks mixed with i+1's own AttnRes weights (`K3_PREFETCH_MIX=1`;
 0: layer i's MLP input), normed by i+1's post-attention norm, predicts the experts i+1
-will ask for, and the `K3_PREFETCH_TOP` (12) best of them that its cache lacks are read
-ahead, queued behind layer i's own reads; when i+1's routing comes, the predicted experts
+will ask for. Of the best `K3_PREFETCH_TOP` predictions per row, the ones missing
+from the cache are queued behind layer i's own reads. K3.1 with top-16 and
+four full copies on four drives defaults to 8 predictions, other setups to 12.
+All 16 selected experts still contribute. When i+1's routing comes, the predicted experts
 it did not choose leave the queue unread. A wrong prediction costs a read and a
 slot that is reused first, never a number. The run's last line says how many were
 read ahead and used and what share of the routed experts the predictions held. On the
@@ -304,7 +306,8 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 | `K3_PREFETCH` | 1 | read the next MoE layer's predicted experts ahead (decode steps) |
 | `K3_PREFETCH_ROWS` | 4 | the most rows a step may have for its prediction |
 | `K3_PREFETCH_LIMIT` | 64 | prefetches queued at once |
-| `K3_PREFETCH_TOP` | 12 | the experts a row's prediction reads ahead (16: the routing's top-k) |
+| `K3_PREFETCH_TOP` | 8 for K3.1 top-16 with at least four complete copies on four drives, else 12 | candidates per row for speculative I/O, independent of routing |
+| `K3_RA_CACHE` | 0 | K3.1 can keep evicted experts in idle prompt read-ahead slots during small CPU steps. Requires waves, pipelined reads, cache lending and spare capacity in the read-ahead budget. A large step reclaims the slots. See [measurements](kimi_k31_4090.md). |
 | `K3_PREFETCH_MIX` | 1 | predict from the next layer's own mix of the blocks (0: this layer's MLP input) |
 | `K3_WAVES` | 1 | a MoE step's experts computed in waves as their reads arrive (0: one at a time) |
 | `K3_IO_DELAY_US` | 0 | tests: every read waits this long first |

@@ -17,6 +17,8 @@ number -- which expert is in RAM only decides what is read again. Checked:
     the same logits and tokens as with K3_LEND=0, and the step said what it borrowed.
   - back: the same prompt in two steps of 600 rows: both borrow the same number of slots,
     so the first step's came back when it ended.
+  - K3.1: idle prompt slots can hold evicted experts while decoding. Check every
+    logit, then alternate short and long requests in the same process.
 
 Run by path (not a test_*.py: unittest discovery would import it):
   python tests/kimi_k3_lend_harness.py --binary ./kimi_k3 --fixture ./kimi_k31_tiny
@@ -26,6 +28,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -97,6 +100,47 @@ def check_step(binary, fixture, vocab):
     print(f"ok back: two steps of 600 rows borrowed {n2[0]} slots each (the first step's came back), the same tokens")
 
 
+def check_spares(binary, fixture, vocab):
+    from test_kimi_k3_ckpt import Serve
+
+    # Force eviction even on a large machine. Keep only a few spare slots
+    # so the test exercises replacement as well as insertion and lookup.
+    opts = {"K3_CHUNK": "8", "K3_CHECK": "1", "K3_GPU_EXPERTS": "0", "K3_PIPE": "1",
+            "K3_LOGITS_DECODE": "1", "K3_READAHEAD_GB": "0.00006", "RAM_GB": "3.7001",
+            "K3_LEND": "1", "K3_WAVES": "1"}
+    ids = [(5 + 7 * i) % (vocab - 10) + 3 for i in range(43)]
+    ref, got = [go(binary, fixture, ids, 120, dict(opts, K3_RA_CACHE=flag)) for flag in ("0", "1")]
+    same("idle prompt slots", got, ref)
+    if not got[0] or not re.search(r"\([1-9]\d* spare\)", got[2]) or re.search(r"\[K3-CHECK\] [0-9.]+s ", got[2]):
+        raise AssertionError(f"missing spare hits or changed slot bytes:\n{got[2][-1500:]}")
+    print("ok spare hits and replacements: identical prompt and decode logits and tokens")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        model = Path(tmp)
+        for name in ("config.json", "model.safetensors"):
+            shutil.copy(Path(fixture) / name, model / name)
+        shutil.copy(Path(__file__).with_name("tok_kimi_tiny.json"), model / "tokenizer.json")
+        answers = []
+        for flag in ("0", "1"):
+            env = dict(ENV, **opts, K3_RA_CACHE=flag)
+            env.update(K3_CHUNK="128", K3_SESSIONS="0", COLI_K3_CKPT="0")
+            log = model / f"serve-{flag}.log"
+            serve = Serve(binary, model, env, log)
+            try:
+                answers.append([serve.submit(prompt, 16) for prompt in
+                                ("abc", "Hello world " * 24, "xyz", "Another long phrase " * 8)])
+            finally:
+                serve.close()
+            err = log.read_text(errors="replace")
+            if serve.process.returncode or re.search(r"\[K3-CHECK\] [0-9.]+s ", err):
+                raise AssertionError(f"serve failed or changed slot bytes:\n{err[-1500:]}")
+            if flag == "1" and err.count("prompt reclaimed") < 2:
+                raise AssertionError(f"did not reclaim the pool twice:\n{err[-1500:]}")
+        if answers[0] != answers[1] or not all(n > 0 for _, n in answers[1]):
+            raise AssertionError(f"mixed-length requests differ: {answers!r}")
+    print("ok spare reclaim: two long prompts took the pool back, all four replies match")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--binary", required=True)
@@ -106,6 +150,8 @@ def main():
     vocab = cfg.get("text_config", cfg)["vocab_size"]
     check_rows(a.binary, a.fixture, vocab)
     check_step(a.binary, a.fixture, vocab)
+    if cfg.get("text_config", cfg).get("dsa_config"):
+        check_spares(a.binary, a.fixture, vocab)
     print("kimi-k3-lend: all checks passed")
     return 0
 
