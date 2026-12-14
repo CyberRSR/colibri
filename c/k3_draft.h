@@ -39,6 +39,7 @@
  * K3_DRAFT=<folder>     the draft model (config.json, model.safetensors); unset: none of this runs
  * K3_DRAFT_P=0.98       a draft is checked when its probability is at least this
  * K3_DRAFT_MAX=3        the most drafts a block carries (1..7); each is 0.43 GB of state beside the live one
+ * K3_DRAFT_ADAPT=1      K3.1 adjusts block length after verification, within K3_DRAFT_MAX
  * K3_DRAFT_MINCTX=256   the fewest context rows the ring must hold (fewer when the conversation is shorter)
  * K3_DRAFT_LOG=1        a line a block
  * K3_DRAFT_DUMP=prefix  (tests) the context rows as the device gets them (<prefix>.taps.f32) and every
@@ -69,6 +70,8 @@ typedef struct {
     float **chain[K3D_MAXN];                     /* [t-1][layer]: a KDA layer's state after the block's row t */
     float **win0, **raw;                         /* [layer]: its three windows before the block, the block's raw q, k, v */
     int max_n, minctx, log; float min_p;
+    int adapt, depth, rejected, cooldown;
+    uint64_t grows, shrinks, skipped;
     /* a request's counts */
     uint64_t s_steps, s_blocks, s_drafts, s_kept, s_passes; double s_time;
     uint64_t s_at[K3D_MAXN], s_at_ok[K3D_MAXN];
@@ -396,6 +399,8 @@ static void k3d_ready(Model *m){
     if(!g->on&&!g->orc) return;
     g->max_n=k3d_max_env();
     if(g->on&&g->max_n>g->B) g->max_n=g->B;
+    g->adapt=c->index_hd&&getenv("K3_DRAFT_ADAPT")&&atoi(getenv("K3_DRAFT_ADAPT"));
+    g->depth=g->adapt&&g->max_n>3?3:g->max_n;
     g->log=getenv("K3_DRAFT_LOG")?atoi(getenv("K3_DRAFT_LOG")):0;
     const size_t ks=(size_t)c->kda_heads*c->kda_hd*c->kda_hd;
     g->mix=falloc((int64_t)(1+K3D_MAXN)*c->hidden);
@@ -422,6 +427,26 @@ static void k3d_kda_save(Model *m, int li, const float *q, const float *k, const
         memcpy(g->win0[li]+w*cw,wins[w],cw*sizeof(float));
         memcpy(g->raw[li]+(size_t)w*(1+K3D_MAXN)*P,vecs[w],(size_t)C*P*sizeof(float));
     }
+}
+/* Only tune future work. A shorter proposal due to low confidence or
+ * limited context is not a failed prediction. Never change the sampler,
+ * the confidence floor or the number of allocated verification states. */
+static void k31_draft_feedback(K3Draft *g,int n,int accepted){
+    if(!g->adapt||!n) return;
+    const int old=g->depth;
+    if(accepted<n){
+        g->depth=accepted+1;
+        if(!accepted&&++g->rejected>=2){
+            g->cooldown=2;
+            g->rejected=0;
+        }
+    } else if(n==g->depth){
+        g->depth+=2;
+        if(g->depth>g->max_n) g->depth=g->max_n;
+    }
+    if(accepted) g->rejected=0;
+    if(g->depth>old) g->grows++;
+    if(g->depth<old) g->shrinks++;
 }
 /* The block ends on its row j: the state after that row is the live one, the rows past it gone. */
 static void k3d_settle(Model *m){
@@ -489,9 +514,12 @@ static float *k3d_step(Model *m, int tk, int pos, int room){
         g->j++; g->s_kept++;
         return k3d_row_logits(m,g->j);
     }
+    k31_draft_feedback(g,g->n,g->j);
     k3d_settle(m);
     int d[K3D_MAXN];
-    const int n=k3d_propose(m,tk,pos,room,d);
+    int n=0;
+    if(g->adapt&&g->cooldown&&room>0){ g->cooldown--; g->skipped++; }
+    else n=k3d_propose(m,tk,pos,g->adapt&&room>g->depth?g->depth:room,d);
     g->s_steps++;
     if(n<1) return step_chunk(m,&tk,pos,1);
     g->ids[0]=tk; memcpy(g->ids+1,d,(size_t)n*sizeof(int));
@@ -507,12 +535,17 @@ static float *k3d_step(Model *m, int tk, int pos, int room){
 }
 static void k3d_stats_reset(void){
     K3Draft *g=&g_k3d;
+    g->depth=g->adapt&&g->max_n>3?3:g->max_n;
+    g->rejected=g->cooldown=0;
+    g->grows=g->shrinks=g->skipped=0;
     g->s_steps=g->s_blocks=g->s_drafts=g->s_kept=g->s_passes=0; g->s_time=0.0;
     memset(g->s_at,0,sizeof g->s_at); memset(g->s_at_ok,0,sizeof g->s_at_ok);
 }
 static void k3d_report(const char *scope, int tokens){
     K3Draft *g=&g_k3d;
     if(!g->blocks||!g->s_steps) return;
+    if(g->adapt) fprintf(stderr,"[K31-DRAFT] depth %d of %d, %llu increases, %llu reductions, %llu skipped passes\n",
+        g->depth,g->max_n,(unsigned long long)g->grows,(unsigned long long)g->shrinks,(unsigned long long)g->skipped);
     char by[160]; int o=0; by[0]=0;
     for(int i=0;i<g->max_n&&o<(int)sizeof by-24;i++)
         if(g->s_at[i]) o+=snprintf(by+o,sizeof by-(size_t)o," %llu/%llu",(unsigned long long)g->s_at_ok[i],(unsigned long long)g->s_at[i]);

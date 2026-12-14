@@ -354,6 +354,7 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 | `K3_DRAFT` | unset | a draft model's folder (Inferact/Kimi-K3.1-Pro-DSpark; a CUDA build): a decode step also carries the next tokens it guesses, the reply's tokens the same ("a draft model", below) |
 | `K3_DRAFT_P` | 0.98 | a draft is checked when the draft model gives its pick this probability or more |
 | `K3_DRAFT_MAX` | 3 | the most drafts a step carries, 1..7 (each 0.43 GB of RAM: a KDA state beside the live one) |
+| `K3_DRAFT_ADAPT` | 0 | K3.1 adjusts the number of drafts after verification, within the same confidence and maximum depth settings. See [measurements](kimi_k31_4090.md). |
 | `K3_DRAFT_MINCTX` | 256 | the fewest context rows the draft model's ring must hold before it drafts (fewer when the conversation is shorter) |
 | `K3_DRAFT_LOG` | 0 | 1: a line for every block |
 | `K3_DRAFT_DUMP` | unset | tests: the context rows the card was given and every pass's picks, for `tools/k3_draft_ref.py` |

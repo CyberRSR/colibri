@@ -124,7 +124,9 @@ param(
     # Reuse idle prompt slots for evicted experts. Short sessions can use more of RamGB.
     [ValidateRange(0,1)][int]$ReadAheadCache,
     # Prioritize the shared experts in VRAM and run them beside CPU decode waves.
-    [ValidateRange(0,1)][int]$SharedDecode
+    [ValidateRange(0,1)][int]$SharedDecode,
+    # Adjust the DSpark block size after target verification, up to -DraftMax.
+    [ValidateRange(0,1)][int]$DraftAdapt
 )
 $ErrorActionPreference = 'Stop'
 $EngineDir = Split-Path -Parent $PSScriptRoot
@@ -200,6 +202,7 @@ if (!$NoDraft -and !$Cpu) {
 $env:K3_DRAFT = $draftDir
 $env:K3_DRAFT_P = [string]$DraftP
 $env:K3_DRAFT_MAX = [string]$DraftMax
+if ($PSBoundParameters.ContainsKey('DraftAdapt')) { $env:K3_DRAFT_ADAPT = [string]$DraftAdapt }
 $env:K3_DIRS = $shardDirs -join ';'
 $env:K3_MIRROR = $(if ($NoMirror) { '0' } else { '1' })
 $env:K3_MIRROR_SPLIT = [string]$MirrorSplit

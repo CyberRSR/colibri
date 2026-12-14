@@ -38,6 +38,7 @@ ENV = {"COLI_TEMP": "0", "AUTOPIN": "0", "USAGE_SAVE": "0", "K3_MAXT": "4096", "
 def go(binary, fixture, ids, ngen, extra, guesses=None):
     env = dict(os.environ, **ENV)
     env.pop("K3_DRAFT", None)
+    env.pop("K3_DRAFT_ADAPT", None)
     env.update(extra)
     made = []
     with tempfile.NamedTemporaryFile(suffix=".f32", delete=False) as tmp:
@@ -146,6 +147,26 @@ def check(binary, fixture, vocab):
     if n != len(sh[1]) or drafts > 3 or stood != drafts:
         raise AssertionError(f"a reply of 5 tokens: {n} tokens, {stood} of {drafts} drafts")
     print(f"ok short: a reply of {n} tokens carried {drafts} drafts, none past its end; the same logits and tokens")
+
+    opts = {"K3_DRAFT_MAX": "7", "K3_DRAFT_LOG": "1", "K3_DRAFT_ADAPT": "1"}
+    if "dsa_config" in json.loads((fixture / "config.json").read_text()).get("text_config", {}):
+        for label, guesses, expected, temp in (("all accepted", right, ref, {}),
+                                                ("all rejected", wrong, ref, {}),
+                                                ("sampled", sguess, sref, hot)):
+            adaptive = go(binary, fixture, ids, ngen, dict(opts, **temp), guesses)
+            same(f"adaptive {label}", adaptive, expected)
+            n, steps, kept, drafts = counts(adaptive[2])
+            if "[K31-DRAFT]" not in adaptive[2]:
+                raise AssertionError("adaptive draft path was not exercised")
+            if guesses is right and ((7, 7) not in ends(adaptive[2]) or kept != drafts):
+                raise AssertionError("adaptive draft never reached seven")
+            if guesses is wrong and (kept or drafts >= n or not re.search(r"[1-9]\d* skipped passes", adaptive[2])):
+                raise AssertionError("rejections did not back off")
+            print(f"ok adaptive {label}: {kept}/{drafts} drafts, {steps} steps, identical tokens and logits")
+        capped = go(binary, fixture, ids, ngen, dict(opts, K3_DRAFT_MAX="2"), right)
+        same("adaptive cap", capped, ref)
+        if max(n for _, n in ends(capped[2])) != 2:
+            raise AssertionError("adaptive mode did not respect maximum depth")
 
 
 def main():
