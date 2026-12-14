@@ -278,10 +278,9 @@ static char g_k3_usage[2100];   /* <snap>/.coli_usage, or COLI_USAGE */
 typedef struct { int eid; uint8_t *buf, *base; uint64_t used; int pinned;
                  _Atomic int state;   /* K3S_LOADING while a reader fills it (K3_PIPE), else K3S_READY */
                  int pref;            /* read ahead by the prefetcher, not asked for yet */
-                 int qd; unsigned qp; /* a queued read: its drive and its place in that drive's queue */
-                 int qd2; unsigned qp2;  /* the second piece's drive and place (a read cut across the drives) */
-                 int qdx[ST_MAX_MIR-1]; unsigned qpx[ST_MAX_MIR-1]; /* the 3rd..5th pieces' (N-way mirror) */
-                 int qparts, qalloc;  /* its pieces still to land; a reader making base for them (g_io.mx) */
+                 int qd[ST_MAX_MIR+1]; unsigned qp[ST_MAX_MIR+1]; /* drive and queue position per piece */
+                 int qtotal, qparts, qpref; /* pieces issued, unfinished, still in prefetch queues (g_io.mx) */
+                 int qalloc;          /* a reader making base for the pieces (g_io.mx) */
                  int busy;           /* the MoE step being computed still needs it (k3_moe_waves) */
                  int li;              /* the layer it was read for */
                  int pin_ok, pin_mem; /* a cache or working-set slot, whose bytes may be pinned
@@ -3126,9 +3125,10 @@ static void kda_forward_rows(Model *m, Layer *l, int li, const float *x, int C, 
     /* A prompt step of one sequence: every conv channel over the step's tokens, then
      * every head over them -- one parallel region each where the loop below has four
      * a token, a head's state staying in its worker's cache. Each channel and head
-     * does what it did, in token order: the conv's taps as fused adds in order (what
-     * the loop below compiles to for up to 7 taps), the head's step k3_kda_head. */
-    int by_step=C>1&&!m->mux_rows&&K<=7;
+     * uses fused taps in order, then k3_kda_head. Use this same path for a
+     * single K3.1 row. GCC can leave the scalar loop's products unfused,
+     * changing the logits depending on how many DSpark drafts followed it. */
+    int by_step=(C>1||c->index_hd>0)&&!m->mux_rows&&K<=7;
 #ifdef COLI_METAL
     if(g_k3_metal) by_step=0;
 #endif
@@ -3869,10 +3869,16 @@ static void cache_promote(Model *m,int li,Slot *dst,Slot *loaded){
  * descriptors went past them in the middle of a prompt (an open failed, and two readers that
  * called exit() at once waited for each other in k3_io_stop). Elsewhere a reader reads through
  * the engine's descriptors (pread runs concurrently on them) and has no table. */
-typedef struct { intptr_t h[K3_MIRROR_MAX+1][2][ST_MAX_SHARDS]; } K3Own;   /* [rep][direct][file]: 0 not opened yet, -1 cannot be */
+typedef struct {
+    intptr_t h[K3_MIRROR_MAX+1][2][ST_MAX_SHARDS]; /* [rep][direct][file]: 0 unopened, -1 unavailable */
 #ifdef _WIN32
-static void k3_win_read(HANDLE h, void *buf, int64_t n, int64_t off, const char *what){
-    HANDLE ev=CreateEventA(NULL,TRUE,FALSE,NULL);
+    HANDLE event;  /* one outstanding overlapped read per reader */
+#endif
+} K3Own;
+#ifdef _WIN32
+static void k3_win_read(K3Own *own, HANDLE h, void *buf, int64_t n, int64_t off, const char *what){
+    if(!own->event) own->event=CreateEventA(NULL,TRUE,FALSE,NULL);
+    HANDLE ev=own->event;
     int64_t done=0;
     while(done<n){
         DWORD rd=0, err=0;
@@ -3893,7 +3899,6 @@ static void k3_win_read(HANDLE h, void *buf, int64_t n, int64_t off, const char 
         }
         done+=rd;
     }
-    CloseHandle(ev);
 }
 #endif
 /* n bytes at off of shard fi (rep 1..K3_MIRROR_MAX: its r-th copy on another drive) into buf,
@@ -3913,7 +3918,7 @@ static void k3_io_pread(Model *m, K3Own *own, int fi, int rep, int direct, void 
             *h=w==INVALID_HANDLE_VALUE?-1:(intptr_t)w;
             if(*h==-1){ fprintf(stderr,"[K3] a reader cannot open %s (Windows error %lu)\n",path,(unsigned long)GetLastError()); fflush(stderr); }
         }
-        if(*h!=-1){ k3_win_read((HANDLE)*h,buf,n,off,what); return; }
+        if(*h!=-1){ k3_win_read(own,(HANDLE)*h,buf,n,off,what); return; }
         if(rep){ k3_io_pread(m,own,fi,0,direct,buf,n,off,what); return; }
     }
 #else
@@ -3987,8 +3992,8 @@ static void expert_read_h0(Model *m, int li, int eid, Slot *s, K3Own *own, int p
                  * bytes at the same places as the whole read's */
         int64_t a0, pad, dlen, want;
         k3_expert_window(m,er,&a0,&pad,&dlen,&want);
-        const int k=part, last=(k>=g_k3_mnway);
-        const int64_t lo=k3_mirror_cut(dlen,k-1), hi=last?dlen:k3_mirror_cut(dlen,k);
+        const int fi=er->fi[0], k=part, last=(k==g_k3_mnrep[fi]+1);
+        const int64_t lo=k3_mirror_cut(fi,dlen,k-1), hi=k3_mirror_cut(fi,dlen,k);
         const int rep=k-1;
         k3_io_pread(m,own,er->fi[0],rep,g_k3_direct?1:0,s->base+lo,hi-lo,a0+lo,"pread expert piece");
         if(last) k3_io_pread(m,own,er->fi[0],rep,0,s->base+dlen,want-dlen,a0+dlen,"pread expert tail");
@@ -4152,6 +4157,7 @@ static struct {
     int mdrive_of[K3_MIRROR_MAX][ST_MAX_SHARDS];  /* its r-th copy's device (K3_MIRROR), -1: none */
     K3IoJob q[K3_IO_DRIVES][2][K3_IOQ];           /* [drive][0: demands, 1: prefetches], rings head..tail */
     unsigned head[K3_IO_DRIVES][2], tail[K3_IO_DRIVES][2];
+    unsigned waiting;                              /* experts with at least one queued speculative piece */
     unsigned long long finished;                  /* reads completed */
     char dname[K3_IO_DRIVES][8];                  /* a device's name in the reports ("C:") */
     double rbytes[K3_IO_DRIVES], rbusy[K3_IO_DRIVES];   /* bytes each device's readers read; seconds with a read in flight */
@@ -4163,6 +4169,10 @@ static struct {
 
 typedef struct { Model *m; int drive; } K3IoArg;
 static int g_k3_io_delay_us;                      /* K3_IO_DELAY_US (tests): a slow disk, so the queues fill */
+/* Taken, promoted or cancelled. Holes in a ring do not count against K3_PREFETCH_LIMIT. */
+static void k3_io_unqueue(Slot *s){
+    if(--s->qpref==0) g_io.waiting--;
+}
 static void *k3_io_main(void *arg){
     K3IoArg a=*(K3IoArg*)arg;
     free(arg);
@@ -4180,7 +4190,8 @@ static void *k3_io_main(void *arg){
         int p=g_io.head[d][0]!=g_io.tail[d][0]?0:1;
         K3IoJob j=g_io.q[d][p][g_io.head[d][p]++%K3_IOQ];
         if(!j.s) continue;                        /* moved to the demands, or cancelled */
-        if(j.part&&!j.s->base){   /* a piece of a slot not read into before: one of its readers makes the memory */
+        if(p) k3_io_unqueue(j.s);
+        if(j.part>0&&j.part<100){   /* wait for allocation before even reading base */
             while(j.s->qalloc) pthread_cond_wait(&g_io.done,&g_io.mx);
             if(!j.s->base){
                 j.s->qalloc=1;
@@ -4199,8 +4210,8 @@ static void *k3_io_main(void *arg){
         pthread_mutex_lock(&g_io.mx);
         g_io.rbytes[d]+=(double)j.nb; g_io.rcount[d]++; g_io.qbytes[d]-=(double)j.nb;
         if(--g_io.ract[d]==0) g_io.rbusy[d]+=now_s()-g_io.ron[d];
-        if(j.part&&--j.s->qparts>0) continue;     /* the other piece is still on its way */
-        if(j.part){   /* both pieces landed: the slot is the whole read's */
+        if(--j.s->qparts>0) continue;
+        if(j.part){   /* all pieces landed */
             const ERef *er=&a.m->eref[(int64_t)j.li*a.m->c.n_experts+j.eid];
             j.s->buf=j.s->base+(er->off[0]&4095); j.s->li=j.li;
             if(g_k3_check){ j.s->ck=k3_ck_bytes(j.s->buf,(size_t)a.m->e_slot); j.s->ck_li=j.li; j.s->ck_eid=j.eid; }
@@ -4211,6 +4222,7 @@ static void *k3_io_main(void *arg){
     }
     pthread_mutex_unlock(&g_io.mx);
 #ifdef _WIN32
+    if(own->event) CloseHandle(own->event);
     for(int r=0;r<K3_MIRROR_MAX+1;r++) for(int k=0;k<2;k++) for(int i=0;i<ST_MAX_SHARDS;i++)
         if(own->h[r][k][i]&&own->h[r][k][i]!=-1) CloseHandle((HANDLE)own->h[r][k][i]);
 #endif
@@ -4263,7 +4275,7 @@ static void k3_io_start(Model *m){
         if(!path){ if(rep) g_io.mdrive_of[rep-1][fi]=-1; continue; }
         struct stat sb;
         long long id=stat(path,&sb)==0?(long long)sb.st_dev:-1;
-        if(rep&&id>=0&&k3m_any()) id+=(long long)rep<<40;   /* tests: each copy's folder a drive of its own */
+        if(rep&&id>=0&&k3m_any()) id+=(long long)g_k3_mdir[rep-1][fi]<<40; /* tests: one drive per folder */
         int k=0;
         while(k<g_io.ndrive&&dev[k]!=id) k++;
         if(k==g_io.ndrive){
@@ -4353,12 +4365,16 @@ static void k3_io_drives_report(const char *scope, const K3IoStat *from, const K
  * long prompt (most of each layer's read-ahead moved to the demands as its step began) filled its
  * prefetch queue with them, and the next read ahead was "a reader queue overflow" with no more than
  * the pool's 1,139 reads in it. */
+static int k3_io_piece_index(int part){ return part>0&&part<100?part-1:0; }
 static void k3_io_compact(int d, int p){
     unsigned h=g_io.head[d][p], t=g_io.tail[d][p], w=h;
     for(unsigned k=h;k!=t;k++){
         K3IoJob j=g_io.q[d][p][k%K3_IOQ];
         if(!j.s) continue;
-        if(w!=k){ g_io.q[d][p][w%K3_IOQ]=j; if(p){ if(j.part==2) j.s->qp2=w; else j.s->qp=w; } }
+        if(w!=k){
+            g_io.q[d][p][w%K3_IOQ]=j;
+            if(p) j.s->qp[k3_io_piece_index(j.part)]=w;
+        }
         w++;
     }
     g_io.tail[d][p]=w;
@@ -4395,7 +4411,7 @@ static void k3_io_submit(Model *m, Slot *s, int li, int eid, int prefetch){
     if(nrep>0&&whole){   /* whole, from the drive whose queue is shorter for its share */
         double best=-1; int bk=0;
         for(int k=0;k<=nrep;k++){
-            const double share=g_k3_mfrac[k]>0?g_k3_mfrac[k]:1.0/(nrep+1);
+            const double share=k3_mirror_share(fi,k);
             const double v=(g_io.qbytes[drv[k]]+(double)m->e_slot)/share;
             if(best<0||v<best){ best=v; bk=k; }
         }
@@ -4405,13 +4421,16 @@ static void k3_io_submit(Model *m, Slot *s, int li, int eid, int prefetch){
     }
     /* the queue room: one job per piece */
     for(int k=0;k<nway;k++){
-        const int need=1;
+        int need=1;
+        for(int i=0;i<k;i++) need+=drv[i]==drv[k]; /* several pieces may share a queue */
         if(!k3_io_room(drv[k],p,need)){
             pthread_mutex_unlock(&g_io.mx);   /* exit's k3_io_stop takes it: held, the process hung there */
             fprintf(stderr,"[K3] reader queue overflow\n"); exit(1);
         }
     }
-    s->qparts=nway;
+    s->qtotal=s->qparts=nway;
+    s->qpref=p?nway:0;
+    if(p) g_io.waiting++;
     for(int k=0;k<nway;k++){
         const int d=drv[k];
         int part; int64_t nb;
@@ -4419,46 +4438,37 @@ static void k3_io_submit(Model *m, Slot *s, int li, int eid, int prefetch){
         else if(nway==1){ part=0; nb=m->e_slot; }
         else {
             part=k+1;
-            const int64_t lo=k3_mirror_cut(dlen,k), hi=(k+1>=nway)?dlen:k3_mirror_cut(dlen,k+1);
+            const int64_t lo=k3_mirror_cut(fi,dlen,k), hi=k3_mirror_cut(fi,dlen,k+1);
             nb=hi-lo+((k+1>=nway&&want>dlen)?want-dlen:0);
         }
         const unsigned qp=g_io.tail[d][p];
         g_io.q[d][p][g_io.tail[d][p]++%K3_IOQ]=(K3IoJob){s,li,eid,part,nb};
         g_io.qbytes[d]+=(double)nb;
-        if(k==0){ s->qd=d; s->qp=qp; }
-        else if(k==1){ s->qd2=d; s->qp2=qp; }
-        else { s->qdx[k-2]=d; s->qpx[k-2]=qp; }
+        s->qd[k]=d; s->qp[k]=qp;
     }
     pthread_cond_broadcast(&g_io.job);
     pthread_mutex_unlock(&g_io.mx);
 }
-/* the drive and place of s's k-th piece (0: the model folder's file's, 1: its first copy's, ...) */
-static void k3_io_piece(Slot *s, int k, int *d, unsigned *qp){
-    if(k==0){ *d=s->qd; *qp=s->qp; }
-    else if(k==1){ *d=s->qd2; *qp=s->qp2; }
-    else { *d=s->qdx[k-2]; *qp=s->qpx[k-2]; }
-}
 /* is s's prefetch's k-th piece still in its queue (no reader has taken it)? Under g_io.mx */
 static int k3_io_queued_k(Slot *s, int k){
-    int d; unsigned qp;
-    k3_io_piece(s,k,&d,&qp);
-    if(d<0) return 0;
+    int d=s->qd[k]; unsigned qp=s->qp[k];
     const K3IoJob *j=&g_io.q[d][1][qp%K3_IOQ];
-    return qp-g_io.head[d][1]<g_io.tail[d][1]-g_io.head[d][1] && j->s==s && j->part==k+1;
+    return qp-g_io.head[d][1]<g_io.tail[d][1]-g_io.head[d][1] && j->s==s && k3_io_piece_index(j->part)==k;
 }
 /* A prefetch the step asks for, still queued: it moves to the demands (each piece still queued). */
 static void k3_io_promote(Slot *s){
     if(!g_io.nth) return;
     pthread_mutex_lock(&g_io.mx);
-    for(int k=0;k<s->qparts;k++){
+    int moved=0;
+    for(int k=0;k<s->qtotal&&s->qpref;k++){
         if(!k3_io_queued_k(s,k)) continue;
-        int d; unsigned qp;
-        k3_io_piece(s,k,&d,&qp);
+        int d=s->qd[k]; unsigned qp=s->qp[k];
         if(g_io.tail[d][0]-g_io.head[d][0]>=K3_IOQ) continue;   /* demands full: it is read where it waits */
         g_io.q[d][0][g_io.tail[d][0]++%K3_IOQ]=g_io.q[d][1][qp%K3_IOQ];
         g_io.q[d][1][qp%K3_IOQ].s=NULL;
-        pthread_cond_broadcast(&g_io.job);
+        k3_io_unqueue(s); moved=1;
     }
+    if(moved) pthread_cond_broadcast(&g_io.job);
     pthread_mutex_unlock(&g_io.mx);
 }
 /* A prefetch its layer's step did not ask for, still queued: it leaves the queue and its
@@ -4468,15 +4478,18 @@ static void k3_io_promote(Slot *s){
 static int k3_io_cancel(Model *m, int li, Slot *s){
     if(!g_io.nth) return 0;
     pthread_mutex_lock(&g_io.mx);
-    int queued=1;
-    for(int k=0;k<s->qparts;k++) if(!k3_io_queued_k(s,k)){ queued=0; break; }
+    /* A completed piece can have any index. A read completed between the
+     * caller's ready check and this lock cannot be counted as cancelled. */
+    int queued=s->qtotal>0&&s->qpref==s->qtotal;
+    for(int k=0;queued&&k<s->qtotal;k++) queued=k3_io_queued_k(s,k);
     if(queued){
-        for(int k=0;k<s->qparts;k++){
-            int d; unsigned qp;
-            k3_io_piece(s,k,&d,&qp);
+        for(int k=0;k<s->qtotal;k++){
+            int d=s->qd[k]; unsigned qp=s->qp[k];
             K3IoJob *j=&g_io.q[d][1][qp%K3_IOQ];
             g_io.qbytes[d]-=(double)j->nb; j->s=NULL;
+            k3_io_unqueue(s);
         }
+        s->qparts=0;
     }
     pthread_mutex_unlock(&g_io.mx);
     if(!queued) return 0;
@@ -4668,13 +4681,7 @@ static void k3_prefetch_pending(Model *m){
     unsigned waiting=0;
     k3_io_start(m);
     pthread_mutex_lock(&g_io.mx);
-    for(int d=0;d<g_io.ndrive;d++){
-        if(!g_k3_mirror_on){ waiting+=g_io.tail[d][1]-g_io.head[d][1]; continue; }
-        for(unsigned k=g_io.head[d][1];k!=g_io.tail[d][1];k++){   /* a read cut across the drives counts once */
-            const int pt=g_io.q[d][1][k%K3_IOQ].part;
-            waiting+=(pt<=1||pt>=100)||!g_io.q[d][1][k%K3_IOQ].s;
-        }
-    }
+    waiting=g_io.waiting;
     pthread_mutex_unlock(&g_io.mx);
     int room=m->ecache[li].cap/2;
     for(int k=0;k<no&&room>0&&waiting<(unsigned)g_k3_pf_limit;k++){

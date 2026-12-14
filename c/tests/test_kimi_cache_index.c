@@ -41,6 +41,50 @@ static void check_lookup_scaling(int cap){
     free(lc->slot_by_expert); free(lc->s); free(m.ecache);
 }
 
+/* No reader threads. Advance the four rings in a chosen order under the
+ * same conditions as a slow drive trailing the first three. */
+static void check_prefetch_queues(void){
+    Model m; init_cache(&m);
+    LCache *lc=m.ecache; lc->n=1;
+    Slot *s=lc->s; ERef er={.contig=1};
+    m.eref=&er; m.e_slot=65536; m.S.sizes[0]=m.e_slot;
+    pthread_mutex_init(&g_io.mx,NULL); pthread_cond_init(&g_io.job,NULL);
+    g_io.nth=4; g_io.started=1; g_io.ndrive=4;
+    g_k3_mnway=4; g_k3_mnrep[0]=3; g_k3_mirror_full=1;
+    for(int k=0;k<4;k++){
+        g_k3_mfrac[k]=0.25;
+        if(k){ g_k3_mdir[k-1][0]=k; g_io.mdrive_of[k-1][0]=k; }
+    }
+    for(int mode=0;mode<3;mode++){
+        g_k3_mirror_on=mode!=0; g_k3_io_whole=mode==1;
+        s->eid=0; cache_index(&m,0,s); m.ebytes=m.e_slot;
+        k3_io_submit(&m,s,0,0,1);
+        CHECK(g_io.waiting==1&&k3_io_cancel(&m,0,s),"mode %d: unread job not cancelled",mode);
+        CHECK(slot_ready(s)&&s->eid==-1&&!m.ebytes&&!g_io.waiting,"mode %d: cancellation state",mode);
+        s->eid=0; cache_index(&m,0,s);
+        k3_io_submit(&m,s,0,0,1);
+        for(int d=0;d<4;d++) k3_io_compact(d,1);
+        for(int k=0;k<s->qtotal;k++) CHECK(k3_io_queued_k(s,k),"lost piece %d after compaction",k);
+        if(mode==2){
+            for(int d=0;d<3;d++){
+                g_io.head[d][1]++; k3_io_unqueue(s); s->qparts--;
+            }
+            CHECK(!k3_io_cancel(&m,0,s),"cancelled a partially read expert");
+        }
+        k3_io_promote(s);
+        int last=mode==2?3:0;
+        CHECK(!g_io.waiting&&g_io.tail[last][0]==1&&g_io.q[last][0][0].s==s,
+              "mode %d: last piece not promoted",mode);
+        s->qparts=0;
+        CHECK(!k3_io_cancel(&m,0,s),"cancelled a completed read");
+        memset(g_io.head,0,sizeof g_io.head); memset(g_io.tail,0,sizeof g_io.tail);
+        memset(g_io.qbytes,0,sizeof g_io.qbytes);
+    }
+    g_io.nth=g_io.started=0;
+    pthread_cond_destroy(&g_io.job); pthread_mutex_destroy(&g_io.mx);
+    free(lc->slot_by_expert); free(lc->s); free(m.ecache);
+}
+
 int main(void){
     Model m; init_cache(&m); LCache *lc=&m.ecache[0];
     unsigned char a=1,b=2,c=3;
@@ -73,6 +117,7 @@ int main(void){
     free(lc->slot_by_expert); free(lc->s); free(m.ecache);
     check_lookup_scaling(44);
     check_lookup_scaling(219);
+    check_prefetch_queues();
     if(failures){ fprintf(stderr,"kimi cache index: %d failure(s)\n",failures); return 1; }
     puts("kimi cache index: ok");
     return 0;

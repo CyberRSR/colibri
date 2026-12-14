@@ -199,6 +199,22 @@ def check(binary, fixture, vocab, root):
         mirrored(f"N-way, {what}", got[2], n, n, ndrives=3)
         print(f"ok N-way, {what}: the same logits and tokens")
 
+    # A shard with *some* replicas in an otherwise complete four-drive
+    # mirror must still supply the entire last piece, including the EOF tail.
+    d4 = root / "drive-d" / "k3"
+    copy_dir(a, d4)
+    four = {"K3_DIRS": f"{b};{c3};{d4}", "K3_MIRROR_ANY": "1",
+            "K3_MIRROR_SPLITS": "1.2;1.2;1.0;0.6", "K3_IO_PER_DRIVE": "1"}
+    for mode in ("full", "uneven"):
+        if mode == "uneven":
+            (d4 / names[2]).unlink()
+            (c3 / names[2]).unlink()
+            (d4 / names[4]).unlink()
+        got = run(binary, a, ids, ngen, four)
+        same(f"four drives, {mode}", got, ref)
+        mirrored(f"four drives, {mode}", got[2], n, n, ndrives=4)
+        print(f"ok four drives, {mode} replicas: the same logits and tokens")
+
     partial = root / "drive-b" / "partial"
     copy_dir(b, partial, skip={names[2]})
     differ = names[3]

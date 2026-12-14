@@ -32,6 +32,7 @@ static int g_k3_mirror_on;                  /* copies registered: an expert's re
 #define K3_MIRROR_MAX ST_MAX_MIR            /* the most copies of a shard beside the model folder's file */
 static int g_k3_mnrep[ST_MAX_SHARDS];       /* shard fi's copies on other drives (0..K3_MIRROR_MAX) */
 static char *g_k3_mpath[K3_MIRROR_MAX][ST_MAX_SHARDS]; /* its r-th copy's path; NULL: none */
+static int g_k3_mdir[K3_MIRROR_MAX][ST_MAX_SHARDS]; /* copy's original K3_DIRS index + 1 */
 /* Each read of a file with copies is cut into g_k3_mnrep+1 pieces, one per drive, in proportion to
  * g_k3_mfrac (K3_MIRROR_SPLITS, the weights; default equal). With one copy the first piece is
  * K3_MIRROR_SPLIT of the bytes, as before. */
@@ -280,6 +281,8 @@ static void k3_mirror_setup(Model *m){
             S->mdfds[r][i]=compat_open_direct(mp);
 #endif
             g_k3_mpath[r][i]=strdup(mp);
+            if(!g_k3_mpath[r][i]){ fprintf(stderr,"OOM mirror path\n"); exit(1); }
+            g_k3_mdir[r][i]=k+1;
             g_k3_mnrep[i]++;
             if(!r){ n++; bytes+=(double)S->sizes[i]; }
         }
@@ -331,13 +334,23 @@ static void k3_mirror_setup(Model *m){
             n,S->nfd,bytes/1e9,g_k3_mnway,shares,whole);
 }
 
-/* where a read of dlen bytes (a 4 KiB multiple) is cut before piece k (1..nway-1): a 4 KiB multiple
- * inside it, the cumulative share of the pieces before it. k3_mirror_cut(dlen,0)=0, (dlen,nway)=dlen. */
-static int64_t k3_mirror_cut(int64_t dlen, int k){
+/* Missing copies can leave different subsets of drives for adjacent shards. */
+static double k3_mirror_share(int fi, int k){
+    const int dir=k?g_k3_mdir[k-1][fi]:0;
+    return g_k3_mfrac[dir<g_k3_mnway?dir:k];
+}
+/* Both the queue and the reader use the shard's own cuts, aligned to 4 KiB. */
+static int64_t k3_mirror_cut(int fi, int64_t dlen, int k){
+    const int nway=1+g_k3_mnrep[fi];
     if(k<=0) return 0;
-    if(k>=g_k3_mnway) return dlen;
+    if(k>=nway) return dlen;
     if(dlen<8192) return dlen>0?dlen:0;
-    double frac=0; for(int j=0;j<k;j++) frac+=g_k3_mfrac[j];
+    double frac=0; for(int j=0;j<k;j++) frac+=k3_mirror_share(fi,j);
+    if(nway<g_k3_mnway){
+        double total=frac;
+        for(int j=k;j<nway;j++) total+=k3_mirror_share(fi,j);
+        frac/=total;
+    }
     int64_t c=(int64_t)((double)dlen*frac)&~(int64_t)4095;
     if(c<4096) c=4096;
     if(c>dlen-4096) c=dlen-4096;

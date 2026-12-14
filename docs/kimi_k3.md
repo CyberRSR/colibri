@@ -177,6 +177,10 @@ three drives get six readers and four drives get eight. The startup line
 
 ## Mirrored on four drives (every file whole on each)
 
+For the Kimi K3.1 Pro Windows install, see [launcher settings and checks](kimi_k31_4090.md).
+When the number of copies differs by file, the last piece of each read
+extends to the end of that file's expert. Only the available copies share the read.
+
 For a **mirror** layout -- every model file whole on every drive, 1.45 TB each -- the engine cuts
 each expert's read into a piece per drive, in proportion to `K3_MIRROR_SPLITS`. This is the
 alternative to the split layout above: it needs the full model on each drive, but every read uses
