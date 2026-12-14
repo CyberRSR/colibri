@@ -38,7 +38,7 @@ from pathlib import Path
 ENV = {"COLI_TEMP": "0", "AUTOPIN": "0", "USAGE_SAVE": "0", "K3_MAXT": "4096", "K3_EXPERT_GB": "0.00002",
        "K3_LOGITS_DECODE": "1", "K3_CHUNK": "16", "K3_PIPE": "1", "K3_IO_PER_DRIVE": "2", "K3_PREFETCH": "1"}
 CLEAR = ("K3_DIRS", "K3_MIRROR", "K3_MIRROR_SPLIT", "K3_MIRROR_SPLITS", "K3_MIRROR_ANY", "K3_FILL", "K3_FILL_KEEP_GB", "K3_DIRECT",
-         "K3_IO_DELAY_US", "K3_IO_THREADS", "K3_LOAD_THREADS", "K3_DRAFT", "K3_DRAFT_ORACLE")
+         "K3_IO_DELAY_US", "K3_IO_THREADS", "K3_LOAD_THREADS", "K3_DRAFT", "K3_DRAFT_ORACLE", "K3_IO_ADAPT")
 DTYPE_ORDER = ["BOOL", "U8", "I8", "F8_E5M2", "F8_E4M3", "I16", "U16", "F16", "BF16",
                "I32", "U32", "F32", "F64", "I64", "U64"]
 
@@ -278,6 +278,41 @@ def check(binary, fixture, vocab, root):
     print(f"ok no room: nothing copied, {len(lacks)} shards read from the other folder alone; the same logits and tokens")
 
 
+def check_adaptive(binary, root):
+    # The tiny expert fits in a page. Generate larger experts so all
+    # four readers get actual bytes and warm up their rate estimates.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    import make_kimi_k3_tiny as gen
+
+    gen.MOE_INTER = gen.LATENT = 256
+    gen.CONFIG.update(moe_intermediate_size=256, routed_expert_hidden_size=256)
+    tensors = gen.build_tensors(gen.np.random.default_rng(gen.SEED))
+    tensors.update(gen.indexer_tensors(gen.np.random.default_rng(gen.DSA_SEED)))
+    model = root / "adaptive"
+    model.mkdir()
+    gen.write_safetensors(model / "model.safetensors", tensors)
+    (model / "config.json").write_text(json.dumps(gen.k31_config()))
+    a, b, c, d = [root / name / "adaptive" for name in "abcd"]
+    names = lay_out(model, a)
+    for drive in (b, c, d):
+        copy_dir(a, drive)
+    ids = [(5 + i * 7) % (gen.VOCAB - 10) + 3 for i in range(40)]
+    base = dict(K3_CHECK="1", K3_CHUNK="4", K3_EXPERT_GB="0.001", K3_GPU_EXPERTS="0", K3_DIRECT="1")
+    ref = run(binary, a, ids, 72, base)
+    for mode in ("full", "uneven"):
+        if mode == "uneven":
+            (d / names[2]).unlink()
+            (c / names[2]).unlink()
+            (d / names[4]).unlink()
+        cfg = dict(base, K3_DIRS=f"{b};{c};{d}", K3_MIRROR_ANY="1", K3_IO_ADAPT="1",
+                   K3_IO_PER_DRIVE="1", K3_MIRROR_SPLITS="1.2;1.2;1.0;0.6")
+        got = run(binary, a, ids, 72, cfg)
+        same(f"adaptive four drives, {mode}", got, ref)
+        if not re.search(r"[1-9]\d* adjusted reads", got[2]) or re.search(r"\[K3-CHECK\] [0-9.]+s ", got[2]):
+            raise AssertionError(f"adaptive reader failed:\n{got[2][-1500:]}")
+        print(f"ok adaptive four drives, {mode} replicas: identical bytes")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
@@ -288,6 +323,8 @@ def main():
     vocab = int((cfg.get("text_config") or cfg)["vocab_size"])
     with tempfile.TemporaryDirectory(prefix="k3mirror-") as tmp:
         check(os.path.abspath(args.binary), fixture, vocab, Path(tmp))
+        if "dsa_config" in cfg.get("text_config", cfg):
+            check_adaptive(os.path.abspath(args.binary), Path(tmp))
     return 0
 
 

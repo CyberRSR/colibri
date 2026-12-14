@@ -36,7 +36,7 @@ def package(exe, output, k3_cuda):
         files[name] = Path(__file__).with_name(name)
     data = {name: path.read_bytes() for name, path in files.items()}
     markers = (b"K3_MIRROR_SPLITS", b"dsa_config", b"K3_DRAFT_MAX", b"K3_MX_DECODE",
-               b"K3_RA_CACHE", b"K3_CPU_DECODE", b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT")
+               b"K3_RA_CACHE", b"K3_CPU_DECODE", b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT", b"K3_IO_ADAPT")
     if any(key not in data["kimi_k3.exe"] for key in markers):
         raise SystemExit("The executable lacks current Kimi K3.1 features")
     if any(key not in data["coli_cuda_k3.dll"] for key in
@@ -44,7 +44,7 @@ def package(exe, output, k3_cuda):
         raise SystemExit("The K3 CUDA DLL lacks current Kimi K3.1 features")
     launcher = data["tools/start_kimi_k31_pro_4090.ps1"]
     if any(key not in launcher for key in (b"K3_MIRROR_SPLITS", b"K3_PREFETCH_TOP", b"K3_RA_CACHE",
-                                            b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT")):
+                                            b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT", b"K3_IO_ADAPT")):
         raise SystemExit("Wrong launcher")
     guide = data["docs/kimi_k31_4090.md"].replace(b"](kimi_k3.md)", b"](docs/kimi_k3.md)")
     data["README-KIMI-K31-PRO-4090.md"] = guide

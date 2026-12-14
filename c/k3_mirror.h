@@ -339,7 +339,14 @@ static double k3_mirror_share(int fi, int k){
     const int dir=k?g_k3_mdir[k-1][fi]:0;
     return g_k3_mfrac[dir<g_k3_mnway?dir:k];
 }
-/* Both the queue and the reader use the shard's own cuts, aligned to 4 KiB. */
+static int64_t k3_aligned_cut(int64_t dlen,double frac){
+    if(dlen<8192) return dlen>0?dlen:0;
+    int64_t c=(int64_t)((double)dlen*frac)&~(int64_t)4095;
+    if(c<4096) c=4096;
+    if(c>dlen-4096) c=dlen-4096;
+    return c;
+}
+/* A shard's own cuts, aligned to 4 KiB. */
 static int64_t k3_mirror_cut(int fi, int64_t dlen, int k){
     const int nway=1+g_k3_mnrep[fi];
     if(k<=0) return 0;
@@ -351,9 +358,6 @@ static int64_t k3_mirror_cut(int fi, int64_t dlen, int k){
         for(int j=k;j<nway;j++) total+=k3_mirror_share(fi,j);
         frac/=total;
     }
-    int64_t c=(int64_t)((double)dlen*frac)&~(int64_t)4095;
-    if(c<4096) c=4096;
-    if(c>dlen-4096) c=dlen-4096;
-    return c;
+    return k3_aligned_cut(dlen,frac);
 }
 #endif

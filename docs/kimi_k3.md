@@ -327,6 +327,7 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 | `K3_MIRROR` | 1 | a shard file of the model's folder whole in `K3_DIRS` folders on other drives too (the same size and header): each expert's read cut into a piece per drive, all of them at once ("the weights on the drives", below); 0 = each file from one drive |
 | `K3_MIRROR_SPLITS` | equal | the drives' shares of such a read, ';'-separated weights (the model folder, then each copy in `K3_DIRS`'s order). With 4 drives: `1;1;1;1`; a slower drive gets a smaller weight |
 | `K3_MIRROR_SPLIT` | 0.6 | with one copy, the model folder's share (overruled by `K3_MIRROR_SPLITS`) |
+| `K3_IO_ADAPT` | 0 | K3.1 adjusts split reads from per-drive service time and limits speculative work when queues build up. See [measurements](kimi_k31_4090.md). |
 | `K3_MIRROR_ROWS` | 16 | a step of more rows (a prompt's) reads each expert whole instead, from the drive whose queue is shorter for its share; -1: every read cut, 0: none |
 | `K3_FILL` | 0 | at the start, every `*.safetensors` of the `K3_DIRS` folders that the model's folder lacks is copied there first (the launcher: 1) |
 | `K3_FILL_KEEP_GB` | 64 | ... as long as its drive keeps this much free (the launcher: the session files' `-SessionDiskGB` plus 64) |

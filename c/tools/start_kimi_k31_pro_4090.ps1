@@ -126,7 +126,9 @@ param(
     # Prioritize the shared experts in VRAM and run them beside CPU decode waves.
     [ValidateRange(0,1)][int]$SharedDecode,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
-    [ValidateRange(0,1)][int]$DraftAdapt
+    [ValidateRange(0,1)][int]$DraftAdapt,
+    # Tune mirror shares from actual read times and cap queued speculative reads.
+    [ValidateRange(0,1)][int]$IoAdapt
 )
 $ErrorActionPreference = 'Stop'
 $EngineDir = Split-Path -Parent $PSScriptRoot
@@ -229,6 +231,7 @@ $env:K3_PREFETCH = [string]$Prefetch
 if ($PSBoundParameters.ContainsKey('PrefetchTop')) { $env:K3_PREFETCH_TOP = [string]$PrefetchTop }
 if ($PSBoundParameters.ContainsKey('ReadAheadCache')) { $env:K3_RA_CACHE = [string]$ReadAheadCache }
 if ($PSBoundParameters.ContainsKey('SharedDecode')) { $env:K3_SHARED_DECODE = [string]$SharedDecode }
+if ($PSBoundParameters.ContainsKey('IoAdapt')) { $env:K3_IO_ADAPT = [string]$IoAdapt }
 $env:COLI_K3_CKPT = [string]$Photos
 $sessionPath = $(if ($SessionDir) { $SessionDir } else { Join-Path $ModelDir 'k3_sessions' })
 $env:K3_SESSIONS = [string]$Sessions

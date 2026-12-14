@@ -94,6 +94,37 @@ static void check_prefetch_queues(void){
         memset(g_io.head,0,sizeof g_io.head); memset(g_io.tail,0,sizeof g_io.tail);
         memset(g_io.qbytes,0,sizeof g_io.qbytes);
     }
+    /* A queued expert keeps its original cuts when the rates change.
+     * The final job covers the short tail beyond the aligned window. */
+    const int drv[]={0,1,2,3}, repeated[]={0,1,1,3};
+    int64_t cut[5];
+    g_io.adapt=1;
+    CHECK(!k31_drive_cuts(0,drv,4,65536,cut),"untrained rates changed the split");
+    for(int d=0;d<4;d++){
+        K31Drive *v=&g_io.speed[d]; v->readers=1;
+        for(int i=0;i<128;i++) k31_drive_sample(v,16384,d==2?0.008:0.002);
+        CHECK(v->rate>0&&v->latency>0,"no sample");
+    }
+    CHECK(!k31_drive_cuts(0,repeated,4,65536,cut),"duplicate drive treated as independent");
+    CHECK(k31_drive_cuts(0,drv,4,65536,cut)&&cut[3]-cut[2]<cut[1],"slower drive did not get less");
+    CHECK(k31_prefetch_room(10,65536)>0,"idle drives blocked prefetch");
+    g_io.qbytes[2]=65536;
+    CHECK(k31_prefetch_room(10,65536)==0,"overloaded drive allowed speculative work");
+    g_io.qbytes[2]=0;
+    m.e_slot=m.S.sizes[0]=65536+127;
+    s->eid=0; cache_index(&m,0,s); m.ebytes=m.e_slot;
+    k3_io_submit(&m,s,0,0,1);
+    g_io.speed[2].rate*=16;
+    int64_t at=0;
+    for(int k=0;k<4;k++){
+        const K3IoJob *job=&g_io.q[k][1][0];
+        CHECK(job->lo==at&&job->lo==cut[k]&&job->nb>=0,"gap or overlap in piece %d",k);
+        at+=job->nb;
+    }
+    CHECK(at==m.e_slot&&g_io.balanced==1,"lost final tail");
+    CHECK(k3_io_cancel(&m,0,s)&&!g_io.waiting,"could not cancel adjusted read");
+    for(int k=0;k<4;k++) CHECK(g_io.qbytes[k]==0,"queue accounting on cancellation");
+    g_io.adapt=0;
     g_io.nth=g_io.started=0;
     pthread_cond_destroy(&g_io.job); pthread_mutex_destroy(&g_io.mx);
     free(lc->slot_by_expert); free(lc->s); free(m.ecache);
