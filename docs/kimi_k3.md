@@ -298,6 +298,8 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 | `K3_VK_UP` | unset | old switch, a number read as `COLI_VK_TIER_RATE` when that is unset; `auto` does nothing |
 | `K3_DIRECT` | 1 | O_DIRECT expert reads (0 = buffered + WILLNEED) |
 | `K3_IDOT` | 1 | int8-activation expert matmuls (0 = exact-float kernel) |
+| `K3_MX_DECODE` | 1 | K3.1 CPU MXFP4 expert batches of up to eight rows on AVX2/FMA |
+| `K3_CPU_DECODE` | 1 | K3.1 CPU int4 matrices with groups of 64 for one to four rows, plus SIMD expert selection on AVX2/FMA |
 | `K3_PIPE` | 1 | expert reads on reader threads, beside the compute |
 | `K3_IO_PER_DRIVE` | 2; 3 with copies | readers per physical storage device (up to 8 devices; 3 when every expert file is whole on two drives, `K3_MIRROR`: a third reader slowed the cut layout's decode and sped up the copies') |
 | `K3_IO_THREADS` | — | that many readers on one queue instead (`K3_LOAD_THREADS`, the old loader's size, is read as this); 0 = reads on the caller |

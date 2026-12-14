@@ -62,6 +62,7 @@
  *   K3_DIRECT=0|1        O_DIRECT expert reads (default 1; buffered fallback)
  *   K3_IDOT=0|1          int8-activation expert matmuls (default 1; 0 = float)
  *   K3_MX_DECODE=0|1     K3.1 small CPU expert waves on AVX2/FMA (default 1)
+ *   K3_CPU_DECODE=0|1    K3.1 small int4 CPU batches and SIMD router picks (default 1)
  *   K3_PIPE=0|1          expert reads on reader threads, beside the compute (default 1)
  *   K3_IO_PER_DRIVE=N    readers per storage device the shards are on (default 2; 3 when
  *                        the files have copies on another drive, K3_MIRROR)
@@ -721,6 +722,7 @@ static void rmsnorm_(float *out, const float *x, const float *w, int D, float ep
  * attention: k3_dsa_pick's list (the positions in ascending order, ties to the lower one) is
  * what the CPU's loop gathers and what the GPU's core gets as a mask. */
 static int g_k3_dsa_on;                    /* load_cfg: the checkpoint has dsa_config, K3_DSA != 0 */
+static int g_k31_cpu_decode;                /* K3.1 CPU int4 and router paths */
 static int k3_dsa_indexer_on(void){ return g_k3_dsa_on; }
 static unsigned long long g_k3_dsa_rows, g_k3_dsa_pos;   /* rows selected for, positions scored */
 static unsigned long long g_k3_dsa_gpu_rows;             /* of them on the GPU (k3cu_dsa_mask) */
@@ -1219,6 +1221,10 @@ static void w_matmul(float *y, const float *x, const W *w, int S){
         if(coli_ggml_matmul(y,&v,x,S)){ fprintf(stderr,"w_matmul: ggml type %d failed\n",w->fmt-100); exit(1); }
     }
     else if(w->fmt==1) matmul_q(y,x,w->q8,w->s,S,w->I,w->O);
+#if defined(__AVX2__) && defined(__FMA__)
+    else if(w->fmt==4&&g_k31_cpu_decode&&S>=1&&S<=4&&w->gs==64&&w->I%64==0)
+        k31_i4_decode(y,x,w->q4,w->s,S,w->I,w->O);
+#endif
     else if(w->fmt==4) matmul_i4_grouped(y,x,w->q4,w->s,S,w->I,w->O,w->gs);
     else { fprintf(stderr,"w_matmul: bad fmt %d\n",w->fmt); exit(1); }
 }
@@ -2248,6 +2254,7 @@ static void load_cfg(Cfg *c, const char *snap){
     if(e&&e->t==J_NUM) c->eos[c->n_eos++]=(int)e->num;
     else if(e&&e->t==J_ARR) for(int i=0;i<e->len&&c->n_eos<8;i++) c->eos[c->n_eos++]=(int)e->kids[i]->num;
     g_k3_dsa_on=c->index_hd>0;
+    g_k31_cpu_decode=g_k3_dsa_on&&(!getenv("K3_CPU_DECODE")||atoi(getenv("K3_CPU_DECODE")));
     free(buf); (void)arena;
 }
 
@@ -4662,6 +4669,17 @@ static Slot *k3_prefetch_slot(Model *m, int li){
     }
     return lru>=0?&lc->s[lru]:NULL;
 }
+/* Preserve the sigmoid used for routing. The next layer's speculative
+ * router can also use exp_f8 instead of calling exp_f for each expert. */
+static inline void k3_sigmoid_row(float *st,int E){
+    int e=0;
+#ifdef EXP_F8
+    const __m256 one=_mm256_set1_ps(1.f), sgn=_mm256_set1_ps(-0.f);
+    for(;e+8<=E;e+=8)
+        _mm256_storeu_ps(st+e,_mm256_div_ps(one,_mm256_add_ps(one,exp_f8(_mm256_xor_ps(_mm256_loadu_ps(st+e),sgn)))));
+#endif
+    for(;e<E;e++) st[e]=sigmoidf_(st[e]);
+}
 static Slot *k3_ra_find(int li, int eid, int E);
 static void k31_keep_evicted(Model *m, int li, Slot *s);
 static int k31_predict_count(const Cfg *c){
@@ -4685,9 +4703,16 @@ static void k3_prefetch_pending(Model *m){
     if(!order||!votes){ fprintf(stderr,"OOM prefetch\n"); exit(1); }
     for(int t=0;t<n;t++){
         float *v=sco+(int64_t)t*E;
-        for(int e=0;e<E;e++) v[e]=sigmoidf_(v[e])+o->rbias[e];
+        if(g_k31_cpu_decode){
+            k3_sigmoid_row(v,E);
+            for(int e=0;e<E;e++) v[e]+=o->rbias[e];
+        } else for(int e=0;e<E;e++) v[e]=sigmoidf_(v[e])+o->rbias[e];
         for(int j=0;j<K;j++){
             int best=-1; float bv=-INFINITY;
+#if defined(__AVX2__) && defined(__FMA__)
+            if(g_k31_cpu_decode) best=k31_best_score(v,E,bv);
+            else
+#endif
             for(int e=0;e<E;e++) if(v[e]>bv){ bv=v[e]; best=e; }
             if(best<0) break;
             v[best]=-INFINITY;
@@ -6290,21 +6315,19 @@ static void k3_moe_route(Model *m, Moe *o, int li, float *sco, int C, int *idxs,
     #pragma omp parallel for schedule(static) if(C>1)
     for(int t=0;t<C;t++){
         float *st=sco+(int64_t)t*E;
-        int e0=0;
-#ifdef EXP_F8
-        {
-            const __m256 one=_mm256_set1_ps(1.f), sgn=_mm256_set1_ps(-0.f);
-            for(;e0+8<=E;e0+=8)
-                _mm256_storeu_ps(st+e0,_mm256_div_ps(one,_mm256_add_ps(one,exp_f8(_mm256_xor_ps(_mm256_loadu_ps(st+e0),sgn)))));
-        }
-#endif
-        for(int e=e0;e<E;e++) st[e]=sigmoidf_(st[e]);
+        k3_sigmoid_row(st,E);
         int *idx=idxs+(int64_t)t*K; float *wsel=wsels+(int64_t)t*K;
         uint8_t taken[4096]; float svs[4096];
         const int fast=E<=4096;
         if(fast) for(int e=0;e<E;e++){ taken[e]=0; svs[e]=st[e]+o->rbias[e]; }
         for(int kk=0;kk<K;kk++){
             int best=-1; float bv=-1e30f;
+#if defined(__AVX2__) && defined(__FMA__)
+            if(fast&&g_k31_cpu_decode){
+                best=k31_best_score(svs,E,bv);
+                if(best>=0) svs[best]=-INFINITY;
+            } else
+#endif
             if(fast){
                 for(int e=0;e<E;e++) if(!taken[e]&&svs[e]>bv){ bv=svs[e]; best=e; }
             } else

@@ -1,5 +1,5 @@
-/* Compare complete K3.1 MXFP4 waves with quant.h, including SiTU and
- * requantization. Pass "bench" to stream full-sized experts from RAM. */
+/* Compare K3.1 routing, int4 and complete MXFP4 waves with the older paths.
+ * Pass "bench" for full-size experts or "dense" for int4 matrices. */
 #define main k31_unused_main
 #include "../kimi_k3.c"
 #undef main
@@ -9,6 +9,95 @@ static uint32_t seed=37;
 static uint32_t next_bits(void){
     seed=1664525u*seed+1013904223u;
     return seed>>8;
+}
+
+static int check_best(void){
+    float v[896];
+    for(int n=1;n<=896;n++){
+        for(int i=0;i<n;i++) v[i]=(float)(next_bits()%17)-8;
+        v[0]=NAN;
+        if(n>5) v[4]=v[n-1]=INFINITY;
+        for(int k=0;k<16;k++){
+            float bv=k%2?-1e30f:-INFINITY;
+            int best=-1;
+            for(int i=0;i<n;i++) if(v[i]>bv){ bv=v[i]; best=i; }
+            if(k31_best_score(v,n,k%2?-1e30f:-INFINITY)!=best) return 1;
+            if(best<0) break;
+            v[best]=-INFINITY;
+        }
+    }
+    for(int i=0;i<896;i++) v[i]=i%2?NAN:-INFINITY;
+    if(k31_best_score(v,896,-INFINITY)!=-1) return 1;
+    v[79]=-0.f; v[80]=0.f;
+    if(k31_best_score(v,896,-1e30f)!=79) return 1;
+    v[79]=v[80]=-1e30f;
+    return k31_best_score(v,896,-1e30f)!=-1;
+}
+
+static int check_router(void){
+    Model *m=calloc(1,sizeof *m);
+    if(!m) return 1;
+    enum { E=896, K=16, C=4 };
+    m->c.topk=K; m->c.n_experts=E; m->c.index_hd=128;
+    float raw[C*E], st[C*E], bias[E], weights[2][C*K];
+    int idx[2][C*K], kept[2][C], saved=g_k31_cpu_decode, bad=0;
+    Moe o={.rbias=bias};
+    for(int e=0;e<E;e++){
+        bias[e]=(float)(e%7)*0.0625f;
+        raw[e]=0.f;                         /* many ties */
+        raw[E+e]=(float)(e-400);             /* sigmoid saturation */
+        raw[2*E+e]=((int)(next_bits()%2001)-1000)*0.006f;
+        raw[3*E+e]=e%17?0.f:3.f;
+    }
+    for(int mode=0;mode<2;mode++){
+        g_k31_cpu_decode=mode;
+        memcpy(st,raw,sizeof st);
+        k3_moe_route(m,&o,0,st,C,idx[mode],weights[mode],kept[mode]);
+        for(int i=0;i<C*E;i++) if(st[i]!=sigmoidf_(raw[i])) bad=1;
+    }
+    g_k31_cpu_decode=saved;
+    free(m);
+    return bad||memcmp(idx[0],idx[1],sizeof idx[0])||memcmp(kept[0],kept[1],sizeof kept[0])||
+           memcmp(weights[0],weights[1],sizeof weights[0]);
+}
+
+static double median9(double *ms){
+    for(int i=0;i<9;i++) for(int j=i+1;j<9;j++)
+        if(ms[i]>ms[j]){ double t=ms[i]; ms[i]=ms[j]; ms[j]=t; }
+    return ms[4];
+}
+
+static int check_i4(int I,int O,int count,int bench){
+    const size_t weights=(size_t)I*O*count;
+    uint8_t *q=malloc(weights/2);
+    float *sc=falloc(weights/64), *x=falloc(4*I), *ref=falloc(4*O*count), *out=falloc(4*O*count);
+    if(!q) return 1;
+    for(size_t i=0;i<weights/2;i++) q[i]=(uint8_t)next_bits();
+    for(size_t i=0;i<weights/64;i++) sc[i]=(next_bits()%1234+1)*1e-5f;
+    for(int i=0;i<4*I;i++) x[i]=((int)(next_bits()%8191)-4095)*0.0007f;
+    int bad=0;
+    for(int r=1;r<=4;r++){
+        double ms[2][9];
+        size_t bytes=(size_t)r*O*count*sizeof(float);
+        for(int trial=0;trial<(bench?10:1);trial++){
+            memset(out,0xff,bytes);
+            for(int z=0;z<2;z++){
+                int fast=(trial+z)&1;
+                double start=now_s();
+                for(int j=0;j<count;j++){
+                    size_t base=(size_t)j*I*O;
+                    if(fast) k31_i4_decode(out+j*r*O,x,q+base/2,sc+base/64,r,I,O);
+                    else matmul_i4_grouped(ref+j*r*O,x,q+base/2,sc+base/64,r,I,O,64);
+                }
+                if(trial) ms[fast][trial-1]=1e3*(now_s()-start);
+            }
+            if(memcmp(ref,out,bytes)) bad=1;
+        }
+        if(bench) printf("int4 %dx%d x%d, rows %d: old %.3f ms, small %.3f ms\n",
+                        I,O,count,r,median9(ms[0]),median9(ms[1]));
+    }
+    free(x); free(q); free(sc); free(ref); free(out);
+    return bad;
 }
 
 static int check(int lt, int mi, int ne, int rows, int bench){
@@ -56,10 +145,8 @@ static int check(int lt, int mi, int ne, int rows, int bench){
             ms[fast][i]=1e3*(now_s()-t);
             if(memcmp(ref,out,bytes)) bad=1;
         }
-        for(int f=0;f<2;f++) for(int i=0;i<9;i++) for(int j=i+1;j<9;j++)
-            if(ms[f][i]>ms[f][j]){ double t=ms[f][i]; ms[f][i]=ms[f][j]; ms[f][j]=t; }
         printf("%d experts, %d rows each, %.1f MB, median of 9: old %.3f ms, small %.3f ms\n",
-               ne,rows,ne*m->e_slot/1e6,ms[0][4],ms[1][4]);
+               ne,rows,ne*m->e_slot/1e6,median9(ms[0]),median9(ms[1]));
     }
     if(bad) fprintf(stderr,"K3.1 wave differs: lt=%d mi=%d rows=%d\n",lt,mi,rows);
     for(int j=0;j<ne;j++) free(sl[j]->base);
@@ -71,6 +158,12 @@ static int check(int lt, int mi, int ne, int rows, int bench){
 int main(int argc,char **argv){
 #if defined(__AVX2__) && defined(__FMA__)
     int bad=check(96,160,8,0,0)+check(32,32,1,1,0)+check(3584,3072,1,3,0);
+    if(check_best()||check_router()){ fprintf(stderr,"K3.1 router mismatch\n"); bad++; }
+    bad+=check_i4(64,17,1,0)+check_i4(320,33,1,0);
+    if(argc>1&&!strcmp(argv[1],"dense")){
+        bad+=check_i4(7168,6144,10,1);
+        bad+=check_i4(3584,7168,16,1);
+    }
     if(argc>1&&!strcmp(argv[1],"bench"))
         for(int r=1;r<=4;r++) bad+=check(3584,3072,16,r,1);
     puts(bad?"K3.1 decode: FAIL":"K3.1 decode: identical output bytes");
