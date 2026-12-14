@@ -61,6 +61,7 @@
  *                        IMPLEMENTED; all ops fall through to CPU).
  *   K3_DIRECT=0|1        O_DIRECT expert reads (default 1; buffered fallback)
  *   K3_IDOT=0|1          int8-activation expert matmuls (default 1; 0 = float)
+ *   K3_MX_DECODE=0|1     K3.1 small CPU expert waves on AVX2/FMA (default 1)
  *   K3_PIPE=0|1          expert reads on reader threads, beside the compute (default 1)
  *   K3_IO_PER_DRIVE=N    readers per storage device the shards are on (default 2; 3 when
  *                        the files have copies on another drive, K3_MIRROR)
@@ -166,6 +167,7 @@
 #include "ggml_view.h"
 #include "tok.h"
 #include "quant.h"
+#include "k31_decode.h"
 #include "exp_f.h"
 #include "k3_vision.h"   /* Kimi K3.1's vision tower: a picture's rows for the language model (images) */
 #ifdef COLI_CUDA
@@ -1272,6 +1274,7 @@ static int g_k3_cuda=0;                  /* K3_CUDA=1: MXFP4 routed experts on C
 #endif
 static int g_k3_direct=-1;               /* K3_DIRECT: O_DIRECT expert reads */
 static int g_k3_idot=1;                  /* K3_IDOT: int8-activation expert matmuls */
+static int g_k31_mx_decode=1;
 static int g_k3_pipe=1;                  /* K3_PIPE: overlap loads with compute */
 static float g_k3_topp=0.f;              /* K3_TOPP: routed-expert top-p pruning */
 enum { K3_CKPT_MAX = 8 };
@@ -2544,6 +2547,7 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
 #endif
     g_k3_direct = getenv("K3_DIRECT")?atoi(getenv("K3_DIRECT")):1;
     g_k3_idot  = getenv("K3_IDOT")?atoi(getenv("K3_IDOT")):1;
+    g_k31_mx_decode=!getenv("K3_MX_DECODE")||atoi(getenv("K3_MX_DECODE"))!=0;
     { /* Recurrent-state checkpoints are strictly OPT-IN: unset or 0 keeps
        * the engine byte-identical to before the feature existed. */
       const char *e=segment_mode?NULL:getenv("COLI_K3_CKPT");
@@ -4925,10 +4929,21 @@ static float *k3_task_scratch(size_t n){
     }
     return t_k3_scratch;
 }
+/* Use one layout across all waves of a step, including a GPU feeder's CPU fallback. */
+static int k31_small_wave(const Model *m, const int *cnt, int nu){
+#if defined(__AVX2__) && defined(__FMA__)
+    if(!g_k31_mx_decode||!m->c.index_hd||m->gx||m->c.latent%32||m->c.moe_inter%32) return 0;
+    for(int j=0;j<nu;j++) if(cnt[j]<1||cnt[j]>8) return 0;
+    return 1;
+#else
+    (void)m; (void)cnt; (void)nu;
+    return 0;
+#endif
+}
 /* One wave: the experts wave[0..nw) of the step (union indices), resident in sl[], over
  * their pairs [first[j], first[j]+cnt[j]). XQ/XS: the pairs' quantized inputs (K3_IDOT),
- * else XF their float inputs; G [pairs][MI] the SiTU products, GQ/GS their quantization;
- * Y [pairs][LT] the experts' outputs. */
+ * else XF their float inputs; G [pairs][MI] the SiTU products (NULL when quantized in
+ * the producing task), GQ/GS their quantization; Y [pairs][LT] the experts' outputs. */
 static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const int *first, const int *cnt,
                     const int8_t *XQ, const float *XS, const float *XF,
                     float *G, int8_t *GQ, float *GS, float *Y){
@@ -4953,6 +4968,21 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
                       *w3p=w2s+m->e_w2s, *w3s=w3p+m->e_w1p;
         (void)w2s;
         float *sg=k3_task_scratch((size_t)2*r*rows), *su=sg+(size_t)r*rows;
+#if defined(__AVX2__) && defined(__FMA__)
+        if(!G){   /* small K3.1 wave: each block owns whole quantization groups */
+            const int8_t *xq=XQ+(size_t)first[j]*LT;
+            const float *xs=XS+(size_t)first[j]*gb1;
+            k31_block(sg,rows,xq,xs,w1p+(size_t)o0*rb1,w1s+(size_t)o0*gb1,r,LT,rows);
+            k31_block(su,rows,xq,xs,w3p+(size_t)o0*rb1,w3s+(size_t)o0*gb1,r,LT,rows);
+            for(int i=0;i<r;i++){
+                float *g=sg+(size_t)i*rows;
+                for(int k=0;k<rows;k++) g[k]=situf_(g[k],su[(size_t)i*rows+k],b1,b2);
+                const size_t at=(size_t)(first[j]+i)*MI+o0;
+                mxfp4_qx(g,1,rows,GQ+at,GS+at/32);
+            }
+            continue;
+        }
+#endif
         if(XQ){
             matmul_mxfp4_i8_pre(sg,XQ+(size_t)first[j]*LT,XS+(size_t)first[j]*gb1,w1p+(size_t)o0*rb1,w1s+(size_t)o0*gb1,r,LT,rows);
             matmul_mxfp4_i8_pre(su,XQ+(size_t)first[j]*LT,XS+(size_t)first[j]*gb1,w3p+(size_t)o0*rb1,w3s+(size_t)o0*gb1,r,LT,rows);
@@ -4965,7 +4995,7 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
             for(int k=0;k<rows;k++) dst[k]=situf_(sg[(size_t)i*rows+k],su[(size_t)i*rows+k],b1,b2);
         }
     }
-    if(GQ){   /* down's input quantized per row, as matmul_mxfp4_i8 does (mxfp4_qx) */
+    if(GQ&&G){   /* a small wave quantized each block in its producing task */
         int np=0; for(int w=0;w<nw;w++) np+=cnt[wave[w]];
         #pragma omp parallel for schedule(static)
         for(int q=0;q<np;q++){
@@ -4982,6 +5012,13 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
         if(!r) continue;
         int o0=blk*BR, rows=LT-o0<BR?LT-o0:BR;
         const uint8_t *w2p=sl[j]->buf+m->e_w1p+m->e_w1s, *w2s=w2p+m->e_w2p;
+#if defined(__AVX2__) && defined(__FMA__)
+        if(!G){
+            k31_block(Y+(size_t)first[j]*LT+o0,LT,GQ+(size_t)first[j]*MI,GS+(size_t)first[j]*gb2,
+                      w2p+(size_t)o0*rb2,w2s+(size_t)o0*gb2,r,MI,rows);
+            continue;
+        }
+#endif
         float *sy=k3_task_scratch((size_t)r*rows);
         if(GQ) matmul_mxfp4_i8_pre(sy,GQ+(size_t)first[j]*MI,GS+(size_t)first[j]*gb2,w2p+(size_t)o0*rb2,w2s+(size_t)o0*gb2,r,MI,rows);
         else   matmul_mxfp4(sy,G+(size_t)first[j]*MI,w2p+(size_t)o0*rb2,w2s+(size_t)o0*gb2,r,MI,rows);
@@ -5455,7 +5492,8 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
         XF=k3_balloc((int64_t)tot*LT);
         for(int e=0;e<tot;e++) memcpy(XF+(size_t)e*LT,Z+(size_t)poslist[e]*LT,(size_t)LT*sizeof(float));
     }
-    float *G=k3_balloc((int64_t)tot*MI), *Y=NULL;
+    /* No global SiTU buffer or third OpenMP dispatch for small CPU waves. */
+    float *G=idot&&k31_small_wave(m,pcnt,nu)?NULL:k3_balloc((int64_t)tot*MI), *Y=NULL;
 #ifdef COLI_K3_CUDA
     if(gpu){
         Y=g_k3g_Y;

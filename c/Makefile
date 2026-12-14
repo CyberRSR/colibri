@@ -845,8 +845,8 @@ kimi-k31-tiny-generate:
 tools/check_k3_dsa_kernels$(EXE): tools/check_k3_dsa_kernels.cpp backend_cuda_k3_dsa.cuh
 	$(CXX) -O2 -std=c++20 -pthread $< -o $@
 
-kimi-k31-tiny-check: kimi-k31-tiny-generate kimi-k3-tiny-generate kimi_k3$(EXE) tests/test_k3_dsa$(EXE) tools/check_k3_dsa_kernels$(EXE)
-	$(PYTHON) tools/run_tests.py tests/test_k3_dsa$(EXE) tools/check_k3_dsa_kernels$(EXE)
+kimi-k31-tiny-check: kimi-k31-tiny-generate kimi-k3-tiny-generate kimi_k3$(EXE) tests/test_k3_dsa$(EXE) tests/test_k31_decode$(EXE) tests/test_kimi_cache_index$(EXE) tools/check_k3_dsa_kernels$(EXE)
+	$(PYTHON) tools/run_tests.py tests/test_k3_dsa$(EXE) tests/test_k31_decode$(EXE) tests/test_kimi_cache_index$(EXE) tools/check_k3_dsa_kernels$(EXE)
 	$(PYTHON) tests/test_kimi_k31_dsa.py \
 		--binary ./kimi_k3$(EXE) \
 		--fixture ./kimi_k31_tiny --k3-fixture ./kimi_k3_tiny
@@ -2177,6 +2177,9 @@ tests/test_k3_mla_scores$(EXE): tests/test_k3_mla_scores.c kimi_k3.c $(VK_OBJ)
 # Kimi K3.1's lightning indexer on the CPU: its scores, top-k pick and key LayerNorm
 tests/test_k3_dsa$(EXE): tests/test_k3_dsa.c kimi_k3.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_k31_decode$(EXE): tests/test_k31_decode.c kimi_k3.c k31_decode.h $(VK_OBJ) $(MIMO_OMP_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) $(MIMO_OMP_OBJ) -o $@ $(NOCUDA_LDFLAGS) $(MIMO_OMP_LDFLAGS)
 
 # a decode row's MLA core at Kimi K3.1 Pro's widths: its time, phase by phase, and its bytes
 tests/bench_k3_mla$(EXE): tests/bench_k3_mla.c kimi_k3.c $(VK_OBJ)

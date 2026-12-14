@@ -34,7 +34,7 @@ def package(exe, output):
     for name in ("build-windows.ps1", "build-windows.cmd"):
         files[name] = Path(__file__).with_name(name)
     data = {name: path.read_bytes() for name, path in files.items()}
-    if any(key not in data["kimi_k3.exe"] for key in (b"K3_MIRROR_SPLITS", b"dsa_config", b"K3_DRAFT_MAX")):
+    if any(key not in data["kimi_k3.exe"] for key in (b"K3_MIRROR_SPLITS", b"dsa_config", b"K3_DRAFT_MAX", b"K3_MX_DECODE")):
         raise SystemExit("The executable lacks Kimi K3.1 mirror or draft support")
     if b"K3_MIRROR_SPLITS" not in data["tools/start_kimi_k31_pro_4090.ps1"]:
         raise SystemExit("Wrong launcher")
