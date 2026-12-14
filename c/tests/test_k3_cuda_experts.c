@@ -320,6 +320,48 @@ static int check_shared(int C, int D, int MI, int ns, int gs){
  *    multiplies them there (w_matmul), the GPU path on that copy in its own kernel; the others
  *    stay the host's. Rows in several of k3cu_kda's pieces. */
 static int g_cuda_up = -1;
+/* One upload per matrix, many overlapping calls. Compare every output
+ * with the CPU, including the small decode kernels and the 5-8 row path. */
+static int check_shared_decode(void){
+    if(g_cuda_up<0){ int dev=0; g_cuda_up=coli_cuda_init(&dev,1)?1:0; }
+    if(!g_cuda_up||!k3cu_shared_available()){ puts("resident shared decode: unavailable"); return 1; }
+    const int D=7168, I=6144;
+    Model *m=calloc(1,sizeof *m);
+    if(!m) return 1;
+    m->c.hidden=D; m->c.moe_inter=I/2; m->c.n_shared=2;
+    m->c.situ_b1=4; m->c.situ_b2=25; m->c.index_hd=128;
+    Moe o={0}; W *w[]={&o.sh_gate,&o.sh_up,&o.sh_down};
+    K3cuShared j={.D=D,.I=I,.b1=4,.b2=25};
+    ColiCudaTensor *t[3]={0};
+    int ok=1;
+    for(int k=0;k<3;k++){
+        rand_i4(w[k],k==2?D:I,k==2?I:D,64);
+        ok=ok&&coli_cuda_tensor_upload_g(&t[k],w[k]->q4,w[k]->s,4,w[k]->I,w[k]->O,0,64)&&
+           coli_cuda_tensor_dev_ptrs(t[k],&j.w[k],&j.s[k],&j.gs[k])==4;
+    }
+    float *x=falloc(8*D), *out=falloc(8*D);
+    int ns[]={1,2,3,4,5,6,7,8,1};
+    j.rows=9;
+    if(k3cu_shared_submit(&j,x)||k3cu_shared_finish(out)) ok=0;
+    for(size_t a=0;a<sizeof ns/sizeof *ns&&ok;a++){
+        j.rows=ns[a];
+        size_t bytes=(size_t)j.rows*D*sizeof(float);
+        for(int p=0;p<j.rows*D;p++) x[p]=rndf();
+        ok=k3cu_shared_submit(&j,x)&&!k3cu_shared_submit(&j,x);
+        float *ref=k3_shared(m,&o,x,j.rows);
+        memset(x,0,bytes);
+        if(!k3cu_shared_finish(out)||k3cu_shared_finish(out)||memcmp(out,ref,bytes)) ok=0;
+        if(!ok) fprintf(stderr,"shared decode failed at %d rows\n",j.rows);
+        free(ref);
+    }
+    for(int k=0;k<3;k++){
+        if(t[k]) coli_cuda_tensor_free(t[k]);
+        free(w[k]->q4); free(w[k]->s);
+    }
+    free(x); free(out); free(m);
+    printf("resident shared decode 7168x6144, rows 1..8: %s\n",ok?"identical":"FAILED");
+    return !ok;
+}
 /* 3b. The same on coli_cuda.dll's copy of the matrix (its int4 nibbles flipped), k3cu_matmul_dev: a
  *     decode step's 1 to 4 rows (k3_mv4, k3_mv8), a few more (k3_dense), a prompt's (k3_dense_s4,
  *     k3_dense_o8), pieces cut short by K3_MMBYTES; every output matmul_i4_grouped's or matmul_q's bytes. */
@@ -602,6 +644,7 @@ static int mla_dsa(void){
 int main(int argc, char **argv){
     int all = argc > 1 && !strcmp(argv[1], "--all-floats");
     if(!k3cu_init(0)){ printf("no CUDA device or coli_cuda_k3.dll: skipped\n"); return 0; }
+    if(argc>1&&!strcmp(argv[1],"--shared-decode")) return check_shared_decode();
     if(argc > 1 && !strcmp(argv[1], "--kda")){   /* the KDA layer's cases alone */
         int bad = check_kda(40, 128, 2, 16, 4, 0) + check_kda(1100, 7168, 96, 128, 4, 0x1f) + check_kda(600, 7168, 96, 128, 4, 0x12);
         k3cu_report();
@@ -655,6 +698,7 @@ int main(int argc, char **argv){
     bad += check_dense(1, 1, 7168, 300, 0);     /* k3_mv8 */
     bad += check_dense(1, 4, 1536, 70, 0);
     bad += dense_dev();
+    bad += check_shared_decode();
     bad += check_mla(96, 128, 64, 128, 512, 100, 40);
     bad += check_mla(96, 128, 64, 128, 512, 1000, 300);   /* two chunks of rows, the scores' blocks past nt skipped */
     bad += check_mla(96, 128, 64, 128, 512, 3000, 200);   /* chunks cut to their scores' 128 MB */

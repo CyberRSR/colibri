@@ -24,6 +24,9 @@ static int (*p_mla)(const float *, const float *, int, int, int, const float *, 
 static int (*p_router)(float *, const float *, const uint16_t *, int, int, int);
 static int (*p_shared)(float *, const float *, int, int, int, const uint8_t *, const float *, const uint8_t *,
                        const float *, int, const uint8_t *, const float *, int, float, float);
+static int (*p_shared_available)(void);
+static int (*p_shared_submit)(const K3cuShared *, const float *);
+static int (*p_shared_finish)(float *);
 static int (*p_kda)(const K3cuKda *, const float *, float *);   /* optional: an older DLL lacks it */
 static int (*p_mla_layer)(const K3cuMlaLayer *, const float *, float *);   /* optional too */
 static int (*p_vision)(const K3cuVision *, const uint8_t *, int, int, float *);   /* optional: pictures (k3_vision.h) */
@@ -68,6 +71,15 @@ int k3cu_init(int device) {
     BIND(init); BIND(free_bytes); BIND(host_alloc); BIND(host_free); BIND(exact_eval);
     BIND(moe_begin); BIND(moe_expert); BIND(moe_poll); BIND(moe_wait); BIND(moe_end); BIND(matmul); BIND(mla); BIND(router); BIND(shared); BIND(report); BIND(shutdown);
 #undef BIND
+    {
+        FARPROC a=GetProcAddress(h,"k3cu_shared_available"), b=GetProcAddress(h,"k3cu_shared_submit"),
+                c=GetProcAddress(h,"k3cu_shared_finish");
+        if(a&&b&&c){
+            memcpy(&p_shared_available,&a,sizeof a);
+            memcpy(&p_shared_submit,&b,sizeof b);
+            memcpy(&p_shared_finish,&c,sizeof c);
+        }
+    }
     { FARPROC fn = GetProcAddress(h, "k3cu_kda"); if (fn) memcpy(&p_kda, &fn, sizeof fn); else fprintf(stderr, "[K3-CUDA] coli_cuda_k3.dll has no k3cu_kda: KDA on the CPU\n"); }
     { FARPROC fn = GetProcAddress(h, "k3cu_vision"); if (fn) memcpy(&p_vision, &fn, sizeof fn); else fprintf(stderr, "[K3-CUDA] coli_cuda_k3.dll has no k3cu_vision: pictures through the tower on the CPU\n"); }
     { FARPROC fn = GetProcAddress(h, "k3cu_mla_layer"); if (fn) memcpy(&p_mla_layer, &fn, sizeof fn); else fprintf(stderr, "[K3-CUDA] coli_cuda_k3.dll has no k3cu_mla_layer: the gated MLA call by call\n"); }
@@ -136,6 +148,15 @@ int k3cu_dsa_mask(const float *Ic, int N, int pos0, int C, const float *q, const
 }
 int k3cu_router(float *sco, const float *x, const uint16_t *w, int C, int D, int E) {
     return module ? p_router(sco, x, w, C, D, E) : 0;
+}
+int k3cu_shared_available(void) {
+    return module && p_shared_available && p_shared_available();
+}
+int k3cu_shared_submit(const K3cuShared *job, const float *x) {
+    return module && p_shared_submit && p_shared_submit(job,x);
+}
+int k3cu_shared_finish(float *sd) {
+    return module && p_shared_finish && p_shared_finish(sd);
 }
 int k3cu_shared(float *sd, const float *x, int S, int D, int I, const uint8_t *gq, const float *gs,
                 const uint8_t *uq, const float *us, int ggs, const uint8_t *dq, const float *ds, int dgs, float b1, float b2) {

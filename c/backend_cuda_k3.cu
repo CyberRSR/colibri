@@ -619,7 +619,7 @@ __device__ __forceinline__ float kb_nib(uint32_t w) {   // the offset nibble at 
 }
 template <int L>
 __device__ __forceinline__ float kb_lane_w(uint32_t w) {   // lane L's nibble of a word
-    if (L <= 4) return kb_nib<L>(w);
+    if constexpr (L <= 4) return kb_nib<L>(w);
     else return kb_nib<L - 3>(w >> 12);
 }
 __device__ __forceinline__ float kb_lane_v(uint32_t w, int l) {   // nibble l of w less 8 (l known once unrolled)
@@ -2121,6 +2121,79 @@ __global__ void k3_situ_rows(float *__restrict__ g, const float *__restrict__ u,
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) g[i] = k3d_situ(g[i], u[i], b1, b2);
 }
+// A decode block has at most eight rows (one token and seven drafts).
+// Use a private stream and pinned staging. Neither the input nor the
+// caller's result buffer is touched by DMA after the caller returns.
+static struct {
+    cudaStream_t stream;
+    float *host, *mem;
+    size_t host_cap, mem_cap, bytes;
+    int busy, disabled;
+} dec_sh;
+extern "C" int k3cu_shared_available(void) {
+    return ready && !failed && !dec_sh.disabled;
+}
+static int dec_sh_disable(cudaError_t e) {
+    if (dec_sh.stream) cudaStreamSynchronize(dec_sh.stream);
+    dec_sh.busy = 0;
+    dec_sh.disabled = 1;
+    fprintf(stderr, "[K3-CUDA] shared decode disabled: %s\n", cudaGetErrorString(e));
+    cudaGetLastError();
+    return 0;
+}
+extern "C" int k3cu_shared_submit(const K3cuShared *j, const float *x) {
+    if (!k3cu_shared_available() || dec_sh.busy || !j || !x || !on_device()) return 0;
+    const int r = j->rows, D = j->D, I = j->I;
+    if (r < 1 || r > 8 || D < 16 || I < 16 || D > 65536 || I > 65536) return 0;
+    for (int k = 0; k < 3; k++) {
+        int gs = j->gs[k];
+        if (!j->w[k] || !j->s[k] || gs < 16 || gs % 16 || K3_KC % gs || (k == 2 ? I : D) % gs) return 0;
+    }
+    const size_t nd = (size_t)r * D, ni = (size_t)r * I;
+    const size_t bytes = nd * sizeof(float), total = (nd + 2 * ni) * sizeof(float);
+    cudaError_t e;
+    if (!dec_sh.stream && (e = cudaStreamCreateWithFlags(&dec_sh.stream, cudaStreamNonBlocking)) != cudaSuccess)
+        return dec_sh_disable(e);
+    if (bytes > dec_sh.host_cap) {
+        if (dec_sh.host) cudaFreeHost(dec_sh.host);
+        dec_sh.host = nullptr;
+        if ((e = cudaMallocHost(&dec_sh.host, bytes)) != cudaSuccess) return dec_sh_disable(e);
+        dec_sh.host_cap = bytes;
+    }
+    if (total > dec_sh.mem_cap) {
+        if (dec_sh.mem) cudaFree(dec_sh.mem);
+        dec_sh.mem = nullptr;
+        if ((e = cudaMalloc(&dec_sh.mem, total)) != cudaSuccess) return dec_sh_disable(e);
+        dec_sh.mem_cap = total;
+    }
+    const cudaStream_t st = dec_sh.stream;
+    float *in = dec_sh.mem, *g = in + nd, *u = g + ni;
+    memcpy(dec_sh.host, x, bytes);
+    if ((e = cudaMemcpyAsync(in, dec_sh.host, bytes, cudaMemcpyHostToDevice, st)) != cudaSuccess)
+        return dec_sh_disable(e);
+    for (int k = 0; k < 2; k++)
+        k3_dense_launch(4, static_cast<const uint8_t *>(j->w[k]), j->s[k], in, r, D, I, j->gs[k], k ? u : g, st, 1);
+    k3_situ_rows<<<(unsigned)((ni + 255) / 256), 256, 0, st>>>(g, u, ni, j->b1, j->b2);
+    k3_dense_launch(4, static_cast<const uint8_t *>(j->w[2]), j->s[2], g, r, I, D, j->gs[2], in, st, 1);
+    if ((e = cudaGetLastError()) != cudaSuccess ||
+        (e = cudaMemcpyAsync(dec_sh.host, in, bytes, cudaMemcpyDeviceToHost, st)) != cudaSuccess)
+        return dec_sh_disable(e);
+    // Flush WDDM's command batch so the GPU starts while the CPU is busy.
+    e = cudaStreamQuery(st);
+    if (e != cudaSuccess && e != cudaErrorNotReady) return dec_sh_disable(e);
+    dec_sh.bytes = bytes;
+    dec_sh.busy = 1;
+    return 1;
+}
+extern "C" int k3cu_shared_finish(float *sd) {
+    if (!dec_sh.busy) return 0;
+    cudaError_t e = cudaStreamSynchronize(dec_sh.stream);
+    if (e != cudaSuccess) return dec_sh_disable(e);
+    dec_sh.busy = 0;
+    if (!sd) return 0;
+    memcpy(sd, dec_sh.host, dec_sh.bytes);
+    return 1;
+}
 static uint8_t *sh_w[3]; static float *sh_s[3], *sh_x, *sh_g, *sh_u, *sh_y;
 static size_t sh_wc[3], sh_sc[3], sh_xc, sh_gc, sh_uc, sh_yc;
 static unsigned long long n_sh; static double t_sh;
@@ -2940,6 +3013,11 @@ extern "C" void k3cu_report(void) {
 
 extern "C" void k3cu_shutdown(void) {
     if (!ready) return;
+    if (dec_sh.busy) k3cu_shared_finish(nullptr);
+    if (dec_sh.stream) cudaStreamDestroy(dec_sh.stream);
+    if (dec_sh.host) cudaFreeHost(dec_sh.host);
+    if (dec_sh.mem) cudaFree(dec_sh.mem);
+    dec_sh = {};
     if (m_on) k3cu_moe_end();
     if (kd.D) kd_free_all();
     slots_free();

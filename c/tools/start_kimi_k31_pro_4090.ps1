@@ -122,7 +122,9 @@ param(
     # Predict up to this many candidates per row. Omit for K3_PREFETCH_TOP or the engine default.
     [ValidateRange(1,64)][int]$PrefetchTop,
     # Reuse idle prompt slots for evicted experts. Short sessions can use more of RamGB.
-    [ValidateRange(0,1)][int]$ReadAheadCache
+    [ValidateRange(0,1)][int]$ReadAheadCache,
+    # Prioritize the shared experts in VRAM and run them beside CPU decode waves.
+    [ValidateRange(0,1)][int]$SharedDecode
 )
 $ErrorActionPreference = 'Stop'
 $EngineDir = Split-Path -Parent $PSScriptRoot
@@ -223,6 +225,7 @@ if ($IoPerDrive -gt 0) { $env:K3_IO_PER_DRIVE = [string]$IoPerDrive } else { Rem
 $env:K3_PREFETCH = [string]$Prefetch
 if ($PSBoundParameters.ContainsKey('PrefetchTop')) { $env:K3_PREFETCH_TOP = [string]$PrefetchTop }
 if ($PSBoundParameters.ContainsKey('ReadAheadCache')) { $env:K3_RA_CACHE = [string]$ReadAheadCache }
+if ($PSBoundParameters.ContainsKey('SharedDecode')) { $env:K3_SHARED_DECODE = [string]$SharedDecode }
 $env:COLI_K3_CKPT = [string]$Photos
 $sessionPath = $(if ($SessionDir) { $SessionDir } else { Join-Path $ModelDir 'k3_sessions' })
 $env:K3_SESSIONS = [string]$Sessions

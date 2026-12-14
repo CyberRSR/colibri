@@ -1,7 +1,7 @@
 """Package a tested Kimi K3.1 host executable with the tracked Windows runtime.
 
-Run from the checkout after committing. Supply the executable and a fresh ZIP
-path. For a CUDA change use the CUDA build workflow instead of reusing DLLs.
+Run from the checkout after committing. Supply the executable, the tested
+K3 CUDA DLL and a fresh ZIP path. Build the DLL with c/build_k3_cuda.bat.
 """
 import argparse
 import hashlib
@@ -18,7 +18,7 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
-def package(exe, output):
+def package(exe, output, k3_cuda):
     if git("status", "--porcelain", "--untracked-files=no"):
         raise SystemExit("Commit changes before packaging")
     if not output.name.startswith("colibri-kimi-k31-pro-4090-r") or output.suffix != ".zip":
@@ -26,6 +26,7 @@ def package(exe, output):
     commit = git("rev-parse", "HEAD")
     files = {f[len(BASE):]: ROOT / f for f in git("ls-files", BASE).splitlines()}
     files["kimi_k3.exe"] = exe
+    files["coli_cuda_k3.dll"] = k3_cuda
     for name in ("tools/start_kimi_k31_pro_4090.ps1", "tools/download_kimi_k31_pro_4090.ps1",
                  "tools/k3_download.py", "openai_server.py"):
         files[name] = ROOT / "c" / name
@@ -35,16 +36,20 @@ def package(exe, output):
         files[name] = Path(__file__).with_name(name)
     data = {name: path.read_bytes() for name, path in files.items()}
     markers = (b"K3_MIRROR_SPLITS", b"dsa_config", b"K3_DRAFT_MAX", b"K3_MX_DECODE",
-               b"K3_RA_CACHE", b"K3_CPU_DECODE")
+               b"K3_RA_CACHE", b"K3_CPU_DECODE", b"K3_SHARED_DECODE")
     if any(key not in data["kimi_k3.exe"] for key in markers):
         raise SystemExit("The executable lacks current Kimi K3.1 features")
+    if any(key not in data["coli_cuda_k3.dll"] for key in
+           (b"k3cu_shared_available", b"k3cu_shared_submit", b"k3cu_shared_finish", b"k3cu_dsa_mask", b"k3cu_draft_begin")):
+        raise SystemExit("The K3 CUDA DLL lacks current Kimi K3.1 features")
     launcher = data["tools/start_kimi_k31_pro_4090.ps1"]
-    if any(key not in launcher for key in (b"K3_MIRROR_SPLITS", b"K3_PREFETCH_TOP", b"K3_RA_CACHE")):
+    if any(key not in launcher for key in (b"K3_MIRROR_SPLITS", b"K3_PREFETCH_TOP", b"K3_RA_CACHE", b"K3_SHARED_DECODE")):
         raise SystemExit("Wrong launcher")
     guide = data["docs/kimi_k31_4090.md"].replace(b"](kimi_k3.md)", b"](docs/kimi_k3.md)")
     data["README-KIMI-K31-PRO-4090.md"] = guide
     info = [output.stem, f"commit: {commit}", "Windows x64, GCC msvcrt, CUDA_DLL=1 VK=0 ARCH=znver4",
-            "CUDA DLLs from the tracked RTX 4090 install", "Checks in docs/kimi_k31_4090.md", ""]
+            "K3 CUDA DLL built for sm_89, base CUDA DLL from the tracked RTX 4090 install",
+            "Checks in docs/kimi_k31_4090.md", ""]
     for name in ("kimi_k3.exe", "coli_cuda_k3.dll", "coli_cuda.dll", "tools/start_kimi_k31_pro_4090.ps1"):
         info.append(f"{hashlib.sha256(data[name]).hexdigest()}  {name}")
     data["BUILD-INFO-K31.txt"] = ("\n".join(info) + "\n").encode()
@@ -65,5 +70,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--k3-cuda", type=Path, help="Defaults to coli_cuda_k3.dll beside the tested executable")
     args = parser.parse_args()
-    package(args.exe, args.output)
+    package(args.exe, args.output, args.k3_cuda or args.exe.with_name("coli_cuda_k3.dll"))

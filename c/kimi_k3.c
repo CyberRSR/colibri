@@ -63,6 +63,7 @@
  *   K3_IDOT=0|1          int8-activation expert matmuls (default 1; 0 = float)
  *   K3_MX_DECODE=0|1     K3.1 small CPU expert waves on AVX2/FMA (default 1)
  *   K3_CPU_DECODE=0|1    K3.1 small int4 CPU batches and SIMD router picks (default 1)
+ *   K3_SHARED_DECODE=1   prioritize resident shared experts and overlap them with CPU waves
  *   K3_PIPE=0|1          expert reads on reader threads, beside the compute (default 1)
  *   K3_IO_PER_DRIVE=N    readers per storage device the shards are on (default 2; 3 when
  *                        the files have copies on another drive, K3_MIRROR)
@@ -166,6 +167,9 @@
 #include "cli_args.h"
 #define ST_GGUF   /* a gguf_import folder reads as the checkpoint (st_gguf.h) */
 #include "st.h"
+#ifdef _WIN32
+#include <shellapi.h>
+#endif
 #include "ggml_view.h"
 #include "tok.h"
 #include "quant.h"
@@ -1098,6 +1102,9 @@ static int k3_omp_in_par(void){
 #endif
 #ifdef COLI_K3_CUDA
 static void k3g_init(Model *m);          /* K3_GPU_EXPERTS: a prompt step's experts on the GPU too */
+static int g_k31_shared;
+static uint64_t g_k31_shared_steps;
+static double g_k31_shared_host;
 static int g_k3g_on;                     /* the device took the experts' and dense kernels (k3g_init) */
 static int g_k3g_min_rows=32, g_k3g_cpu_wave=4;
 /* The slots' bytes from pinned memory: the device copies an expert from there at about 26
@@ -1932,6 +1939,45 @@ static int k3_cuda_bigger(const void *a, const void *b){
     size_t x=k3_w_nbytes(*(W *const *)a), y=k3_w_nbytes(*(W *const *)b);
     return x<y?1:x>y?-1:0;
 }
+#ifdef COLI_K3_CUDA
+/* Keep the head first for DSpark. Place complete gate/up/down triples
+ * before spending the rest of the same VRAM budget on the largest W's. */
+static int k31_shared_first(Model *m,W **list,int n,double budget){
+    W **ordered=malloc((size_t)n*sizeof *ordered);
+    if(!ordered) return 0;
+    int k=0;
+    double used=0;
+    if(m->has_head){
+        ordered[k++]=&m->lm_head;
+        used=(double)k3_w_nbytes(&m->lm_head);
+    }
+    const int first=k;
+    for(int i=0;i<m->c.n_layers;i++){
+        if(!m->L[i].sparse) continue;
+        Moe *o=&m->L[i].moe;
+        W *triple[]={&o->sh_gate,&o->sh_up,&o->sh_down};
+        size_t bytes=0;
+        int ok=1;
+        for(int p=0;p<3;p++){
+            W *w=triple[p];
+            if(w->fmt!=4||w->mapped||!w->q4||!w->s||w->gs!=64||w->I%64){ ok=0; break; }
+            bytes+=k3_w_nbytes(w);
+        }
+        if(!ok||used+bytes>budget) continue;
+        used+=bytes;
+        for(int p=0;p<3;p++) ordered[k++]=triple[p];
+    }
+    const int fixed=k;
+    for(int i=0;i<n;i++){
+        int j=0;
+        for(;j<fixed;j++) if(list[i]==ordered[j]) break;
+        if(j==fixed) ordered[k++]=list[i];
+    }
+    if(k==n&&fixed>first) memcpy(list,ordered,(size_t)n*sizeof *list);
+    free(ordered);
+    return k==n?(fixed-first)/3:0;
+}
+#endif
 static void k3_cuda_dense_place(Model *m){
     const char *e=getenv("K3_CUDA_DENSE");
     if(!e||!atoi(e)||g_k3_mmap) return;
@@ -1955,6 +2001,12 @@ static void k3_cuda_dense_place(Model *m){
     if(!list){fprintf(stderr,"OOM dense list\n");exit(1);}
     int n=k3_cuda_list(m,list), placed=0, tried=0;
     qsort(list,(size_t)n,sizeof(W*),k3_cuda_bigger);
+#ifdef COLI_K3_CUDA
+    const char *shared=getenv("K3_SHARED_DECODE");
+    g_k31_shared=0;
+    if(shared&&atoi(shared)&&m->c.index_hd&&!m->gx&&g_k3_cuda_exact&&k3cu_shared_available()&&!g_k3_cuda)
+        g_k31_shared=k31_shared_first(m,list,n,budget);
+#endif
     double used=0, freed=0, all=0;
     for(int i=0;i<n;i++){
         W *w=list[i];
@@ -1982,6 +2034,16 @@ static void k3_cuda_dense_place(Model *m){
         return;
     }
     g_k3_cuda_dense=1; g_k3_cuda_model=m; g_k3_cuda_released=freed;
+#ifdef COLI_K3_CUDA
+    if(shared&&atoi(shared)&&m->c.index_hd){
+        int ready=0;
+        if(g_k31_shared) for(int i=0;i<m->c.n_layers;i++) if(m->L[i].sparse){
+            Moe *o=&m->L[i].moe;
+            ready+=o->sh_gate.cuda&&o->sh_up.cuda&&o->sh_down.cuda;
+        }
+        fprintf(stderr,"[K31-SHARED] %d layers ready for asynchronous shared experts\n",ready);
+    }
+#endif
     fprintf(stderr,"[K3-CUDA] dense: %d of %d matrices on GPU %d, %.2f of %.2f GiB (budget %.2f GiB, %.2f free)%s\n",
             placed,tried,g_k3_cuda_dev,used/1073741824.0,all/1073741824.0,budget/1073741824.0,fr/1073741824.0,
             g_k3_cuda_exact?(release?"; their host copies released; the CPU's arithmetic there (coli_cuda_k3.dll)"
@@ -1990,6 +2052,10 @@ static void k3_cuda_dense_place(Model *m){
                                      :"; coli_cuda.dll's kernels there, not the CPU's bytes"));
 }
 static void k3_cuda_report(const char *scope){
+#ifdef COLI_K3_CUDA
+    if(g_k31_shared_steps) fprintf(stderr,"[K31-SHARED] %s: %llu overlapped layer calls, %.2f ms on host (submit + finish)\n",
+        scope,(unsigned long long)g_k31_shared_steps,1e3*g_k31_shared_host);
+#endif
     if(!g_k3_cuda_calls) return;
     fprintf(stderr,"[K3-CUDA] dense (%s): %llu matmuls on the GPU, %.1fs\n",scope,
             (unsigned long long)g_k3_cuda_calls,g_k3_cuda_ms/1e3);
@@ -6101,8 +6167,23 @@ static void k3_vk_report(const Model *m, const char *scope){
 #endif
 
 #ifdef COLI_K3_CUDA
-/* a prompt step's shared experts go to the card whole (k3cu_shared: gate, up, SiTU and down there in
- * the CPU's bytes, no OpenMP on the host) */
+/* A small K3.1 decode block can run on a resident triple while CPU waves
+ * consume routed experts. Never submit to a prompt's GPU feeder here. */
+static int k31_shared_submit(Model *m, Moe *o, const float *x, int C){
+    if(!g_k31_shared||!g_k3_cuda_dense||!g_k3_cuda_exact||C<1||C>8||
+       (g_k3g_on&&C>=g_k3g_min_rows)||k3_omp_in_par()||!k3cu_shared_available()) return 0;
+    K3cuShared job={0};
+    job.D=m->c.hidden; job.I=m->c.moe_inter*m->c.n_shared; job.rows=C;
+    job.b1=m->c.situ_b1; job.b2=m->c.situ_b2;
+    W *ws[]={&o->sh_gate,&o->sh_up,&o->sh_down};
+    for(int i=0;i<3;i++){
+        W *w=ws[i];
+        if(!w->cuda||w->fmt!=4||w->I!=(i==2?job.I:job.D)||w->O!=(i==2?job.D:job.I)||
+           coli_cuda_tensor_dev_ptrs((ColiCudaTensor*)w->cuda,&job.w[i],&job.s[i],&job.gs[i])!=4) return 0;
+    }
+    return k3cu_shared_submit(&job,x);
+}
+/* Prompt shared experts with host weights, including their upload. */
 static int k3_shared_card_ok(const Model *m, const Moe *o, int C){
     const W *g=&o->sh_gate, *u=&o->sh_up, *d=&o->sh_down;
     (void)m;
@@ -6492,6 +6573,14 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
         K3Union un; k3_union_build(m,C,keff,idxs,wsels,&un);
         K3Waves wv; k3_waves_issue(m,li,un.nu,un.uid,un.pfirst,un.pcnt,un.poslist,un.wlist,&wv);
         double t1=now_s(); m->t_route+=t1-t0;
+#ifdef COLI_K3_CUDA
+        if(g_k3_shared_par<0){ const char *e=getenv("K3_SHARED_PAR"); g_k3_shared_par=!e||!*e||atoi(e)!=0; }
+        int async_shared=g_k3_shared_par&&k31_shared_submit(m,o,x,C);
+        if(async_shared){
+            double elapsed=now_s()-t1;
+            g_k31_shared_host+=elapsed; m->t_shared+=elapsed; t1+=elapsed;
+        }
+#endif
         w_matmul(z,x,&o->lat_down,C);
         m->t_lat+=now_s()-t1;
         /* the shared experts while the step would wait for a read (k3_waves_run's idle) -- or, when
@@ -6500,14 +6589,22 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
          * routed experts for the CPU, where it takes them while the card works */
         K3SharedJob sj={m,o,x,C,NULL};
 #ifdef COLI_K3_CUDA
-        if(g_k3_shared_par<0){ const char *e=getenv("K3_SHARED_PAR"); g_k3_shared_par=!e||!*e||atoi(e)!=0; }
         K3SharedTh st={m,o,x,C,NULL,NULL,0.0}; pthread_t sth; int side=0;
-        if(g_k3_shared_par&&k3_shared_card_ok(m,o,C)){
+        if(!async_shared&&g_k3_shared_par&&k3_shared_card_ok(m,o,C)){
             st.out=k3_balloc((int64_t)C*c->hidden);
             side=!pthread_create(&sth,NULL,k3_shared_th,&st);
             if(!side){ k3_bfree(st.out); st.out=NULL; }
         }
-        k3_waves_run(m,li,&wv,z,LT,u,side?NULL:k3_shared_job,&sj);
+        k3_waves_run(m,li,&wv,z,LT,u,(side||async_shared)?NULL:k3_shared_job,&sj);
+        if(async_shared){
+            double start=now_s();
+            float *result=k3_balloc((int64_t)C*c->hidden);
+            if(k3cu_shared_finish(result)){
+                sj.sd=result; sd_pool=1; g_k31_shared_steps++;
+            } else k3_bfree(result);  /* ordinary k3_shared below */
+            double elapsed=now_s()-start;
+            g_k31_shared_host+=elapsed; m->t_shared+=elapsed;
+        }
         if(side){   /* NULL: the card failed, the CPU below */
             pthread_join(sth,NULL); m->t_shared+=st.t;
             if(st.sd){ sj.sd=st.sd; sd_pool=1; } else k3_bfree(st.out);
@@ -8880,6 +8977,24 @@ static void serve_loop(Model *m, Tok *T){
 }
 
 #ifndef KIMI_K3_NO_MAIN
+#ifdef _WIN32
+/* The MinGW CRT passes argv through the system code page. A tokenizer
+ * takes UTF-8. Recover text arguments from the original wide command
+ * line, leaving paths, input files and the serve protocol alone. */
+static char *k31_cli_text(int argc, int pos){
+    if(pos<0) return NULL;
+    int n=0;
+    wchar_t **args=CommandLineToArgvW(GetCommandLineW(),&n);
+    int len=args&&n==argc&&pos<n?WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,args[pos],-1,NULL,0,NULL,NULL):0;
+    char *text=len>0?malloc((size_t)len):NULL;
+    if(!text||!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,args[pos],-1,text,len,NULL,NULL)){
+        fprintf(stderr,"cannot read Unicode text argument %d, use --prompt-file with a UTF-8 file\n",pos);
+        exit(1);
+    }
+    LocalFree(args);
+    return text;
+}
+#endif
 int main(int argc, char **argv){
     coli_omp_tune_threads("kimi_k3");   /* squadra sui core fisici, niente spin-wait: vedi omp_tune.h */
     k3_check_init();
@@ -8905,23 +9020,23 @@ int main(int argc, char **argv){
     }
     const char *snap=serving?getenv("SNAP"):argv[1], *prompt=NULL, *idstr=NULL, *sysmsg=NULL, *wirepath=NULL;
     if(!snap||!*snap){ fprintf(stderr,"set SNAP=<Kimi K3 snapshot directory>\n"); return 1; }
-    int ngen=32, chat=0;
+    int ngen=32, chat=0, prompt_arg=-1, system_arg=-1;
     for(int i=serving?1:2;i<argc;i++){
         if(!strcmp(argv[i],"--ngen")&&i+1<argc) ngen=coli_arg_int(argv[++i], "--ngen");
         else if(!strcmp(argv[i],"--ids")&&i+1<argc) idstr=argv[++i];
         else if(!strcmp(argv[i],"--chat")) chat=1;
-        else if(!strcmp(argv[i],"--system")&&i+1<argc) sysmsg=argv[++i];
+        else if(!strcmp(argv[i],"--system")&&i+1<argc){ system_arg=++i; sysmsg=argv[i]; }
         else if(!strcmp(argv[i],"--wire-test")&&i+1<argc) wirepath=argv[++i];
         else if(!strcmp(argv[i],"--prompt-file")&&i+1<argc){
             /* the prompt from a file: a command line holds 32,767 characters on Windows,
              * about 9,000 tokens */
             FILE *pf=fopen(argv[++i],"rb"); long pn=-1; char *pb=NULL;
             if(pf&&!fseek(pf,0,SEEK_END)&&(pn=ftell(pf))>=0&&!fseek(pf,0,SEEK_SET)&&(pb=malloc((size_t)pn+1))
-               &&fread(pb,1,(size_t)pn,pf)==(size_t)pn){ pb[pn]=0; prompt=pb; }
+               &&fread(pb,1,(size_t)pn,pf)==(size_t)pn){ pb[pn]=0; prompt=pb; prompt_arg=-1; }
             else{ fprintf(stderr,"--prompt-file: cannot read %s\n",argv[i]); return 1; }
             fclose(pf);
         }
-        else if(!prompt) prompt=argv[i];
+        else if(!prompt){ prompt_arg=i; prompt=argv[i]; }
     }
     if(wirepath){
         char tp[2048]; snprintf(tp,sizeof(tp),"%s/tokenizer.json",snap);
@@ -9016,6 +9131,15 @@ int main(int argc, char **argv){
         return 0;
     }
     int sp[4]={-1,-1,-1,-1};
+#ifdef _WIN32
+    char *utf8_prompt=NULL, *utf8_system=NULL;
+    if(m.c.index_hd&&!idstr){
+        if(prompt_arg>=0) prompt=utf8_prompt=k31_cli_text(argc,prompt_arg);
+        if(chat&&system_arg>=0) sysmsg=utf8_system=k31_cli_text(argc,system_arg);
+    }
+#else
+    (void)prompt_arg; (void)system_arg;
+#endif
     int think=getenv("K3_THINK")?atoi(getenv("K3_THINK")):1;
     if(idstr){
         const char *p=idstr;
@@ -9039,6 +9163,9 @@ int main(int argc, char **argv){
         np+=tok_encode(&T,prompt,(int)strlen(prompt),ids+np,65536-np);
     } else { fprintf(stderr,"no prompt and no --ids: nothing to generate from\n\n");
              k3_usage(argv[0]); return 1; }
+#ifdef _WIN32
+    free(utf8_prompt); free(utf8_system);
+#endif
     fprintf(stderr,"[K3] prompt: %d tokens | ngen %d | temp %.2f\n",np,ngen,temp);
     int max_t=getenv("K3_MAXT")?atoi(getenv("K3_MAXT")):np+ngen;
     kv_alloc_cap(&m,max_t,k3_kv_grow_on()?np+k3_kv_gen_rows():max_t);   /* as a served request's: the rows grow with the answer */

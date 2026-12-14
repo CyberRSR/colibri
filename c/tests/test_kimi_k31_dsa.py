@@ -152,6 +152,28 @@ def check_determinism(binary, fixture, ids):
     print("ok determinism: two runs, the same 8 tokens")
 
 
+def check_unicode_prompt(binary, fixture, work):
+    model = work / "unicode"
+    model.mkdir()
+    for name in ("config.json", "model.safetensors"):
+        shutil.copy(Path(fixture) / name, model / name)
+    shutil.copy(HERE / "tok_kimi_tiny.json", model / "tokenizer.json")
+    prompt = 'Продолжи ряд "один, два, три" 🐦'
+    path = work / "prompt.txt"
+    path.write_bytes(prompt.encode("utf-8"))
+    raw = []
+    for i, args in enumerate(([prompt], ["--prompt-file", str(path)])):
+        logits_path = work / f"cli-{i}.f32"
+        env = dict(os.environ, K3_LOGITS=str(logits_path), USAGE_SAVE="0", AUTOPIN="0",
+                   K3_GPU_EXPERTS="0", COLI_TEMP="0", K3_CHUNK="16")
+        subprocess.run([binary, str(model), *args, "--ngen", "1"], env=env,
+                       capture_output=True, check=True, timeout=60)
+        raw.append(logits_path.read_bytes())
+    if not raw[0] or raw[0] != raw[1]:
+        raise AssertionError("Unicode CLI prompt differs from UTF-8 file")
+    print("ok Unicode: CLI and UTF-8 file give the same logits")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--binary", required=True)
@@ -165,6 +187,7 @@ def main():
         check_dense_equivalence(a.binary, a.fixture, a.k3_fixture, ids)
         check_refusals(a.binary, Path(a.fixture), work)
         check_determinism(a.binary, a.fixture, ids)
+        check_unicode_prompt(a.binary, a.fixture, work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print("kimi-k31-dsa: all checks passed")

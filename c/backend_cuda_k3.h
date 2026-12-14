@@ -99,6 +99,17 @@ K3CU_API int k3cu_router(float *sco, const float *x, const uint16_t *w, int C, i
 K3CU_API int k3cu_shared(float *sd, const float *x, int S, int D, int I, const uint8_t *gq, const float *gs,
                          const uint8_t *uq, const float *us, int ggs, const uint8_t *dq, const float *ds, int dgs,
                          float b1, float b2);
+/* K3.1 shared experts resident in coli_cuda.dll's int4 layout. One submit
+ * at a time, followed by finish on the same thread. Submit copies the
+ * input before returning. Device weights must live until finish. */
+typedef struct {
+    const void *w[3]; const float *s[3];        /* gate, up, down */
+    int rows, D, I, gs[3];
+    float b1, b2;
+} K3cuShared;
+K3CU_API int k3cu_shared_available(void);
+K3CU_API int k3cu_shared_submit(const K3cuShared *job, const float *x);
+K3CU_API int k3cu_shared_finish(float *sd);
 /* A prompt step's KDA layer, kda_forward's by-step path to the bit, rows in pieces on the device:
  * the projections q, k, v and g of x [C][D], the conv (taps [P][K], windows [P][K] updated), the
  * f32 projections fa [hd][D], fb [P][hd], bp [H][D] (matmul_f32.h's lanes), k3_kda_head's norms,
