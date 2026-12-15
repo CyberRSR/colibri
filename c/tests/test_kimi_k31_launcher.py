@@ -1,0 +1,67 @@
+"""Check the real K3.1 PowerShell launcher without loading weights or starting a server."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+SHELL = shutil.which("powershell.exe") or shutil.which("pwsh")
+SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "start_kimi_k31_pro_4090.ps1"
+
+
+@unittest.skipUnless(SHELL, "requires PowerShell")
+class LauncherTests(unittest.TestCase):
+    def launch(self, flags="", **overrides):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            shutil.copyfile(SCRIPT, root / "tools" / SCRIPT.name)
+            (root / "kimi_k3.exe").write_bytes(b"dsa_config")
+            (root / "coli_cuda_k3.dll").write_bytes(b"k3cu_dsa_mask k3cu_draft_begin")
+            (root / "coli_cuda.dll").touch()
+            (root / "coli").touch()
+            (root / "model").mkdir()
+            (root / "model-DSpark").mkdir()
+            for name in ("model/config.json", "model/tokenizer.json",
+                         "model-DSpark/config.json", "model-DSpark/model.safetensors"):
+                (root / name).touch()
+
+            # Intercept the last command and capture the environment passed to the gateway.
+            probe = r"""
+[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
+function python {
+    @($env:K3_DRAFT_P, $env:K3_DRAFT_MAX, $env:K3_IO_ADAPT, $env:K3_RA_CACHE,
+      [bool]$env:K3_DRAFT, [bool]$env:K3_SHARED_DECODE, [bool]$env:K3_DRAFT_ADAPT) |
+        ConvertTo-Json -Compress
+    $global:LASTEXITCODE = 0
+}
+& ./tools/start_kimi_k31_pro_4090.ps1 -ModelDir ./model -ShardDir '' -NoFill """ + flags
+            env = {k: v for k, v in os.environ.items() if not k.startswith("K3_")}
+            out = subprocess.check_output(
+                [SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", probe],
+                cwd=root, env={**env, "COLI_CLIENT_BLOB_DIRS": "none", **overrides}, timeout=30)
+            return json.loads(out.splitlines()[-1])
+
+    def test_coding_defaults(self):
+        self.assertEqual(self.launch(), ["0.9", "7", "1", "1", True, False, False])
+
+    def test_inherited_opt_out(self):
+        result = self.launch(K3_IO_ADAPT="0", K3_RA_CACHE="0")
+        self.assertEqual(result[:4], ["0.9", "7", "0", "0"])
+
+    def test_explicit_r24_settings(self):
+        result = self.launch("-DraftP 0.98 -DraftMax 3 -IoAdapt 0 -ReadAheadCache 0",
+                             K3_IO_ADAPT="1", K3_RA_CACHE="1")
+        self.assertEqual(result[:5], ["0.98", "3", "0", "0", True])
+
+    def test_no_draft(self):
+        for flag in ("-Cpu", "-NoDraft"):
+            with self.subTest(flag=flag):
+                self.assertFalse(self.launch(flag)[4])
+
+
+if __name__ == "__main__":
+    unittest.main()

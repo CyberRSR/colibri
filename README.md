@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://justvugg.github.io/colibri"><img src="https://img.shields.io/badge/website-justvugg.github.io%2Fcolibri-1f6feb" alt="Website"></a>
-  <a href="https://github.com/JustVugg/colibri/releases"><img src="https://img.shields.io/github/v/release/JustVugg/colibri?color=2ea043" alt="Latest release"></a>
+  <a href="https://github.com/CyberRSR/colibri/releases"><img src="https://img.shields.io/github/v/release/CyberRSR/colibri?color=2ea043" alt="Latest release"></a>
 </p>
 
 <p align="center">
@@ -15,56 +15,57 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-[moonshotai/Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) unquantized beyond
-its own release: 2.8T parameters, 1.56 TB of MXFP4 experts and BF16, with its vision tower. One
-desktop: Ryzen 9 7950X3D (16 cores), 192 GB DDR5-5400, RTX 4090 24 GB, two NVMe drives (the
-experts split across them), Windows 11. The card computes a prompt in the CPU's arithmetic: the
-logits are the same bytes as a run with no GPU path at all.
+**[Download the r25 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r25)**
+· [Setup and tuning](docs/kimi_k31_4090.md)
+· [All 25 runs, prompts and reproduction steps](docs/experiments/kimi-k31-coding-r25/README.md)
 
-| Measured on that machine | |
-|---|---|
-| ready after start | 7.5 s |
-| a 16,511-token prompt | 190 s (5,862 tokens: 117 s, the drives' pace) |
-| **a long answer now** (release r12, both of the above: 2,048 tokens of code) | **0.98 tokens/s**, 1.02 s a token, 35 minutes; 1.08 in its first 512 tokens, 0.89-0.95 in the middle, 1.02 at the end; 3 tokens a step, 98% of the draft model's guesses stood ([the run](docs/experiments/kimi-k31-4090-2026-11-10/README.md#a-long-answer-2026-11-17)) |
-| ... with a draft model beside it | the same tokens 9-18% sooner (an agent's turn at 23k tokens: a tool call 121 -> 103 s, reasoning 269 -> 248 s) |
-| ... with the weights whole on both drives | 6% sooner again, prompts and decode alike (a 3,759-token prompt 107 -> 100.5 s, a token 1.21 -> 1.14 s, its wait for reads 21% shorter) |
-| the same request again | answers in 0.3 s |
-| a new conversation, same 16.5k-token system prompt | 20 s instead of 220 |
-| an interrupted conversation, back from its file | 27-32 s instead of 220 |
-| a 1568 x 830 screenshot (1,680 prompt tokens) | the vision tower in 0.76 s on the card |
+The r25 Windows launcher generated **3,908 tokens of code in 49 min 19 s**, down from
+52 min 14 s with r24. Throughput rose **5.9%** on the same Ryzen 9 7950X3D, 192 GiB
+DDR5-5400, RTX 4090 24 GiB and four NVMe drives on Windows 11. Each drive held a
+full copy of [Kimi K3.1 Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro)
+(188 shards, about 1.56 TB per copy).
 
-Where a token's 1.16 s go: the CPU runs 16 routed experts in each of 92 layers (0.5 s, 26 GB of
-weights through RAM), the drives bring the 11 GB of them the RAM cache lacks (0.26 s of
-waiting), the shared experts, attention and router take the rest. Deeper read queues, wider
-expert prediction and the GPU beside the CPU were measured and are all slower
-([the measurements](docs/experiments/kimi-k31-4090-2026-11-10/README.md)).
+| Coding task | Output tokens | r24 tok/s | r25 tok/s | Speed gain | Time saved |
+|---|---:|---:|---:|---:|---:|
+| MiniSQL in Python | 2,048 | 1.2675 | 1.3345 | +5.3% | 81 s |
+| TypeScript weighted LRU cache | 1,024 | 1.2227 | 1.2845 | +5.1% | 40 s |
+| Python page ranges | 836 | 1.2283 | 1.3321 | +8.5% | 53 s |
+| **Total tokens / total decode time** | **3,908** | **1.2470** | **1.3205** | **+5.9%** | **174 s** |
 
-A draft model is the one thing that does help: with
-[Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) (5 GB) in
-`C:\AI\Kimi-K3.1-Pro-DSpark`, a step that feeds a token also carries the next ones the draft
-model is sure of, and each one the model then picks itself costs no step of its own. Every token
-is still the model's own pick -- the logits are the same bytes with it and without -- so only
-the time changes ([how](docs/kimi_k3.md#kimi-k31-a-draft-model-k3_drafth-k3_draft)).
+Each profile ran once per task in a fresh process with greedy decoding. Times exclude
+startup and prompt processing. **Output and all 4,431 rows of logits matched byte for byte**
+between profiles. The first two outputs reached their token limits. The third finished
+and passed its ten unit tests. These runs test long answers to short prompts. Speed and
+quality on other requests, including long agent histories, need separate measurement.
 
-With the weights whole on both drives (`D:\AI\Models\Kimi-K3.1-Pro` holding all 188 files too:
-1.56 TB a drive instead of 1.56 TB over the two), a decode step reads each expert from both at once
-and a prompt step each from the drive with less to do; the same bytes again. At every start the
-engine copies to `C:` whatever of `D:`'s files it lacks
-([how](docs/kimi_k3.md#kimi-k31-the-weights-on-both-drives-k3_mirrorh-k3_mirror-k3_fill)).
+The launcher lets [DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark)
+propose up to seven tokens at a confidence threshold of 0.90. Kimi still verifies every
+proposal. Adaptive reads balance the drives, and idle prompt buffers hold more experts.
+The target model took 931 steps instead of 1,379. The drives supplied 14.7% fewer bytes
+per generated token. The engine binaries, quantization and API reasoning settings are unchanged.
 
-To run it: take the install from the latest release
-([kimi-k31-pro-4090-r14](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r14)),
-then from its folder:
+**Memory trade-off.** Final resident memory rose from 140.3 to 157.1 GB. For 139.0 GB
+and 1.3022 tok/s (+4.4% over r24), add `-DraftP 0.95 -ReadAheadCache 0`.
+
+### Run Kimi K3.1 Pro on Windows
+
+Extract the ZIP into a new folder. Weights are separate. Put DSpark in
+`<ModelDir>-DSpark` to enable speculative decoding. The measured layout uses
+`E:\AI\Kimi-K3.1-Pro` and complete mirrors on F, C and D. With those copies in
+[the default folders](docs/kimi_k31_4090.md), run `.\START-KIMI-K31-PRO.cmd -NoFill`.
+
+For the downloader's **two-drive split** layout, use these commands from the extracted folder.
+The four-drive numbers above apply only to the tested layout.
 
 ```powershell
-.\tools\download_kimi_k31_pro_4090.ps1           # 1.56 TB into C:\AI\Kimi-K3.1-Pro and D:\AI\Models\Kimi-K3.1-Pro
-.\tools\download_kimi_k31_pro_4090.ps1 -Verify   # every shard's SHA-256
-.\START-KIMI-K31-PRO.cmd                          # OpenAI/Anthropic API on http://127.0.0.1:18080/v1, model kimi-k3.1-pro
+.\tools\download_kimi_k31_pro_4090.ps1
+.\tools\download_kimi_k31_pro_4090.ps1 -Verify
+.\START-KIMI-K31-PRO.cmd -ModelDir 'C:\AI\Kimi-K3.1-Pro' -ShardDir 'D:\AI\Models\Kimi-K3.1-Pro' -NoMirror -NoFill
 ```
 
-It serves agent clients such as Kimi Code (tool calls, MCP screenshots), keeps up to 16
-conversations in files, and reads pictures. How it runs: [docs/kimi_k3.md](docs/kimi_k3.md#kimi-k31) ·
-the install's own README: `README-KIMI-K31-PRO-4090.md`.
+Point Kimi Code or another API client at `http://127.0.0.1:18080/v1` with model
+`kimi-k3.1-pro`. See the [engine guide](docs/kimi_k3.md#kimi-k31) and
+[earlier two-drive tests of long prompts, session reuse and vision](docs/experiments/kimi-k31-4090-2026-11-10/README.md).
 
 ---
 
@@ -167,7 +168,8 @@ the whole conversation's attention caches from RAM (2.6 GB a step at 25,000 toke
 over every worker and once a step: a reply after a 25,000-token prompt comes at 2.3 tokens a
 second, against 2.6 at a short context ([Decode at long contexts](docs/mimo-cuda.md#decode-at-long-contexts)).
 
-**Kimi K3.1 Pro on the same machine** (moonshotai/Kimi-K3.1-Pro: 2.8T parameters, 1.56 TB,
+**Earlier Kimi K3.1 Pro r3 measurements** ([r25 coding results above](#kimi-k31-pro-full-on-one-rtx-4090)).
+The same machine ran moonshotai/Kimi-K3.1-Pro (2.8T parameters, 1.56 TB,
 a DSA indexer on every MLA layer; release `kimi-k31-pro-4090-r3`, `START-KIMI-K31-PRO.cmd`,
 model id `kimi-k3.1-pro`). The card computes a prompt in the CPU's arithmetic: the logits of
 a 5,862-token prompt are the same bytes at every position as a run with no GPU path at all

@@ -183,24 +183,26 @@ For the Kimi K3.1 Pro Windows install, see [launcher settings and checks](kimi_k
 When the number of copies differs by file, the last piece of each read
 extends to the end of that file's expert. Only the available copies share the read.
 
-For a **mirror** layout -- every model file whole on every drive, 1.45 TB each -- the engine cuts
-each expert's read into a piece per drive, in proportion to `K3_MIRROR_SPLITS`. This is the
-alternative to the split layout above: it needs the full model on each drive, but every read uses
-all of them at once. Two readers per drive (`K3_IO_PER_DRIVE=2`):
+For a **mirror** layout each drive holds the full model (about 1.56 TB each).
+During decode the engine can read a piece of each expert from each drive. The
+K3.1 r25 Windows launcher starts with `K3_MIRROR_SPLITS=1.2;1.2;1.0;0.6`
+(30%, 30%, 25%, 15%) and adjusts the shares from measured service times.
+The test system used three readers per drive. To try fixed equal shares
+with two readers per drive, use the following command.
 
 ```powershell
 .\START-KIMI-K31-PRO.cmd `
   -ModelDir 'E:\AI\Kimi-K3.1-Pro' `
   -ShardDir 'F:\AI\Kimi-K3.1-Pro;C:\AI\Kimi-K3.1-Pro;D:\AI\Models\Kimi-K3.1-Pro' `
-  -MirrorSplits '1;1;1;1' -IoPerDrive 2 -NoFill
+  -MirrorSplits '1;1;1;1' -IoPerDrive 2 -IoAdapt 0 -NoFill
 ```
 
-`-MirrorSplits` weights are the model folder first, then each `-ShardDir` folder in order; equal
-shares are the default, so `-MirrorSplits '1;1;1;1'` may be omitted. Give a slower drive a smaller
+`-MirrorSplits` weights are the model folder first, then each `-ShardDir` folder in order.
+For fixed shares, give a slower drive a smaller
 weight (`'1.2;1;0.8;0.5'`). `-NoFill` keeps the start from copying the other drives' files back to
 the primary (they are all whole already). The startup line
 `[K3-MIRROR] 188 of 188 shard files ... cut into 4 piece(s) across the drives at once, 25%/25%/25%/25%`
-confirms the layout. With one copy the old `-MirrorSplit 0.6` still works (the model folder's share).
+confirms the layout. With two copies use `-MirrorSplits '0.6;0.4'` for a 60/40 split.
 
 ## Repacked container (`tools/k3_repack.py`)
 
@@ -284,6 +286,10 @@ uniform ~1 %, so this is architectural sensitivity, not an outlier problem.
 Judge quantization choices on real-text logits, not synthetic-vector norms.
 
 ## Environment variables
+
+The table gives the native engine defaults. The [K3.1 r25 Windows launcher](kimi_k31_4090.md#r25)
+sets `K3_DRAFT_P=0.90`, `K3_DRAFT_MAX=7`, `K3_IO_ADAPT=1` and `K3_RA_CACHE=1`
+by default for long code generation.
 
 | var | default | meaning |
 |---|---|---|

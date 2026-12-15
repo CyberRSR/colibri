@@ -110,8 +110,9 @@ param(
     # more; -DraftMax: the most guesses a step carries (each 0.43 GB of RAM)
     [string]$Draft = '',
     [switch]$NoDraft,
-    [ValidateRange(0.5,1)][double]$DraftP = 0.98,
-    [ValidateRange(1,7)][int]$DraftMax = 3,
+    # See docs/experiments/kimi-k31-coding-r25 for the long coding runs.
+    [ValidateRange(0.5,1)][double]$DraftP = 0.90,
+    [ValidateRange(1,7)][int]$DraftMax = 7,
     # No GPU: the dense matrices stay on the CPU (a CPU build, or to compare)
     [switch]$Cpu,
     # A prompt step's routed experts and other dense matrices on the CPU alone (K3_GPU_EXPERTS=0)
@@ -122,13 +123,13 @@ param(
     # Predict up to this many candidates per row. Omit for K3_PREFETCH_TOP or the engine default.
     [ValidateRange(1,64)][int]$PrefetchTop,
     # Reuse idle prompt slots for evicted experts. Short sessions can use more of RamGB.
-    [ValidateRange(0,1)][int]$ReadAheadCache,
+    [ValidateRange(0,1)][int]$ReadAheadCache = 1,
     # Prioritize the shared experts in VRAM and run them beside CPU decode waves.
     [ValidateRange(0,1)][int]$SharedDecode,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
     [ValidateRange(0,1)][int]$DraftAdapt,
     # Tune mirror shares from actual read times and cap queued speculative reads.
-    [ValidateRange(0,1)][int]$IoAdapt
+    [ValidateRange(0,1)][int]$IoAdapt = 1
 )
 $ErrorActionPreference = 'Stop'
 $EngineDir = Split-Path -Parent $PSScriptRoot
@@ -202,7 +203,7 @@ if (!$NoDraft -and !$Cpu) {
     }
 }
 $env:K3_DRAFT = $draftDir
-$env:K3_DRAFT_P = [string]$DraftP
+$env:K3_DRAFT_P = $DraftP.ToString([Globalization.CultureInfo]::InvariantCulture)
 $env:K3_DRAFT_MAX = [string]$DraftMax
 if ($PSBoundParameters.ContainsKey('DraftAdapt')) { $env:K3_DRAFT_ADAPT = [string]$DraftAdapt }
 $env:K3_DIRS = $shardDirs -join ';'
@@ -229,9 +230,13 @@ $env:K3_PIPE = '1'
 if ($IoPerDrive -gt 0) { $env:K3_IO_PER_DRIVE = [string]$IoPerDrive } else { Remove-Item -LiteralPath Env:K3_IO_PER_DRIVE -ErrorAction SilentlyContinue }
 $env:K3_PREFETCH = [string]$Prefetch
 if ($PSBoundParameters.ContainsKey('PrefetchTop')) { $env:K3_PREFETCH_TOP = [string]$PrefetchTop }
-if ($PSBoundParameters.ContainsKey('ReadAheadCache')) { $env:K3_RA_CACHE = [string]$ReadAheadCache }
+if ($PSBoundParameters.ContainsKey('ReadAheadCache') -or [string]::IsNullOrEmpty($env:K3_RA_CACHE)) {
+    $env:K3_RA_CACHE = [string]$ReadAheadCache
+}
 if ($PSBoundParameters.ContainsKey('SharedDecode')) { $env:K3_SHARED_DECODE = [string]$SharedDecode }
-if ($PSBoundParameters.ContainsKey('IoAdapt')) { $env:K3_IO_ADAPT = [string]$IoAdapt }
+if ($PSBoundParameters.ContainsKey('IoAdapt') -or [string]::IsNullOrEmpty($env:K3_IO_ADAPT)) {
+    $env:K3_IO_ADAPT = [string]$IoAdapt
+}
 $env:COLI_K3_CKPT = [string]$Photos
 $sessionPath = $(if ($SessionDir) { $SessionDir } else { Join-Path $ModelDir 'k3_sessions' })
 $env:K3_SESSIONS = [string]$Sessions
@@ -258,8 +263,9 @@ foreach ($key in @('K3_LAYERS', 'K3_TRACE', 'K3_LOGITS', 'K3_X0', 'K3_MMAP', 'K3
 }
 Write-Host "Kimi K3.1 Pro: $ModelDir$(if ($shardDirs.Count) { '; experts also from ' + ($shardDirs -join '; ') })"
 if ($shardDirs.Count) {
-    Write-Host "Files on the drives: $(if ($NoMirror) { 'each read from one drive (-NoMirror)' } elseif ($MirrorSplits) { "an expert read cut across the drives at weights $MirrorSplits" } else { "an expert read $([math]::Round(100 * $MirrorSplit))% from the model folder, the rest from the copy" }); $(if ($NoFill) { 'nothing copied at the start (-NoFill)' } else { "what $ModelDir lacks of them copied there at the start (keeping $fillKeep GB free)" })"
+    Write-Host "Files on the drives: $(if ($NoMirror) { 'each read from one drive (-NoMirror)' } elseif ($MirrorSplits) { "an expert read cut across the drives at initial weights $MirrorSplits" } else { "an expert read $([math]::Round(100 * $MirrorSplit))% from the model folder, the rest from the copy" }); $(if ($NoFill) { 'nothing copied at the start (-NoFill)' } else { "what $ModelDir lacks of them copied there at the start (keeping $fillKeep GB free)" })"
 }
+Write-Host "Requested adaptive mirror reads (K3_IO_ADAPT) $env:K3_IO_ADAPT, idle read-ahead cache (K3_RA_CACHE) $env:K3_RA_CACHE"
 Write-Host "RAM $RamGB GB, CPU $Threads, readers $(if ($IoPerDrive -gt 0) { $IoPerDrive } else { '2 (3 with the files on both drives)' }) per drive, prefetch $Prefetch, $(if ($env:K3_CUDA_DENSE -eq '1') { "dense matrices on the GPU up to $DenseGB GiB" } else { 'dense matrices on the CPU' })$(if ($env:K3_GPU_EXPERTS -eq '1') { ', a prompt step''s experts on the GPU too' })"
 Write-Host "K3.1's index scores and picks: $(if ($indexerOnGpu) { 'on the GPU (k3cu_dsa_mask)' } elseif ($Cpu -or $CpuExperts) { 'on the CPU, as asked' } else { 'ON THE CPU: a long prompt waits here, see coli_cuda_k3.dll' })"
 Write-Host "Context $Context tokens, replies up to $MaxOutput tokens, prompt steps of $Chunk (read-ahead $($env:K3_READAHEAD_GB) GB), $Photos photos (the system prompt's end and the turns')"
