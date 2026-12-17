@@ -15,11 +15,13 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download the r26 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r26)**
+**[Download the r26.1 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r26.1)**
 · [Setup and tuning](docs/kimi_k31_4090.md)
 · [All 25 runs, prompts and reproduction steps](docs/experiments/kimi-k31-coding-r25/README.md)
 
-r26 adds an opt-in adaptive prefetch controller for decode. It keeps r25
+r26.1 is the corrected Windows package for r26. It uses the pinned MSVCRT
+MinGW host build so the CUDA K3.1 expert tier is enabled. r26 adds an opt-in
+adaptive prefetch controller for decode. It keeps r25
 defaults unchanged and includes a Windows benchmark helper for comparing
 `K3_PREFETCH_ROWS=4/6/8`, disabled prefetch and adaptive refill. The helper
 uses a 75 GB/s RAM-bandwidth planning assumption, protects the dense cache
