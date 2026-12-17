@@ -189,7 +189,17 @@ def parse(log, raw, cfg, task, limit, dump=None):
     match(r"188 of 188 shard files.*cut into 4 piece\(s\)")
     match(r"\[K3\] dense cache: \d+ matrices, [\d.]+ GB read from")
     match(r"\[K3-CUDA\] dense \(run\): [1-9]\d* matmuls")
-    match(r"\[K3-CUDA\] experts: [1-9]\d* of the prompt's routed experts on the GPU")
+    expert_lines = re.findall(r"\[K3-CUDA\] experts: ([^\r\n]+)", log)
+    if not expert_lines:
+        raise ValueError("Missing engine statistic [K3-CUDA] experts")
+    disabled = next((line for line in expert_lines if line.startswith("off (")), None)
+    if disabled is not None:
+        reason = disabled[5:].split(" --", 1)[0].strip()
+        raise ValueError(f"K3 CUDA expert tier disabled: {reason}")
+    runtime = next((line for line in expert_lines
+                    if re.match(r"[1-9]\d* of the prompt's routed experts on the GPU", line)), None)
+    if runtime is None:
+        raise ValueError(f"Missing runtime K3 CUDA expert statistic, got: {expert_lines[0]}")
     match(r"K3_RA_CACHE: up to [1-9]\d*")
     match(rf"expert readers: {4*int(cfg['K3_IO_PER_DRIVE'])} on 4 device")
     match(rf"spinning team: {int(cfg['OMP_NUM_THREADS'])} threads")

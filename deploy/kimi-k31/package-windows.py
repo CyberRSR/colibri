@@ -18,6 +18,15 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
+def require_msvcrt_executable(path):
+    """Keep the K3 CUDA host on the CRT whose exp/tanh bits the DLL checks."""
+    data = path.read_bytes()
+    if b"msvcrt.dll" not in data:
+        raise SystemExit(f"{path.name} is not an MSVCRT MinGW build")
+    if b"api-ms-win-crt-" in data or b"ucrtbase.dll" in data:
+        raise SystemExit(f"{path.name} imports UCRT; rebuild with the pinned MSVCRT MinGW toolchain")
+
+
 def package(exe, output, k3_cuda):
     if git("status", "--porcelain", "--untracked-files=no"):
         raise SystemExit("Commit changes before packaging")
@@ -39,6 +48,7 @@ def package(exe, output, k3_cuda):
     for name in ("build-windows.ps1", "build-windows.cmd"):
         files[name] = Path(__file__).with_name(name)
     data = {name: path.read_bytes() for name, path in files.items()}
+    require_msvcrt_executable(exe)
     markers = (b"K3_MIRROR_SPLITS", b"dsa_config", b"K3_DRAFT_MAX", b"K3_MX_DECODE",
                b"K3_RA_CACHE", b"K3_PREFETCH_ADAPT", b"K3_DENSE_CACHE_RO",
                b"K3_CPU_DECODE", b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT", b"K3_IO_ADAPT")
