@@ -91,6 +91,9 @@
  *   K3_PREFETCH=0|1      read the next MoE layer's predicted experts ahead in decode
  *                        steps of up to K3_PREFETCH_ROWS (4) rows (default 1)
  *   K3_PREFETCH_TOP=N    candidates per row (12, or 8 on K3.1 with four full mirrors)
+ *   K3_PREFETCH_ADAPT=1  K3.1: budget by remaining CPU work and refill after a wave (K3_IO_ADAPT)
+ *   K3_PREFETCH_STATS=1  report per-reply prefetch counters and CLI timing for K3.1
+ *   K3_DENSE_CACHE_RO=1  require an existing compatible dense cache and never replace it
  *   K3_RA_CACHE=0|1      use idle prompt read-ahead slots for evicted K3.1 experts (opt in)
  *   K3_IO_ADAPT=1        K3.1 split reads by measured drive service time and bound prefetch queues
  *   K3_PREFETCH_MIX=0|1  predict from the next layer's own mix of the blocks (default 1)
@@ -330,6 +333,13 @@ typedef struct {
 typedef struct { K3Seq *seq; int pos; } K3Row;
 static int g_k3_mux_slots=1;   /* KV_SLOTS: the conversations a serve decodes at once */
 
+/* Only the forward thread writes these. Snapshot after prefill for each reply. */
+typedef struct {
+    uint64_t batches, wide, adaptive, retries, refilled, issued, capped;
+    uint64_t expert_rows[8];
+    double window_sum;
+} K31PrefetchStats;
+
 typedef struct {
     Cfg c;
     shards S;
@@ -382,6 +392,9 @@ typedef struct {
     uint8_t *pf_mark;                     /* [layer][expert] predicted for the layer's next step */
     uint64_t pf_issued, pf_used, pf_wasted, pf_cancelled, pf_pred, pf_pred_hit;
     double t_pred;
+    int pf_adapt, pf_stats;
+    double pf_seconds_per_expert;
+    K31PrefetchStats pf_stats_total;
     FILE *trace;
     /* A multiplexed decode step (k3_step_rows): row t is the token at
      * mux_rows[t].pos of mux_rows[t].seq; NULL in every other forward. */
@@ -1432,11 +1445,21 @@ static int k3dc_src(Model *m, const st_tensor *t, int64_t *size, int64_t *mtime)
     }
     return 0;
 }
+/* Benchmarks must not rebuild or invalidate the user's dense cache. */
+static void k3dc_require_writable(const char *why){
+    const char *e=getenv("K3_DENSE_CACHE_RO");
+    if(e&&atoi(e)){
+        fprintf(stderr,"[K3] K3_DENSE_CACHE_RO: %s. Leaving %s untouched.\n",why,g_dc.path);
+        exit(1);
+    }
+}
 static void k3dc_drop(const char *why){
+    k3dc_require_writable(why);
     if(why) fprintf(stderr,"[K3] dense cache: %s -- %s is written again\n",why,g_dc.path);
     remove(g_dc.path);
 }
 static void k3dc_write_start(void){
+    k3dc_require_writable("missing or incompatible cache");
     g_dc.out=fopen(g_dc.tmp,"wb");
     if(!g_dc.out){
         fprintf(stderr,"[K3] dense cache: cannot write %s (%s): off\n",g_dc.tmp,strerror(errno));
@@ -1482,6 +1505,7 @@ static void k3dc_open(Model *m, const char *snap){
                 r->src_size!=ss||r->src_mtime!=mt) bad="the checkpoint changed since it was written";
     }
     if(bad){   /* it stays until the new one takes its name: deleting 34 GB first had the drive trimming them under the load */
+        k3dc_require_writable(bad);
         fprintf(stderr,"[K3] dense cache: %s -- %s is written again\n",bad,g_dc.path);
         free(g_dc.rec); free(g_dc.pos); g_dc.rec=NULL; g_dc.pos=NULL; g_dc.nrec=0;
         k3dc_write_start();
@@ -2625,6 +2649,8 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
     g_k3_direct = getenv("K3_DIRECT")?atoi(getenv("K3_DIRECT")):1;
     g_k3_idot  = getenv("K3_IDOT")?atoi(getenv("K3_IDOT")):1;
     g_k31_mx_decode=!getenv("K3_MX_DECODE")||atoi(getenv("K3_MX_DECODE"))!=0;
+    m->pf_adapt=m->c.index_hd&&!segment_mode&&getenv("K3_PREFETCH_ADAPT")&&atoi(getenv("K3_PREFETCH_ADAPT"))==1;
+    m->pf_stats=m->c.index_hd&&(m->pf_adapt||(getenv("K3_PREFETCH_STATS")&&atoi(getenv("K3_PREFETCH_STATS"))));
     { /* Recurrent-state checkpoints are strictly OPT-IN: unset or 0 keeps
        * the engine byte-identical to before the feature existed. */
       const char *e=segment_mode?NULL:getenv("COLI_K3_CKPT");
@@ -4506,19 +4532,28 @@ static int k31_drive_cuts(int fi,const int *drv,int nway,int64_t dlen,int64_t *c
     cut[nway]=dlen;
     return 1;
 }
-/* Limit predictions to roughly a layer of pending I/O. Demand reads
- * retain their original priority and can never be dropped here. */
-static int k31_prefetch_room(int room,int64_t bytes){
+/* Start with the r25 10 ms of look-ahead. For small CPU waves, also use
+ * the time still needed to consume this layer's unique experts. 75 GB/s
+ * is an assumed streaming rate, not a hardware measurement. */
+static double k31_prefetch_window(const Model *m,int left){
+    const double stream=(double)m->e_slot/75e9;
+    const double per=m->pf_seconds_per_expert>stream?m->pf_seconds_per_expert:stream;
+    const double window=0.010+per*left;
+    return window<0.032?window:0.032;
+}
+/* Caller holds g_io.mx. Charge outstanding demand and speculative reads.
+ * The legacy policy keeps its original behaviour before rates warm up. */
+static int k31_prefetch_room(int room,int64_t bytes,double window,int adaptive){
     if(room<=0||bytes<=0) return room;
     double total=0, backlog=0;
     for(int d=0;d<g_io.ndrive;d++){
         const double rate=g_io.speed[d].rate;
-        if(!(rate>0)) return room;
+        if(!(rate>0)) return adaptive&&room>4?4:room;
         total+=rate;
         double delay=g_io.qbytes[d]/rate;
         if(delay>backlog) backlog=delay;
     }
-    const double slots=(0.010-backlog)*total/bytes;
+    const double slots=(window-backlog)*total/bytes;
     if(slots>=room) return room;
     return slots>0?(int)slots:0;
 }
@@ -4845,8 +4880,46 @@ static int k31_predict_count(const Cfg *c){
     if(!g_k3_pf_explicit&&c->index_hd&&c->topk==16&&g_k3_mirror_full&&g_io.min_ways>=4&&g_io.ndrive>=4) return 8;
     return g_k3_pf_top>0&&g_k3_pf_top<c->n_experts?g_k3_pf_top:c->topk;
 }
+/* A pending list belongs to just one CPU layer. Never reserve a slot for
+ * deferred work. Each retry checks the queue and cache again, and all
+ * passes together can occupy at most half the next layer's cache. */
+typedef struct {
+    int li, *order, count, next, room;
+} K31Prediction;
+
+static void k31_prefetch_issue(Model *m,K31Prediction *p,int adaptive,int left,int retry){
+    int room=p->room;
+    if(room<=0||p->next>=p->count) return;
+    const int li=p->li, E=m->c.n_experts;
+    const double window=adaptive?k31_prefetch_window(m,left):0.010;
+    K31PrefetchStats *stats=&m->pf_stats_total;
+    if(retry) stats->retries++;
+    else if(adaptive){ stats->adaptive++; stats->window_sum+=window; }
+    pthread_mutex_lock(&g_io.mx);
+    unsigned waiting=g_io.waiting;
+    if(g_io.adapt&&!g_k3_io_whole){
+        const int cap=k31_prefetch_room(room,m->e_slot,window,adaptive);
+        if(cap<room&&cap<p->count-p->next&&!retry){ g_io.limited++; stats->capped++; }
+        room=cap;
+    }
+    pthread_mutex_unlock(&g_io.mx);
+    while(p->next<p->count&&room>0&&waiting<(unsigned)g_k3_pf_limit){
+        int e=p->order[p->next++];
+        if(slot_lookup(m,li,e)||(m->spare_on&&k3_ra_find(li,e,E))) continue;
+        Slot *s=k3_prefetch_slot(m,li);
+        if(!s){ p->next=p->count; break; }
+        if(s->eid>=0){ cache_unindex(m,li,s); if(m->spare_on) k31_keep_evicted(m,li,s); }
+        s->eid=e; s->used=0; s->pref=1;
+        cache_index(m,li,s);
+        m->ebytes+=(uint64_t)m->e_slot; m->pf_issued++;
+        k3_io_submit(m,s,li,e,1);
+        waiting++; room--; p->room--;
+        stats->issued++;
+        if(retry) stats->refilled++;
+    }
+}
 /* the prediction itself, from the rows k3_layers_forward_range left in pf_x */
-static void k3_prefetch_pending(Model *m){
+static void k3_prefetch_pending(Model *m,K31Prediction *pending,int left){
     int n=m->pf_n, li=m->pf_li;
     m->pf_n=0;
     if(n<1||li<0||li>=m->c.n_layers||!m->L[li].sparse) return;
@@ -4885,29 +4958,17 @@ static void k3_prefetch_pending(Model *m){
         while(b>0&&votes[order[b-1]]<votes[e]){ order[b]=order[b-1]; b--; }
         order[b]=e;
     }
-    unsigned waiting=0;
-    int room=m->ecache[li].cap/2;
-    pthread_mutex_lock(&g_io.mx);
-    waiting=g_io.waiting;
-    if(g_io.adapt&&!g_k3_io_whole){
-        const int cap=k31_prefetch_room(room,m->e_slot);
-        if(cap<room&&cap<no) g_io.limited++;
-        room=cap;
-    }
-    pthread_mutex_unlock(&g_io.mx);
-    for(int k=0;k<no&&room>0&&waiting<(unsigned)g_k3_pf_limit;k++){
-        int e=order[k];
-        if(slot_lookup(m,li,e)||(m->spare_on&&k3_ra_find(li,e,E))) continue;
-        Slot *s=k3_prefetch_slot(m,li);
-        if(!s) break;
-        if(s->eid>=0){ cache_unindex(m,li,s); if(m->spare_on) k31_keep_evicted(m,li,s); }
-        s->eid=e; s->used=0; s->pref=1;
-        cache_index(m,li,s);
-        m->ebytes+=(uint64_t)m->e_slot; m->pf_issued++;
-        k3_io_submit(m,s,li,e,1);
-        waiting++; room--;
-    }
-    free(order); free(votes); free(xn); free(sco);
+    m->pf_stats_total.batches++;
+    if(n>4) m->pf_stats_total.wide++;
+    K31Prediction p={li,order,no,0,m->ecache[li].cap/2};
+    int adaptive=pending&&m->pf_adapt&&g_io.adapt&&g_io.nth&&!g_k3_io_whole&&n<=8&&!m->mux_rows;
+#ifdef COLI_K3_CUDA
+    if(g_k3g_on&&n>=g_k3g_min_rows) adaptive=0;
+#endif
+    k31_prefetch_issue(m,&p,adaptive,left,0);
+    if(adaptive) *pending=p;
+    else free(order);
+    free(votes); free(xn); free(sco);
     m->t_pred+=now_s()-t0;
 }
 /* Layer li's step has looked its experts up: the prefetches it did not ask for go first,
@@ -5054,7 +5115,7 @@ static void experts_apply_union(Model *m, int li, int nu, const int *uids,
             }
             m->ebytes+=(uint64_t)nmiss*(uint64_t)m->e_slot;
         }
-        if(m->pf_n) k3_prefetch_pending(m);   /* the next MoE layer's reads, behind these */
+        if(m->pf_n) k3_prefetch_pending(m,NULL,0);   /* behind this layer's reads */
         for(int j=0;j<nb;j++){
             k3_io_wait_slot(m,use[j]);       /* t_eload = the I/O the computation did not hide */
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
@@ -5258,6 +5319,7 @@ typedef struct {
     int nu, tot, nm, next;
     const int *uids, *pfirst, *pcnt, *poslist; const float *wlist;
     Slot **sl; int *wave, *miss; uint8_t *done; uint64_t stamp;
+    K31Prediction prediction;
 } K3Waves;
 static void k3_waves_take(Model *m, int li, K3Waves *w){
     for(;w->next<w->nm;w->next++){
@@ -5421,6 +5483,8 @@ static void k3_waves_issue(Model *m, int li, int nu, const int *uids,
     memset(w,0,sizeof *w);
     w->nu=nu; w->uids=uids; w->pfirst=pfirst; w->pcnt=pcnt; w->poslist=poslist; w->wlist=wlist;
     for(int j=0;j<nu;j++) w->tot+=pcnt[j];
+    if(m->pf_stats) for(int j=0;j<nu;j++)
+        if(pcnt[j]>=1&&pcnt[j]<=8) m->pf_stats_total.expert_rows[pcnt[j]-1]++;
     w->sl=calloc((size_t)(nu?nu:1),sizeof(Slot*));
     w->wave=malloc((size_t)(nu?nu:1)*sizeof(int)); w->miss=malloc((size_t)(nu?nu:1)*sizeof(int));
     w->done=calloc((size_t)(nu?nu:1),1);
@@ -5470,7 +5534,7 @@ static void k3_waves_issue(Model *m, int li, int nu, const int *uids,
         }
     }
     k3_waves_take(m,li,w);
-    if(m->pf_n) k3_prefetch_pending(m);   /* the next MoE layer's reads, behind these */
+    if(m->pf_n) k3_prefetch_pending(m,&w->prediction,nu);
     if(w->tot>=4*c->n_experts) k3_ra_start(m,li);   /* a large step: the next layer's, behind all of them */
 }
 #ifdef COLI_K3_CUDA
@@ -5797,7 +5861,8 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
         double t0=now_s();
         for(int a=0;a<nw;a++) k3_ck_slot(m,w->sl[w->wave[a]],li,w->uids[w->wave[a]],w->wave[a],"cpu takes");
         k3_wave(m,w->wave,nw,w->sl,pfirst,pcnt,XQ,XS,XF,G,GQ,GS,Y);
-        m->t_wave+=now_s()-t0; m->n_wave++;
+        const double wave_time=now_s()-t0;
+        m->t_wave+=wave_time; m->n_wave++;
         for(int a=0;a<nw;a++){
             int j=w->wave[a];
             k3_ck_slot(m,w->sl[j],li,w->uids[j],j,"cpu done");
@@ -5808,7 +5873,22 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
             k3_ra_done(m,w->sl[j]);
         }
         k3_waves_take(m,li,w);   /* a step larger than the cache: the slots its computed experts freed */
+        K31Prediction *p=&w->prediction;
+        if(p->order){
+            /* Smooth CPU time only, excluding disk waits. Don't let a
+             * descheduled worker inflate the budget on subsequent layers. */
+            double sample=wave_time/nw, ceiling=4.0*m->e_slot/75e9;
+            if(sample>ceiling) sample=ceiling;
+            double old=m->pf_seconds_per_expert;
+            m->pf_seconds_per_expert=old>0?old+0.125*(sample-old):sample;
+            if(left>0&&w->next==w->nm&&p->room&&p->next<p->count){
+                const double start=now_s();
+                k31_prefetch_issue(m,p,1,left,1);
+                m->t_pred+=now_s()-start;
+            }
+        }
     }
+    free(w->prediction.order);
     if(idle) idle(ctx);   /* every expert was ready at once: nothing to hide it behind */
 #ifdef COLI_K3_CUDA
     if(g_k3_check) k3_ck_pairs(li,w,Y,LT,gpu);
@@ -6829,7 +6909,7 @@ static int k3_layers_forward_range(Model *m, float *hidden, float *bres,
         }
         if(pf){
             m->pf_n=C; m->pf_li=i+1;
-            if(!l->sparse) k3_prefetch_pending(m);   /* no reads of this layer's to go first */
+            if(!l->sparse) k3_prefetch_pending(m,NULL,0);   /* no reads of this layer's to go first */
         }
         t0=now_s();
         if(l->sparse) moe_forward(m,l,i,nrm,C,mlp);
@@ -8477,20 +8557,41 @@ static void serve_hits(Model *m){
 
 /* Keep prompt and earlier turns out of decode statistics. An indexed
  * prefetch still being read is a join, even though it avoids a new read. */
-typedef struct { uint64_t hit,miss,joined,spare,wasted,cancelled,used; } K31Reads;
-static K31Reads k31_reads(const Model *m){
-    return (K31Reads){m->hits,m->miss,m->joined,m->spare_hits,m->pf_wasted,m->pf_cancelled,m->pf_used};
+typedef struct {
+    uint64_t hit,miss,joined,spare,wasted,cancelled,used;
+    K31PrefetchStats pf;
+} K31Reads;
+static void k31_reads(const Model *m,K31Reads *dst){
+    *dst=(K31Reads){m->hits,m->miss,m->joined,m->spare_hits,m->pf_wasted,m->pf_cancelled,m->pf_used,m->pf_stats_total};
 }
-static void k31_reads_report(const Model *m, K31Reads start){
+static void k31_reads_report(const Model *m,const K31Reads *start){
     if(!m->c.index_hd||!k3_waves_on()) return;
-    const uint64_t hits=m->hits-start.hit, joined=m->joined-start.joined, misses=m->miss-start.miss;
+    if(m->pf_stats){
+        const K31PrefetchStats *p=&m->pf_stats_total;
+        const uint64_t adaptive=p->adaptive-start->pf.adaptive;
+        fprintf(stderr,"[K31-PF] enabled=%d rows=%d top=%d limit=%d adapt=%d batches=%llu wide=%llu "
+                "adaptive=%llu capped=%llu retries=%llu refilled=%llu issued=%llu mean_ms=%.3f experts_1to8=",
+                k3_prefetch_on(),g_k3_pf_rows,k31_predict_count(&m->c),g_k3_pf_limit,m->pf_adapt,
+                (unsigned long long)(p->batches-start->pf.batches),(unsigned long long)(p->wide-start->pf.wide),
+                (unsigned long long)adaptive,(unsigned long long)(p->capped-start->pf.capped),
+                (unsigned long long)(p->retries-start->pf.retries),(unsigned long long)(p->refilled-start->pf.refilled),
+                (unsigned long long)(p->issued-start->pf.issued),adaptive?1000*(p->window_sum-start->pf.window_sum)/adaptive:0.0);
+        for(int i=0;i<8;i++) fprintf(stderr,"%s%llu",i?",":"",(unsigned long long)(p->expert_rows[i]-start->pf.expert_rows[i]));
+        fputc('\n',stderr);
+    }
+    const uint64_t hits=m->hits-start->hit, joined=m->joined-start->joined, misses=m->miss-start->miss;
     if(!hits&&!misses) return;
-    const uint64_t unused=m->pf_wasted-start.wasted-(m->pf_cancelled-start.cancelled);
+    const uint64_t unused=m->pf_wasted-start->wasted-(m->pf_cancelled-start->cancelled);
     fprintf(stderr,"[K3] decode lookups: %llu ready (%llu spare), %llu in flight, %llu misses. "
             "Prefetch: %llu used, %llu unused reads (%.2f GB), %llu cancelled unread\n",
-            (unsigned long long)(hits-joined),(unsigned long long)(m->spare_hits-start.spare),
-            (unsigned long long)joined,(unsigned long long)misses,(unsigned long long)(m->pf_used-start.used),
-            (unsigned long long)unused,unused*m->e_slot/1e9,(unsigned long long)(m->pf_cancelled-start.cancelled));
+            (unsigned long long)(hits-joined),(unsigned long long)(m->spare_hits-start->spare),
+            (unsigned long long)joined,(unsigned long long)misses,(unsigned long long)(m->pf_used-start->used),
+            (unsigned long long)unused,unused*m->e_slot/1e9,(unsigned long long)(m->pf_cancelled-start->cancelled));
+}
+static void k31_prefetch_stats_reset(Model *m){
+    if(!m->pf_stats) return;
+    memset(&m->pf_stats_total,0,sizeof m->pf_stats_total);
+    m->pf_seconds_per_expert=0;
 }
 /* When a request's prefill began, and the counters then: DONE and PROF report its share. */
 typedef struct { double t0, a0, e0, d0, h0; uint64_t hit0, miss0; K3IoStat io0; } K3ReqClock;
@@ -8785,7 +8886,8 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     double tg=now_s();
     int forwards=1;                       /* the prefill; decode steps are counted where they run */
     K3IoStat io_reply; k3_io_stat(&io_reply);
-    const K31Reads reply_reads=k31_reads(m);
+    k31_prefetch_stats_reset(m);
+    K31Reads reply_reads; k31_reads(m,&reply_reads);
     k3d_stats_reset();
     for(int s=0;s<q->max_tok&&!cancelled;s++){
         int tk=sample_tok(lo,m->c.vocab,q->temp,q->top_p);
@@ -8863,7 +8965,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
            dt,np,gen,disk,0.0,moe>disk?moe-disk:moe,m->t_attn-a0,m->t_head-h0,forwards);
     fflush(stdout);
     k3_io_report(m,"turn");
-    k31_reads_report(m,reply_reads);
+    k31_reads_report(m,&reply_reads);
     k3_io_drives_report("the turn's prompt",&clk.io0,&io_reply);
     k3_io_drives_report("the turn's reply",&io_reply,NULL);
     k31_io_report();
@@ -9095,6 +9197,7 @@ static char *k31_cli_text(int argc, int pos){
 }
 #endif
 int main(int argc, char **argv){
+    const double cli_start=now_s();
     coli_omp_tune_threads("kimi_k3");   /* squadra sui core fisici, niente spin-wait: vedi omp_tune.h */
     k3_check_init();
     int serving=getenv("SERVE")&&getenv("SERVE")[0]=='1';
@@ -9239,6 +9342,7 @@ int main(int argc, char **argv){
 #else
     (void)prompt_arg; (void)system_arg;
 #endif
+    const double encode_start=now_s();
     int think=getenv("K3_THINK")?atoi(getenv("K3_THINK")):1;
     if(idstr){
         const char *p=idstr;
@@ -9265,6 +9369,7 @@ int main(int argc, char **argv){
 #ifdef _WIN32
     free(utf8_prompt); free(utf8_system);
 #endif
+    const double encode_end=now_s();
     fprintf(stderr,"[K3] prompt: %d tokens | ngen %d | temp %.2f\n",np,ngen,temp);
     int max_t=getenv("K3_MAXT")?atoi(getenv("K3_MAXT")):np+ngen;
     kv_alloc_cap(&m,max_t,k3_kv_grow_on()?np+k3_kv_gen_rows():max_t);   /* as a served request's: the rows grow with the answer */
@@ -9341,9 +9446,10 @@ int main(int argc, char **argv){
 #endif
         return 0;
     }
-    double tg=now_s(); int ntok=0;
+    double tg=now_s(), first_token=0; int ntok=0;
     K3IoStat io_decode; k3_io_stat(&io_decode);
-    const K31Reads decode_reads=k31_reads(&m);
+    k31_prefetch_stats_reset(&m);
+    K31Reads decode_reads; k31_reads(&m,&decode_reads);
     char buf[512];
     /* chat print filter: hide the XTML structure, label the channels.
      * Structural runs are <|open|>/<|close|> TAGTEXT <|sep|> — suppress them
@@ -9352,6 +9458,7 @@ int main(int argc, char **argv){
     if(chat&&think){ printf("[think] "); fflush(stdout); }
     for(int s=0;s<ngen;s++){
         int t=sample_tok(lo,m.c.vocab,temp,1.f);
+        if(!s&&m.pf_stats) first_token=now_s()-cli_start;
         free(lo); lo=NULL;
         int is_eos=0; for(int e=0;e<m.c.n_eos;e++) if(t==m.c.eos[e]) is_eos=1;
         int show=1;
@@ -9413,7 +9520,9 @@ int main(int argc, char **argv){
         }
     }
     k3_io_report(&m,"run");
-    k31_reads_report(&m,decode_reads);
+    k31_reads_report(&m,&decode_reads);
+    if(m.pf_stats) fprintf(stderr,"[K31-TIME] startup_s=%.4f tokenize_s=%.4f first_token_s=%.4f\n",
+                           encode_start-cli_start,encode_end-encode_start,first_token);
     k3_io_drives_report("the decode",&io_decode,NULL);
     k31_io_report();
     k3d_report("run",ntok);

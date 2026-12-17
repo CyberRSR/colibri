@@ -38,7 +38,8 @@ from pathlib import Path
 ENV = {"COLI_TEMP": "0", "AUTOPIN": "0", "USAGE_SAVE": "0", "K3_MAXT": "4096", "K3_EXPERT_GB": "0.00002",
        "K3_LOGITS_DECODE": "1", "K3_CHUNK": "16", "K3_PIPE": "1", "K3_IO_PER_DRIVE": "2", "K3_PREFETCH": "1"}
 CLEAR = ("K3_DIRS", "K3_MIRROR", "K3_MIRROR_SPLIT", "K3_MIRROR_SPLITS", "K3_MIRROR_ANY", "K3_FILL", "K3_FILL_KEEP_GB", "K3_DIRECT",
-         "K3_IO_DELAY_US", "K3_IO_THREADS", "K3_LOAD_THREADS", "K3_DRAFT", "K3_DRAFT_ORACLE", "K3_IO_ADAPT")
+         "K3_IO_DELAY_US", "K3_IO_THREADS", "K3_LOAD_THREADS", "K3_DRAFT", "K3_DRAFT_ORACLE", "K3_IO_ADAPT",
+         "K3_PREFETCH_ADAPT", "K3_PREFETCH_ROWS", "K3_PREFETCH_LIMIT", "K3_PREFETCH_TOP", "K3_PREFETCH_STATS")
 DTYPE_ORDER = ["BOOL", "U8", "I8", "F8_E5M2", "F8_E4M3", "I16", "U16", "F16", "BF16",
                "I32", "U32", "F32", "F64", "I64", "U64"]
 
@@ -311,6 +312,22 @@ def check_adaptive(binary, root):
         if not re.search(r"[1-9]\d* adjusted reads", got[2]) or re.search(r"\[K3-CHECK\] [0-9.]+s ", got[2]):
             raise AssertionError(f"adaptive reader failed:\n{got[2][-1500:]}")
         print(f"ok adaptive four drives, {mode} replicas: identical bytes")
+        # A step with seven guesses must not change accepted logits, even
+        # with just a few cache slots and predictions waiting for a retry.
+        from kimi_k3_draft_harness import go
+        guesses = [(len(ids) + j, token) for j, token in enumerate(ref[1]) if j]
+        for rows, adapt in ((4, 0), (6, 0), (8, 0), (8, 1)):
+            opts = ENV.copy()
+            opts.update(cfg, K3_MIRROR="1", K3_DRAFT_MAX="7", K3_PREFETCH_ROWS=str(rows),
+                        K3_PREFETCH_STATS="1", K3_PREFETCH_LIMIT="2", K3_PREFETCH_ADAPT=str(adapt))
+            got = go(binary, a, ids, 72, opts, guesses)
+            same(f"adaptive prefetch, {mode}, rows {rows}, adapt {adapt}", got, ref)
+            report = dict(re.findall(r"(\w+)=(\d+)", re.search(r"\[K31-PF\] .+", got[2])[0]))
+            if (int(report["wide"]) > 0) != (rows == 8) or (int(report["adaptive"]) > 0) != bool(adapt):
+                raise AssertionError(f"unexpected prefetch mode: {report}")
+            if re.search(r"\[K3-CHECK\] [0-9.]+s ", got[2]):
+                raise AssertionError(f"changed slot bytes: {got[2][-1500:]}")
+        print(f"ok prefetch 4/6/8 and adaptive, {mode} replicas: same tokens and logits")
 
 
 def main():

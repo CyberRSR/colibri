@@ -122,6 +122,12 @@ param(
     [switch]$AllowCpuIndexer,
     # Predict up to this many candidates per row. Omit for K3_PREFETCH_TOP or the engine default.
     [ValidateRange(1,64)][int]$PrefetchTop,
+    # Maximum positions in a step eligible for prediction. Four reproduces r25.
+    [ValidateRange(1,8)][int]$PrefetchRows,
+    [ValidateRange(1,4096)][int]$PrefetchLimit,
+    # K3.1 CPU waves on adaptive mirrors, including deferred predictions.
+    [ValidateRange(0,1)][int]$PrefetchAdapt,
+    [ValidateRange(0,1)][int]$PrefetchStats,
     # Reuse idle prompt slots for evicted experts. Short sessions can use more of RamGB.
     [ValidateRange(0,1)][int]$ReadAheadCache = 1,
     # Prioritize the shared experts in VRAM and run them beside CPU decode waves.
@@ -230,6 +236,10 @@ $env:K3_PIPE = '1'
 if ($IoPerDrive -gt 0) { $env:K3_IO_PER_DRIVE = [string]$IoPerDrive } else { Remove-Item -LiteralPath Env:K3_IO_PER_DRIVE -ErrorAction SilentlyContinue }
 $env:K3_PREFETCH = [string]$Prefetch
 if ($PSBoundParameters.ContainsKey('PrefetchTop')) { $env:K3_PREFETCH_TOP = [string]$PrefetchTop }
+if ($PSBoundParameters.ContainsKey('PrefetchRows')) { $env:K3_PREFETCH_ROWS = [string]$PrefetchRows }
+if ($PSBoundParameters.ContainsKey('PrefetchLimit')) { $env:K3_PREFETCH_LIMIT = [string]$PrefetchLimit }
+if ($PSBoundParameters.ContainsKey('PrefetchAdapt')) { $env:K3_PREFETCH_ADAPT = [string]$PrefetchAdapt }
+if ($PSBoundParameters.ContainsKey('PrefetchStats')) { $env:K3_PREFETCH_STATS = [string]$PrefetchStats }
 if ($PSBoundParameters.ContainsKey('ReadAheadCache') -or [string]::IsNullOrEmpty($env:K3_RA_CACHE)) {
     $env:K3_RA_CACHE = [string]$ReadAheadCache
 }
@@ -266,6 +276,8 @@ if ($shardDirs.Count) {
     Write-Host "Files on the drives: $(if ($NoMirror) { 'each read from one drive (-NoMirror)' } elseif ($MirrorSplits) { "an expert read cut across the drives at initial weights $MirrorSplits" } else { "an expert read $([math]::Round(100 * $MirrorSplit))% from the model folder, the rest from the copy" }); $(if ($NoFill) { 'nothing copied at the start (-NoFill)' } else { "what $ModelDir lacks of them copied there at the start (keeping $fillKeep GB free)" })"
 }
 Write-Host "Requested adaptive mirror reads (K3_IO_ADAPT) $env:K3_IO_ADAPT, idle read-ahead cache (K3_RA_CACHE) $env:K3_RA_CACHE"
+Write-Host "Prefetch rows $(if ($env:K3_PREFETCH_ROWS) { $env:K3_PREFETCH_ROWS } else { 4 }), candidates $(if ($env:K3_PREFETCH_TOP) { $env:K3_PREFETCH_TOP } else { 'auto' }), queue limit $(if ($env:K3_PREFETCH_LIMIT) { $env:K3_PREFETCH_LIMIT } else { 64 }), adaptive window $(if ($env:K3_PREFETCH_ADAPT -eq '1') { 'requested' } else { 'off' })"
+Write-Host "Prefetch rows $(if ($env:K3_PREFETCH_ROWS) { $env:K3_PREFETCH_ROWS } else { 4 }), candidates $(if ($env:K3_PREFETCH_TOP) { $env:K3_PREFETCH_TOP } else { 'auto' }), queue limit $(if ($env:K3_PREFETCH_LIMIT) { $env:K3_PREFETCH_LIMIT } else { 64 }), adaptive window $(if ($env:K3_PREFETCH_ADAPT -eq '1') { 'requested' } else { 'off' })"
 Write-Host "RAM $RamGB GB, CPU $Threads, readers $(if ($IoPerDrive -gt 0) { $IoPerDrive } else { '2 (3 with the files on both drives)' }) per drive, prefetch $Prefetch, $(if ($env:K3_CUDA_DENSE -eq '1') { "dense matrices on the GPU up to $DenseGB GiB" } else { 'dense matrices on the CPU' })$(if ($env:K3_GPU_EXPERTS -eq '1') { ', a prompt step''s experts on the GPU too' })"
 Write-Host "K3.1's index scores and picks: $(if ($indexerOnGpu) { 'on the GPU (k3cu_dsa_mask)' } elseif ($Cpu -or $CpuExperts) { 'on the CPU, as asked' } else { 'ON THE CPU: a long prompt waits here, see coli_cuda_k3.dll' })"
 Write-Host "Context $Context tokens, replies up to $MaxOutput tokens, prompt steps of $Chunk (read-ahead $($env:K3_READAHEAD_GB) GB), $Photos photos (the system prompt's end and the turns')"

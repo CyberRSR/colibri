@@ -28,18 +28,20 @@ def package(exe, output, k3_cuda):
     files["kimi_k3.exe"] = exe
     files["coli_cuda_k3.dll"] = k3_cuda
     for name in ("tools/start_kimi_k31_pro_4090.ps1", "tools/download_kimi_k31_pro_4090.ps1",
-                 "tools/k3_download.py", "openai_server.py"):
+                 "tools/k3_download.py", "tools/bench_kimi_k31_r26.py", "openai_server.py"):
         files[name] = ROOT / "c" / name
     for name in ("docs/kimi_k3.md", "docs/kimi_k31_4090.md"):
         files[name] = ROOT / name
     for name in git("ls-files", "docs/experiments/kimi-k31-coding-r25",
+                    "docs/experiments/kimi-k31-coding-r26",
                     "docs/experiments/kimi-k31-4090-2026-11-10/long/make_requests.py").splitlines():
         files[name] = ROOT / name
     for name in ("build-windows.ps1", "build-windows.cmd"):
         files[name] = Path(__file__).with_name(name)
     data = {name: path.read_bytes() for name, path in files.items()}
     markers = (b"K3_MIRROR_SPLITS", b"dsa_config", b"K3_DRAFT_MAX", b"K3_MX_DECODE",
-               b"K3_RA_CACHE", b"K3_CPU_DECODE", b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT", b"K3_IO_ADAPT")
+               b"K3_RA_CACHE", b"K3_PREFETCH_ADAPT", b"K3_DENSE_CACHE_RO",
+               b"K3_CPU_DECODE", b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT", b"K3_IO_ADAPT")
     if any(key not in data["kimi_k3.exe"] for key in markers):
         raise SystemExit("The executable lacks current Kimi K3.1 features")
     if any(key not in data["coli_cuda_k3.dll"] for key in
@@ -50,6 +52,7 @@ def package(exe, output, k3_cuda):
                                             b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT", b"K3_IO_ADAPT")):
         raise SystemExit("Wrong launcher")
     guide = data["docs/kimi_k31_4090.md"].replace(b"](kimi_k3.md)", b"](docs/kimi_k3.md)")
+    guide = guide.replace(b"](../c/tools/bench_kimi_k31_r26.py)", b"](tools/bench_kimi_k31_r26.py)")
     data["README-KIMI-K31-PRO-4090.md"] = guide.replace(b"](experiments/", b"](docs/experiments/")
     info = [output.stem, f"commit: {commit}", "Windows x64, GCC msvcrt, CUDA_DLL=1 VK=0 ARCH=znver4",
             "K3 CUDA DLL built for sm_89, base CUDA DLL from the tracked RTX 4090 install",

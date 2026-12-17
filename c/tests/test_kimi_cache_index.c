@@ -107,10 +107,41 @@ static void check_prefetch_queues(void){
     }
     CHECK(!k31_drive_cuts(0,repeated,4,65536,cut),"duplicate drive treated as independent");
     CHECK(k31_drive_cuts(0,drv,4,65536,cut)&&cut[3]-cut[2]<cut[1],"slower drive did not get less");
-    CHECK(k31_prefetch_room(10,65536)>0,"idle drives blocked prefetch");
+    CHECK(k31_prefetch_room(10,65536,0.010,0)>0,"idle drives blocked prefetch");
     g_io.qbytes[2]=65536;
-    CHECK(k31_prefetch_room(10,65536)==0,"overloaded drive allowed speculative work");
+    CHECK(k31_prefetch_room(10,65536,0.010,0)==0,"overloaded drive allowed speculative work");
     g_io.qbytes[2]=0;
+    CHECK(k31_prefetch_window(&m,0)==0.010,"legacy floor");
+    CHECK(k31_prefetch_window(&m,8)>0.010,"missing bandwidth estimate");
+    m.pf_seconds_per_expert=0.0005;
+    CHECK(fabs(k31_prefetch_window(&m,16)-0.018)<1e-10,"adaptive work window");
+    CHECK(k31_prefetch_window(&m,100)==0.032,"prefetch window unbounded");
+    /* With 12 ms queued, the 10 ms policy cannot issue the candidate.
+     * Refill after demand completions, checking both queue and slot limits. */
+    for(int d=0;d<4;d++) g_io.qbytes[d]=0.012*g_io.speed[d].rate;
+    CHECK(k31_prefetch_room(10,65536,0.010,0)==0,"legacy queue bound changed");
+    CHECK(k31_prefetch_room(10,65536,k31_prefetch_window(&m,16),1)>0,"adaptive room lost");
+    for(int d=0;d<4;d++) g_io.qbytes[d]=0.040*g_io.speed[d].rate;
+    cache_unindex(&m,0,s); s->eid=-1;
+    atomic_store(&s->state,K3S_READY);
+    int candidate=0;
+    K31Prediction pending={0,&candidate,1,0,1};
+    k31_prefetch_issue(&m,&pending,1,16,0);
+    CHECK(!g_io.waiting&&!pending.next&&pending.room==1,"overloaded queue took a prediction");
+    for(int d=0;d<4;d++) g_io.qbytes[d]=0;
+    g_k3_pf_limit=0;
+    k31_prefetch_issue(&m,&pending,1,4,1);
+    CHECK(!pending.next&&!g_io.waiting,"retry ignored prefetch limit");
+    g_k3_pf_limit=64;
+    k31_prefetch_issue(&m,&pending,1,4,1);
+    k31_prefetch_issue(&m,&pending,1,2,1);
+    CHECK(pending.next==1&&!pending.room&&g_io.waiting==1&&m.pf_stats_total.refilled==1&&
+          m.pf_stats_total.retries==2,"deferred candidate lost or resubmitted");
+    Slot *refill=slot_lookup(&m,0,0);
+    CHECK(refill&&k3_io_cancel(&m,0,refill)&&!g_io.waiting,"refill not cancellable");
+    if(refill) refill->pref=0;
+    memset(g_io.head,0,sizeof g_io.head); memset(g_io.tail,0,sizeof g_io.tail);
+    g_io.balanced=0;
     m.e_slot=m.S.sizes[0]=65536+127;
     s->eid=0; cache_index(&m,0,s); m.ebytes=m.e_slot;
     k3_io_submit(&m,s,0,0,1);

@@ -312,10 +312,13 @@ by default for long code generation.
 | `K3_IO_THREADS` | — | that many readers on one queue instead (`K3_LOAD_THREADS`, the old loader's size, is read as this); 0 = reads on the caller |
 | `K3_LOAD_PARALLEL` | 4 prepared / 1 BF16 | the dense weights of this many layers read at once while the model loads: 4 where each matrix is one straight read (a repacked U8 or GGUF container), 1 where the load loop is busy quantizing a BF16 checkpoint on every core instead (the layers then go one after the other, each matrix over the whole team); `K3_MMAP=1` forces it |
 | `K3_DENSE_CACHE` | off | `1`: `<model dir>/k3_dense_cache.bin`, or a path. The quantized dense matrices written by the first start and read by the next ones instead of reading and quantizing a BF16 checkpoint (Kimi K3.1 Pro: 33.9 GB; the start 28 -> 9.7 s on the RTX 4090 machine). A matrix comes from the file only when its name, shape, bits and its source's place in the checkpoint are the record's and its bytes sum to what was written ([the start](#kimi-k31)) |
+| `K3_DENSE_CACHE_RO` | 0 | r26 measurement mode. `1` refuses to rebuild or delete an incompatible dense cache |
 | `K3_PREFETCH` | 1 | read the next MoE layer's predicted experts ahead (decode steps) |
 | `K3_PREFETCH_ROWS` | 4 | the most rows a step may have for its prediction |
 | `K3_PREFETCH_LIMIT` | 64 | prefetches queued at once |
 | `K3_PREFETCH_TOP` | 8 for K3.1 top-16 with at least four complete copies on four drives, else 12 | candidates per row for speculative I/O, independent of routing |
+| `K3_PREFETCH_ADAPT` | 0 | r26 opt-in K3.1 window based on remaining CPU work, with refills after completed waves. Uses the configured 75 GB/s planning assumption |
+| `K3_PREFETCH_STATS` | 0 | r26 measurement lines `[K31-PF]` and `[K31-TIME]` |
 | `K3_RA_CACHE` | 0 | K3.1 can keep evicted experts in idle prompt read-ahead slots during small CPU steps. Requires waves, pipelined reads, cache lending and spare capacity in the read-ahead budget. A large step reclaims the slots. See [measurements](kimi_k31_4090.md). |
 | `K3_PREFETCH_MIX` | 1 | predict from the next layer's own mix of the blocks (0: this layer's MLP input) |
 | `K3_WAVES` | 1 | a MoE step's experts computed in waves as their reads arrive (0: one at a time) |

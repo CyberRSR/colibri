@@ -15,9 +15,15 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download the r25 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r25)**
+**[Download the r26 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r26)**
 · [Setup and tuning](docs/kimi_k31_4090.md)
 · [All 25 runs, prompts and reproduction steps](docs/experiments/kimi-k31-coding-r25/README.md)
+
+r26 adds an opt-in adaptive prefetch controller for decode. It keeps r25
+defaults unchanged and includes a Windows benchmark helper for comparing
+`K3_PREFETCH_ROWS=4/6/8`, disabled prefetch and adaptive refill. The helper
+uses a 75 GB/s RAM-bandwidth planning assumption, protects the dense cache
+from replacement, and writes resumable logs and summaries.
 
 The r25 Windows launcher generated **3,908 tokens of code in 49 min 19 s**, down from
 52 min 14 s with r24. Throughput rose **5.9%** on the same Ryzen 9 7950X3D, 192 GiB
