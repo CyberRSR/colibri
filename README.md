@@ -15,9 +15,14 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download the r26.3 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r26.3)**
+**[Download the r27 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r27)**
 · [Setup and tuning](docs/kimi_k31_4090.md)
 · [All 25 runs, prompts and reproduction steps](docs/experiments/kimi-k31-coding-r25/README.md)
+
+r27 is an isolated candidate release. It adds an exact dense INT4 kernel for
+Kimi K3.1 blocks with 1–8 rows and a separate benchmark matrix. The benchmark
+does not modify the installed launcher or model files. It writes a
+`recommendation.ps1` only after complete runs pass the r25 output hash checks.
 
 r26.1 is the corrected Windows package for r26. It uses the pinned MSVCRT
 MinGW host build so the CUDA K3.1 expert tier is enabled. r26 adds an opt-in
@@ -54,6 +59,11 @@ measurement found a 65.83 GB/s parallel RAM read ceiling. The controller keeps
 
 The run also passed exact GPU checks for all 4,294,967,296 tested `exp/tanh`
 values, routed experts, shared decode, dense kernels, KDA, MLA and DSA.
+
+The r27 CPU kernel test reports byte-identical dense INT4 output for the full
+7168×6144 and 3584×7168 Kimi shapes. Its standalone timing is included in the
+r27 experiment notes. Full-model speed and the final launcher settings remain
+machine-test results and are not assumed in advance.
 
 The r25 Windows launcher generated **3,908 tokens of code in 49 min 19 s**, down from
 52 min 14 s with r24. Throughput rose **5.9%** on the same Ryzen 9 7950X3D, 192 GiB
