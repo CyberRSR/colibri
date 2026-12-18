@@ -3,6 +3,12 @@
 #ifndef K31_DECODE_H
 #define K31_DECODE_H
 
+/* Kept in the binary so benchmark and packaging scripts cannot accidentally
+ * run an r27 matrix against an older host executable. */
+#if defined(__GNUC__)
+static const char k31_r27_dense_rows_marker[] __attribute__((used)) = "K3_R27_DENSE_ROWS_8";
+#endif
+
 #if defined(__AVX2__) && defined(__FMA__)
 /* The scalar scan accepts only values strictly above floor, skips NaNs
  * and takes the first equal score. Reduce values first, then locate the
@@ -31,7 +37,13 @@ static inline int k31_best_score(const float *v, int n, float floor_score){
 
 /* Dense int4, groups of 64. Use each decoded vector for the actual
  * verification rows and preserve matmul_i4_grouped's eight FMA lanes,
- * reduction tree and group order. The row count is constant per call. */
+ * reduction tree and group order. The row count is constant per call.
+ *
+ * Kimi's decode blocks are often wider than four rows. Keeping all eight
+ * rows in one pass means that each packed weight vector and each scale is
+ * decoded once for the block. The old path stopped at four and sent rows
+ * 5..8 through the generic grouped-int4 kernel, which repeated those
+ * weight loads. */
 static inline __attribute__((always_inline)) void k31_i4_rows(
         float *y, const float *x, const uint8_t *q, const float *sc,
         int I, int O, int o, int n){
@@ -40,9 +52,9 @@ static inline __attribute__((always_inline)) void k31_i4_rows(
     const __m256i offset=_mm256_set1_epi32(8);
     const uint8_t *w=q+(size_t)o*(I/2);
     const float *scale=sc+(size_t)o*ng;
-    float sum[4]={0};
+    float sum[8]={0};
     for(int g=0;g<ng;g++){
-        __m256 acc[4];
+        __m256 acc[8];
         for(int r=0;r<n;r++) acc[r]=_mm256_setzero_ps();
         for(int i=g*64;i<g*64+64;i+=16){
             const __m128i p=_mm_loadl_epi64((const __m128i *)(w+i/2));
@@ -68,6 +80,10 @@ static void k31_i4_decode(float *y, const float *x, const uint8_t *q, const floa
         case 2: k31_i4_rows(y,x,q,sc,I,O,o,2); break;
         case 3: k31_i4_rows(y,x,q,sc,I,O,o,3); break;
         case 4: k31_i4_rows(y,x,q,sc,I,O,o,4); break;
+        case 5: k31_i4_rows(y,x,q,sc,I,O,o,5); break;
+        case 6: k31_i4_rows(y,x,q,sc,I,O,o,6); break;
+        case 7: k31_i4_rows(y,x,q,sc,I,O,o,7); break;
+        case 8: k31_i4_rows(y,x,q,sc,I,O,o,8); break;
         }
     }
 }

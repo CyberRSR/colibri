@@ -1243,7 +1243,7 @@ static void w_matmul(float *y, const float *x, const W *w, int S){
     }
     else if(w->fmt==1) matmul_q(y,x,w->q8,w->s,S,w->I,w->O);
 #if defined(__AVX2__) && defined(__FMA__)
-    else if(w->fmt==4&&g_k31_cpu_decode&&S>=1&&S<=4&&w->gs==64&&w->I%64==0)
+    else if(w->fmt==4&&g_k31_cpu_decode&&S>=1&&S<=8&&w->gs==64&&w->I%64==0)
         k31_i4_decode(y,x,w->q4,w->s,S,w->I,w->O);
 #endif
     else if(w->fmt==4) matmul_i4_grouped(y,x,w->q4,w->s,S,w->I,w->O,w->gs);

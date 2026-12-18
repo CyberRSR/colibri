@@ -70,13 +70,13 @@ static double median9(double *ms){
 static int check_i4(int I,int O,int count,int bench){
     const size_t weights=(size_t)I*O*count;
     uint8_t *q=malloc(weights/2);
-    float *sc=falloc(weights/64), *x=falloc(4*I), *ref=falloc(4*O*count), *out=falloc(4*O*count);
+    float *sc=falloc(weights/64), *x=falloc(8*I), *ref=falloc(8*O*count), *out=falloc(8*O*count);
     if(!q) return 1;
     for(size_t i=0;i<weights/2;i++) q[i]=(uint8_t)next_bits();
     for(size_t i=0;i<weights/64;i++) sc[i]=(next_bits()%1234+1)*1e-5f;
-    for(int i=0;i<4*I;i++) x[i]=((int)(next_bits()%8191)-4095)*0.0007f;
+    for(int i=0;i<8*I;i++) x[i]=((int)(next_bits()%8191)-4095)*0.0007f;
     int bad=0;
-    for(int r=1;r<=4;r++){
+    for(int r=1;r<=8;r++){
         double ms[2][9];
         size_t bytes=(size_t)r*O*count*sizeof(float);
         for(int trial=0;trial<(bench?10:1);trial++){
