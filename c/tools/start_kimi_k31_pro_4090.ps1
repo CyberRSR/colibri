@@ -36,7 +36,7 @@ param(
     # The drives' shares of a mirrored read, ';'-separated weights (the model folder, then each
     # -ShardDir folder in order). Here E: and F: get 1.2 each, C: 1.0, D: 0.6 (30%/30%/25%/15%).
     # Overrules -MirrorSplit (which is the 2-drive shorthand).
-    [string]$MirrorSplits = '1.2;1.2;1.0;0.6',
+    [string]$MirrorSplits = '1.2;1.2;1.1;0.5',
     # At every start the engine copies to -ModelDir each model file of -ShardDir it lacks (K3_FILL:
     # D:'s parts, or a file deleted from C:), while C: keeps -FillKeepGB free (0: the conversations'
     # -SessionDiskGB plus 64); what does not fit is read from D:. -NoFill: nothing is copied
@@ -123,11 +123,11 @@ param(
     # Predict up to this many candidates per row. Omit for K3_PREFETCH_TOP or the engine default.
     [ValidateRange(1,64)][int]$PrefetchTop,
     # Maximum positions in a step eligible for prediction. Four reproduces r25.
-    [ValidateRange(1,8)][int]$PrefetchRows,
-    [ValidateRange(1,4096)][int]$PrefetchLimit,
+    [ValidateRange(1,8)][int]$PrefetchRows = 8,
+    [ValidateRange(1,4096)][int]$PrefetchLimit = 64,
     # K3.1 CPU waves on adaptive mirrors, including deferred predictions.
-    [ValidateRange(0,1)][int]$PrefetchAdapt,
-    [ValidateRange(0,1)][int]$PrefetchStats,
+    [ValidateRange(0,1)][int]$PrefetchAdapt = 1,
+    [ValidateRange(0,1)][int]$PrefetchStats = 1,
     # Reuse idle prompt slots for evicted experts. Short sessions can use more of RamGB.
     [ValidateRange(0,1)][int]$ReadAheadCache = 1,
     # Prioritize the shared experts in VRAM and run them beside CPU decode waves.
@@ -236,10 +236,10 @@ $env:K3_PIPE = '1'
 if ($IoPerDrive -gt 0) { $env:K3_IO_PER_DRIVE = [string]$IoPerDrive } else { Remove-Item -LiteralPath Env:K3_IO_PER_DRIVE -ErrorAction SilentlyContinue }
 $env:K3_PREFETCH = [string]$Prefetch
 if ($PSBoundParameters.ContainsKey('PrefetchTop')) { $env:K3_PREFETCH_TOP = [string]$PrefetchTop }
-if ($PSBoundParameters.ContainsKey('PrefetchRows')) { $env:K3_PREFETCH_ROWS = [string]$PrefetchRows }
-if ($PSBoundParameters.ContainsKey('PrefetchLimit')) { $env:K3_PREFETCH_LIMIT = [string]$PrefetchLimit }
-if ($PSBoundParameters.ContainsKey('PrefetchAdapt')) { $env:K3_PREFETCH_ADAPT = [string]$PrefetchAdapt }
-if ($PSBoundParameters.ContainsKey('PrefetchStats')) { $env:K3_PREFETCH_STATS = [string]$PrefetchStats }
+if ($PSBoundParameters.ContainsKey('PrefetchRows') -or [string]::IsNullOrEmpty($env:K3_PREFETCH_ROWS)) { $env:K3_PREFETCH_ROWS = [string]$PrefetchRows }
+if ($PSBoundParameters.ContainsKey('PrefetchLimit') -or [string]::IsNullOrEmpty($env:K3_PREFETCH_LIMIT)) { $env:K3_PREFETCH_LIMIT = [string]$PrefetchLimit }
+if ($PSBoundParameters.ContainsKey('PrefetchAdapt') -or [string]::IsNullOrEmpty($env:K3_PREFETCH_ADAPT)) { $env:K3_PREFETCH_ADAPT = [string]$PrefetchAdapt }
+if ($PSBoundParameters.ContainsKey('PrefetchStats') -or [string]::IsNullOrEmpty($env:K3_PREFETCH_STATS)) { $env:K3_PREFETCH_STATS = [string]$PrefetchStats }
 if ($PSBoundParameters.ContainsKey('ReadAheadCache') -or [string]::IsNullOrEmpty($env:K3_RA_CACHE)) {
     $env:K3_RA_CACHE = [string]$ReadAheadCache
 }

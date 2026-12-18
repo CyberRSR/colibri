@@ -48,11 +48,12 @@ function python {
             return json.loads(out.splitlines()[-1])
 
     def test_coding_defaults(self):
-        self.assertEqual(self.launch(), ["0.9", "7", "1", "1", True, False, False] + [""] * 5)
+        self.assertEqual(self.launch(), ["0.9", "7", "1", "1", True, False, False,
+                                         "8", "", "64", "1", "1"])
 
     def test_prefetch(self):
         inherited = dict(K3_PREFETCH_ROWS="6", K3_PREFETCH_LIMIT="32", K3_PREFETCH_ADAPT="0")
-        self.assertEqual(self.launch(**inherited)[7:], ["6", "", "32", "0", ""])
+        self.assertEqual(self.launch(**inherited)[7:], ["6", "", "32", "0", "1"])
         opts = "-PrefetchRows 8 -PrefetchTop 6 -PrefetchLimit 96 -PrefetchAdapt 1 -PrefetchStats 1"
         self.assertEqual(self.launch(opts, **inherited)[7:], ["8", "6", "96", "1", "1"])
 

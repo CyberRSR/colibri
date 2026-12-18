@@ -27,6 +27,12 @@ defaults unchanged and includes a Windows benchmark helper for comparing
 uses a 75 GB/s RAM-bandwidth planning assumption, protects the dense cache
 from replacement, and writes resumable logs and summaries.
 
+The measured r26.2 long-run profile enables `K3_PREFETCH_ROWS=8`,
+`K3_PREFETCH_LIMIT=64` and `K3_PREFETCH_ADAPT=1` by default. Across 3,908
+coding tokens it reached 1.4283 tok/s versus 1.3636 tok/s for the base profile,
+with identical output and logits hashes. A short RAM read test measured
+65.83 GB/s, below the 75 GB/s planning assumption.
+
 The r25 Windows launcher generated **3,908 tokens of code in 49 min 19 s**, down from
 52 min 14 s with r24. Throughput rose **5.9%** on the same Ryzen 9 7950X3D, 192 GiB
 DDR5-5400, RTX 4090 24 GiB and four NVMe drives on Windows 11. Each drive held a
