@@ -15,7 +15,7 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download the r27 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r27)**
+**[Download the r27.1 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r27.1)**
 · [Setup and tuning](docs/kimi_k31_4090.md)
 · [All 25 runs, prompts and reproduction steps](docs/experiments/kimi-k31-coding-r25/README.md)
 
