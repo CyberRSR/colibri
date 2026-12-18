@@ -24,7 +24,7 @@ param(
     [ValidateRange(1,32)][int]$Threads = 28,
     # Readers per drive; 0: the engine's choice -- 2, or 3 when the files are on both drives (a third
     # reader slowed the cut layout's decode and sped up the copies')
-    [ValidateRange(0,8)][int]$IoPerDrive = 0,
+    [ValidateRange(0,8)][int]$IoPerDrive = 3,
     # Every model file whole on every drive (the model folder and each -ShardDir folder holding all
     # of them): a decode step's expert read is then cut into a piece per drive, in proportion to
     # -MirrorSplits (the model folder, then each -ShardDir folder in order), and a prompt step's
