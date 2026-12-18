@@ -15,4 +15,6 @@ if "--output" not in sys.argv:
 runner = ROOT / "tools" / "bench_kimi_k31_r27.py"
 if not runner.is_file():
     runner = ROOT / "c" / "tools" / "bench_kimi_k31_r27.py"
+if not runner.is_file():
+    raise SystemExit(f"r27 runner not found beside {Path(__file__).resolve()}")
 runpy.run_path(str(runner), run_name="__main__")
