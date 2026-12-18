@@ -15,7 +15,7 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download the r26.2 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r26.2)**
+**[Download the r26.3 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r26.3)**
 · [Setup and tuning](docs/kimi_k31_4090.md)
 · [All 25 runs, prompts and reproduction steps](docs/experiments/kimi-k31-coding-r25/README.md)
 
@@ -32,6 +32,28 @@ The measured r26.2 long-run profile enables `K3_PREFETCH_ROWS=8`,
 coding tokens it reached 1.4283 tok/s versus 1.3636 tok/s for the base profile,
 with identical output and logits hashes. A short RAM read test measured
 65.83 GB/s, below the 75 GB/s planning assumption.
+
+### Latest Kimi K3.1 speed results
+
+The completed Windows run used 3,908 generated coding tokens, four full NVMe
+mirrors, 28 OpenMP threads and three readers per drive. Every profile matched
+the reference output hashes. The adaptive profile also matched all checked
+FP32 logits.
+
+| Task | Base tok/s | Adaptive tok/s | Gain |
+|---|---:|---:|---:|
+| Python page ranges, 836 tokens | 1.3736 | 1.4449 | +5.19% |
+| TypeScript weighted LRU, 1,024 tokens | 1.3214 | 1.3700 | +3.68% |
+| MiniSQL, 2,048 tokens | 1.3816 | 1.4523 | +5.12% |
+| **Weighted total, 3,908 tokens** | **1.3636** | **1.4283** | **+4.74%** |
+
+Adaptive prefetch reduced read wait from 91.2 to 49.9 ms/token. It increased
+streamed data from 11.239 to 12.350 GB/token. A short `bench_gemv_stream`
+measurement found a 65.83 GB/s parallel RAM read ceiling. The controller keeps
+75 GB/s as an idealized planning assumption.
+
+The run also passed exact GPU checks for all 4,294,967,296 tested `exp/tanh`
+values, routed experts, shared decode, dense kernels, KDA, MLA and DSA.
 
 The r25 Windows launcher generated **3,908 tokens of code in 49 min 19 s**, down from
 52 min 14 s with r24. Throughput rose **5.9%** on the same Ryzen 9 7950X3D, 192 GiB
