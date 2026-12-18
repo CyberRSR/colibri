@@ -12,4 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[3]
 if "--output" not in sys.argv:
     sys.argv += ["--output", str(Path(__file__).resolve().parent / "bench-r27")]
-runpy.run_path(str(ROOT / "c" / "tools" / "bench_kimi_k31_r27.py"), run_name="__main__")
+runner = ROOT / "tools" / "bench_kimi_k31_r27.py"
+if not runner.is_file():
+    runner = ROOT / "c" / "tools" / "bench_kimi_k31_r27.py"
+runpy.run_path(str(runner), run_name="__main__")
