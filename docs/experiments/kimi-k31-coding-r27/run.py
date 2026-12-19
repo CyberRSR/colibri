@@ -10,7 +10,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[3]
-if "--output" not in sys.argv:
+if not any(s == "--output" or s.startswith("--output=") for s in sys.argv[1:]):
     sys.argv += ["--output", str(Path(__file__).resolve().parent / "bench-r27")]
 runner = ROOT / "tools" / "bench_kimi_k31_r27.py"
 if not runner.is_file():

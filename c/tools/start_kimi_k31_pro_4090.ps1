@@ -3,7 +3,7 @@
 # (dsa_config): past 2,048 positions a query row attends the 2,048 rows its layer's indexer
 # picks. kimi_k3.exe needs to be a build that reads dsa_config (checked below); the rest is K3's
 # profile. The checkpoint as tools/download_kimi_k31_pro_4090.ps1 lays it out: the model folder and
-# every MoE layer's other parts on up to seven additional drives, read by two readers per drive --
+# every MoE layer's other parts on up to seven additional drives, read by -IoPerDrive readers --
 # or whole copies on every drive, each expert then read from all of them at once (-MirrorSplits;
 # the engine copies to the model folder at every start what it lacks, -NoFill). For three or four
 # split folders pass them all in -ShardDir and use -NoMirror -NoFill. The largest
@@ -24,7 +24,7 @@ param(
     [ValidateRange(1,32)][int]$Threads = 28,
     # Readers per drive; 0: the engine's choice -- 2, or 3 when the files are on both drives (a third
     # reader slowed the cut layout's decode and sped up the copies')
-    [ValidateRange(0,8)][int]$IoPerDrive = 3,
+    [ValidateRange(0,8)][int]$IoPerDrive = 4,
     # Every model file whole on every drive (the model folder and each -ShardDir folder holding all
     # of them): a decode step's expert read is then cut into a piece per drive, in proportion to
     # -MirrorSplits (the model folder, then each -ShardDir folder in order), and a prompt step's
@@ -34,7 +34,7 @@ param(
     [switch]$NoMirror,
     [ValidateRange(0.05,0.95)][double]$MirrorSplit = 0.5,
     # The drives' shares of a mirrored read, ';'-separated weights (the model folder, then each
-    # -ShardDir folder in order). Here E: and F: get 1.2 each, C: 1.0, D: 0.6 (30%/30%/25%/15%).
+    # -ShardDir folder in order). E and F get 1.2 each, C gets 1.1 and D gets 0.5.
     # Overrules -MirrorSplit (which is the 2-drive shorthand).
     [string]$MirrorSplits = '1.2;1.2;1.1;0.5',
     # At every start the engine copies to -ModelDir each model file of -ShardDir it lacks (K3_FILL:
@@ -135,7 +135,10 @@ param(
     # Adjust the DSpark block size after target verification, up to -DraftMax.
     [ValidateRange(0,1)][int]$DraftAdapt,
     # Tune mirror shares from actual read times and cap queued speculative reads.
-    [ValidateRange(0,1)][int]$IoAdapt = 1
+    [ValidateRange(0,1)][int]$IoAdapt = 1,
+    # r27.2 readers4 won the 33-run matrix and passed all three FP32 checks.
+    [ValidateSet('A','B','C','D','E','F','G')][string]$MxKernel = 'A',
+    [ValidateSet(4,8)][int]$I4Rows = 8
 )
 $ErrorActionPreference = 'Stop'
 $EngineDir = Split-Path -Parent $PSScriptRoot
@@ -233,6 +236,8 @@ $env:K3_DENSE_CACHE = $(if ($NoDenseCache) { '0' } elseif ($DenseCache) { $Dense
 $env:AUTOPIN = $(if ($Pins) { '1' } else { '0' })
 $env:K3_DIRECT = '1'
 $env:K3_PIPE = '1'
+$env:K3_MX_KERNEL = $MxKernel.ToUpperInvariant()
+$env:K3_I4_ROWS = [string]$I4Rows
 if ($IoPerDrive -gt 0) { $env:K3_IO_PER_DRIVE = [string]$IoPerDrive } else { Remove-Item -LiteralPath Env:K3_IO_PER_DRIVE -ErrorAction SilentlyContinue }
 $env:K3_PREFETCH = [string]$Prefetch
 if ($PSBoundParameters.ContainsKey('PrefetchTop')) { $env:K3_PREFETCH_TOP = [string]$PrefetchTop }
@@ -276,7 +281,7 @@ if ($shardDirs.Count) {
     Write-Host "Files on the drives: $(if ($NoMirror) { 'each read from one drive (-NoMirror)' } elseif ($MirrorSplits) { "an expert read cut across the drives at initial weights $MirrorSplits" } else { "an expert read $([math]::Round(100 * $MirrorSplit))% from the model folder, the rest from the copy" }); $(if ($NoFill) { 'nothing copied at the start (-NoFill)' } else { "what $ModelDir lacks of them copied there at the start (keeping $fillKeep GB free)" })"
 }
 Write-Host "Requested adaptive mirror reads (K3_IO_ADAPT) $env:K3_IO_ADAPT, idle read-ahead cache (K3_RA_CACHE) $env:K3_RA_CACHE"
-Write-Host "Prefetch rows $(if ($env:K3_PREFETCH_ROWS) { $env:K3_PREFETCH_ROWS } else { 4 }), candidates $(if ($env:K3_PREFETCH_TOP) { $env:K3_PREFETCH_TOP } else { 'auto' }), queue limit $(if ($env:K3_PREFETCH_LIMIT) { $env:K3_PREFETCH_LIMIT } else { 64 }), adaptive window $(if ($env:K3_PREFETCH_ADAPT -eq '1') { 'requested' } else { 'off' })"
+Write-Host "Kimi K3.1 requested MXFP4 kernel $env:K3_MX_KERNEL, dense INT4 up to $env:K3_I4_ROWS rows"
 Write-Host "Prefetch rows $(if ($env:K3_PREFETCH_ROWS) { $env:K3_PREFETCH_ROWS } else { 4 }), candidates $(if ($env:K3_PREFETCH_TOP) { $env:K3_PREFETCH_TOP } else { 'auto' }), queue limit $(if ($env:K3_PREFETCH_LIMIT) { $env:K3_PREFETCH_LIMIT } else { 64 }), adaptive window $(if ($env:K3_PREFETCH_ADAPT -eq '1') { 'requested' } else { 'off' })"
 Write-Host "RAM $RamGB GB, CPU $Threads, readers $(if ($IoPerDrive -gt 0) { $IoPerDrive } else { '2 (3 with the files on both drives)' }) per drive, prefetch $Prefetch, $(if ($env:K3_CUDA_DENSE -eq '1') { "dense matrices on the GPU up to $DenseGB GiB" } else { 'dense matrices on the CPU' })$(if ($env:K3_GPU_EXPERTS -eq '1') { ', a prompt step''s experts on the GPU too' })"
 Write-Host "K3.1's index scores and picks: $(if ($indexerOnGpu) { 'on the GPU (k3cu_dsa_mask)' } elseif ($Cpu -or $CpuExperts) { 'on the CPU, as asked' } else { 'ON THE CPU: a long prompt waits here, see coli_cuda_k3.dll' })"

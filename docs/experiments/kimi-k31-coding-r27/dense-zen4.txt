@@ -1,0 +1,17 @@
+int4 7168x6144 x10, rows 1: old 3.684 ms, small 3.364 ms
+int4 7168x6144 x10, rows 2: old 5.972 ms, small 3.195 ms
+int4 7168x6144 x10, rows 3: old 5.875 ms, small 3.726 ms
+int4 7168x6144 x10, rows 4: old 5.973 ms, small 4.408 ms
+int4 7168x6144 x10, rows 5: old 6.463 ms, small 5.297 ms
+int4 7168x6144 x10, rows 6: old 7.097 ms, small 6.429 ms
+int4 7168x6144 x10, rows 7: old 7.893 ms, small 7.309 ms
+int4 7168x6144 x10, rows 8: old 9.588 ms, small 8.506 ms
+int4 3584x7168 x16, rows 1: old 2.795 ms, small 2.810 ms
+int4 3584x7168 x16, rows 2: old 5.300 ms, small 3.056 ms
+int4 3584x7168 x16, rows 3: old 5.527 ms, small 3.407 ms
+int4 3584x7168 x16, rows 4: old 5.544 ms, small 4.105 ms
+int4 3584x7168 x16, rows 5: old 5.686 ms, small 4.802 ms
+int4 3584x7168 x16, rows 6: old 5.985 ms, small 5.552 ms
+int4 3584x7168 x16, rows 7: old 6.650 ms, small 6.324 ms
+int4 3584x7168 x16, rows 8: old 7.597 ms, small 7.338 ms
+K3.1 decode: identical output bytes

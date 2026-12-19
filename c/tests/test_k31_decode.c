@@ -100,6 +100,40 @@ static int check_i4(int I,int O,int count,int bench){
     return bad;
 }
 
+#ifdef K31_ZEN4_KERNELS
+/* Compare gate and up before SiTU/quantization can hide a one-bit difference.
+ * Odd output count, nonzero stride padding, unaligned buffers and E8M0 0..255. */
+static int check_group_bytes(void){
+    enum { I=256, O=9, N=8, G=I/32 };
+    uint8_t wg[O*I/2+1],wu[O*I/2+1],sg[O*G+1],su[O*G+1];
+    int8_t x[N*I+1];
+    float xs[N*G],ref[2*N*O],out[2*N*O],down[N*(O+1)],original[N*(O+1)];
+    for(int i=0;i<O*I/2+1;i++){ wg[i]=(uint8_t)next_bits(); wu[i]=(uint8_t)next_bits(); }
+    for(int i=0;i<N*I+1;i++) x[i]=(int8_t)(i%255-127);
+    for(int i=0;i<N*G;i++) xs[i]=i%3?0.003f:1e-20f;
+    for(int pass=0;pass<4;pass++){
+        for(int i=0;i<O*G+1;i++){
+            sg[i]=(uint8_t)(pass*64+i); su[i]=255-sg[i];
+        }
+        for(int n=1;n<=N;n++){
+            memset(original,0x55,sizeof original);
+            memset(down,0x55,sizeof down);
+            memset(out,0xa5,sizeof out);
+            k31_block_a(ref,O,x+1,xs,wg+1,sg+1,n,I,O);
+            k31_block_a(ref+n*O,O,x+1,xs,wu+1,su+1,n,I,O);
+            k31_gate_up(out,out+n*O,x+1,xs,wg+1,sg+1,wu+1,su+1,n,I,O);
+            k31_block_a(original,O+1,x+1,xs,wg+1,sg+1,n,I,O);
+            k31_block(down,O+1,x+1,xs,wg+1,sg+1,n,I,O);
+            if(memcmp(out,ref,2*n*O*sizeof(float))||memcmp(original,down,sizeof down)){
+                fprintf(stderr,"K3.1 %c raw mismatch pass=%d rows=%d\n",k31_variant,pass,n);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
 static int check(int lt, int mi, int ne, int rows, int bench){
     Model *m=calloc(1,sizeof *m);
     if(!m) return 1;
@@ -114,9 +148,10 @@ static int check(int lt, int mi, int ne, int rows, int bench){
         wave[j]=ne-1-j;
         first[j]=pairs; cnt[j]=rows?rows:1+(j%8); pairs+=cnt[j];
         sl[j]=slots+j;
-        sl[j]->base=malloc((size_t)m->e_slot+31);
+        sl[j]->base=malloc((size_t)m->e_slot+127);
         if(!sl[j]->base) return 1;
-        uint8_t *p=sl[j]->buf=sl[j]->base+(j*7%32);
+        size_t pad=(64-((uintptr_t)sl[j]->base&63))&63;
+        uint8_t *p=sl[j]->buf=sl[j]->base+pad+(bench==2?7:(bench?0:j*7%32));
         for(int w=0;w<3;w++){
             for(int i=0;i<m->e_w1p;i++) *p++=(uint8_t)next_bits();
             for(int i=0;i<m->e_w1s;i++) *p++=(uint8_t)(110+next_bits()%21);
@@ -135,6 +170,25 @@ static int check(int lt, int mi, int ne, int rows, int bench){
     memset(out,0xff,bytes);
     k3_wave(m,wave,ne,sl,first,cnt,xq,xs,NULL,NULL,gq,gs,out);
     int bad=memcmp(ref,out,bytes)!=0;
+#ifdef K31_ZEN4_KERNELS
+    for(char variant='A';variant<='G'&&!bad;variant++){
+        k31_variant=variant;
+        double ms[9];
+        for(int trial=0;trial<(bench?10:1);trial++){
+            memset(out,0xff,bytes);
+            double t=now_s();
+            k3_wave(m,wave,ne,sl,first,cnt,xq,xs,NULL,NULL,gq,gs,out);
+            if(trial) ms[trial-1]=1e3*(now_s()-t);
+            if(memcmp(ref,out,bytes)){
+                fprintf(stderr,"K3.1 %c wave differs in trial %d\n",variant,trial);
+                bad=1; break;
+            }
+        }
+        if(bench&&!bad) printf("MX %c %d experts %.1f MB %s rows=%d median_ms=%.4f\n",
+                variant,ne,ne*m->e_slot/1e6,bench==2?"unaligned":"aligned",rows,median9(ms));
+    }
+    k31_variant='A';
+#else
     if(bench&&!bad){
         /* Alternate order to distribute cache warm-up and clock changes. */
         double ms[2][9];
@@ -148,6 +202,7 @@ static int check(int lt, int mi, int ne, int rows, int bench){
         printf("%d experts, %d rows each, %.1f MB, median of 9: old %.3f ms, small %.3f ms\n",
                ne,rows,ne*m->e_slot/1e6,median9(ms[0]),median9(ms[1]));
     }
+#endif
     if(bad) fprintf(stderr,"K3.1 wave differs: lt=%d mi=%d rows=%d\n",lt,mi,rows);
     for(int j=0;j<ne;j++) free(sl[j]->base);
     free(xq); free(gq); free(xs); free(gs); free(g); free(ref); free(out); free(m);
@@ -160,12 +215,24 @@ int main(int argc,char **argv){
     int bad=check(96,160,8,0,0)+check(32,32,1,1,0)+check(3584,3072,1,3,0);
     if(check_best()||check_router()){ fprintf(stderr,"K3.1 router mismatch\n"); bad++; }
     bad+=check_i4(64,17,1,0)+check_i4(320,33,1,0);
+#ifdef K31_ZEN4_KERNELS
+    for(k31_variant='A';k31_variant<='G';k31_variant++) bad+=check_group_bytes();
+    k31_variant='A';
+    bad+=check(3584,3072,1,1,0)+check(3584,3072,1,2,0);
+#endif
     if(argc>1&&!strcmp(argv[1],"dense")){
         bad+=check_i4(7168,6144,10,1);
         bad+=check_i4(3584,7168,16,1);
     }
-    if(argc>1&&!strcmp(argv[1],"bench"))
-        for(int r=1;r<=4;r++) bad+=check(3584,3072,16,r,1);
+    if(argc>1&&!strcmp(argv[1],"bench")){
+        for(int layout=1;layout<=2;layout++){
+            for(int r=1;r<=2;r++){
+                bad+=check(3584,3072,1,r,layout);
+                bad+=check(3584,3072,16,r,layout);
+            }
+            bad+=check(3584,3072,16,0,layout);
+        }
+    }
     puts(bad?"K3.1 decode: FAIL":"K3.1 decode: identical output bytes");
     return bad!=0;
 #else

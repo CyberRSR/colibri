@@ -36,7 +36,8 @@ function python {
     @($env:K3_DRAFT_P, $env:K3_DRAFT_MAX, $env:K3_IO_ADAPT, $env:K3_RA_CACHE,
       [bool]$env:K3_DRAFT, [bool]$env:K3_SHARED_DECODE, [bool]$env:K3_DRAFT_ADAPT,
       [string]$env:K3_PREFETCH_ROWS, [string]$env:K3_PREFETCH_TOP, [string]$env:K3_PREFETCH_LIMIT,
-      [string]$env:K3_PREFETCH_ADAPT, [string]$env:K3_PREFETCH_STATS) |
+      [string]$env:K3_PREFETCH_ADAPT, [string]$env:K3_PREFETCH_STATS,
+      $env:K3_MX_KERNEL, $env:K3_I4_ROWS, $env:K3_IO_PER_DRIVE) |
         ConvertTo-Json -Compress
     $global:LASTEXITCODE = 0
 }
@@ -49,13 +50,16 @@ function python {
 
     def test_coding_defaults(self):
         self.assertEqual(self.launch(), ["0.9", "7", "1", "1", True, False, False,
-                                         "8", "", "64", "1", "1"])
+                                         "8", "", "64", "1", "1", "A", "8", "4"])
+
+    def test_r27(self):
+        self.assertEqual(self.launch("-MxKernel f -I4Rows 4 -IoPerDrive 3")[-3:], ["F", "4", "3"])
 
     def test_prefetch(self):
         inherited = dict(K3_PREFETCH_ROWS="6", K3_PREFETCH_LIMIT="32", K3_PREFETCH_ADAPT="0")
-        self.assertEqual(self.launch(**inherited)[7:], ["6", "", "32", "0", "1"])
+        self.assertEqual(self.launch(**inherited)[7:12], ["6", "", "32", "0", "1"])
         opts = "-PrefetchRows 8 -PrefetchTop 6 -PrefetchLimit 96 -PrefetchAdapt 1 -PrefetchStats 1"
-        self.assertEqual(self.launch(opts, **inherited)[7:], ["8", "6", "96", "1", "1"])
+        self.assertEqual(self.launch(opts, **inherited)[7:12], ["8", "6", "96", "1", "1"])
 
     def test_inherited_opt_out(self):
         result = self.launch(K3_IO_ADAPT="0", K3_RA_CACHE="0")

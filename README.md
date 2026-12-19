@@ -15,30 +15,45 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download the r27.1 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r27.1)**
+**[Download the r27.3 Windows test package](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r27.3)**
+· [Kernel test instructions](docs/experiments/kimi-k31-coding-r27/README.md)
 · [Setup and tuning](docs/kimi_k31_4090.md)
-· [All 25 runs, prompts and reproduction steps](docs/experiments/kimi-k31-coding-r25/README.md)
-
-r27 is an isolated candidate release. It adds an exact dense INT4 kernel for
-Kimi K3.1 blocks with 1–8 rows and a separate benchmark matrix. The benchmark
-does not modify the installed launcher or model files. It writes a
-`recommendation.ps1` only after complete runs pass the r25 output hash checks.
-
-r26.1 is the corrected Windows package for r26. It uses the pinned MSVCRT
-MinGW host build so the CUDA K3.1 expert tier is enabled. r26 adds an opt-in
-adaptive prefetch controller for decode. It keeps r25
-defaults unchanged and includes a Windows benchmark helper for comparing
-`K3_PREFETCH_ROWS=4/6/8`, disabled prefetch and adaptive refill. The helper
-uses a 75 GB/s RAM-bandwidth planning assumption, protects the dense cache
-from replacement, and writes resumable logs and summaries.
-
-The measured r26.2 long-run profile enables `K3_PREFETCH_ROWS=8`,
-`K3_PREFETCH_LIMIT=64` and `K3_PREFETCH_ADAPT=1` by default. Across 3,908
-coding tokens it reached 1.4283 tok/s versus 1.3636 tok/s for the base profile,
-with identical output and logits hashes. A short RAM read test measured
-65.83 GB/s, below the 75 GB/s planning assumption.
+· [r26.3 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r26.3)
 
 ### Latest Kimi K3.1 speed results
+
+The [completed r27.2 benchmark](docs/experiments/kimi-k31-coding-r27/r27.2-results.csv)
+compared 11 profiles on three coding tasks. Four readers per drive won at
+**1.4324 tok/s**, saving **21.2 seconds** over three readers with the same
+adaptive prefetch. Each task ran once per profile on the same r27.2 executable.
+Rates exclude startup and prompt processing.
+
+| Task | Base, 3 readers | Adaptive, 3 readers | Adaptive, 4 readers |
+|---|---:|---:|---:|
+| Python, 836 tokens | 1.3817 | 1.4451 | 1.4614 |
+| TypeScript, 1,024 tokens | 1.3016 | 1.3599 | 1.3676 |
+| MiniSQL, 2,048 tokens | 1.3543 | 1.4443 | 1.4550 |
+| **Total tokens / total seconds** | **1.3457** | **1.4213** | **1.4324** |
+| Decode time, seconds | 2,904.043 | 2,749.504 | 2,728.338 |
+| Waiting for reads, ms/token | 108.8 | 61.7 | 49.4 |
+| SSD reads, GB/token | 11.231 | 12.248 | 12.407 |
+
+The **6.44%** gain over base includes adaptive prefetch and the fourth reader.
+The fourth reader alone gained **0.78%** in this pass. Its benefit may vary
+with storage load. All 33 speed runs matched the r25 output hashes. The
+winner also matched all 4,431 FP32 logit rows in three separate checks.
+An earlier, separate MiniSQL base run diverged at output token 899. Its
+diagnostic rerun matched r25 in full. The underlying cause remains open.
+
+The r27.3 PowerShell launcher uses the winning profile with 28 CPU workers,
+four readers per volume, initial E/F/C/D weights of 1.2/1.2/1.1/0.5, adaptive
+prefetch at 8 rows, 8 candidates and queue limit 64, DSpark 0.90 / 7, MXFP4 A
+and dense INT4 up to 8 rows. Extract into a fresh directory. Run
+`RUN-R27-TESTS.cmd` to compare the control and MXFP4 A–G with identical I/O.
+Full-model speed for B–G still needs measurement. The runner writes its
+PowerShell recommendation after checking the finalist against r25.
+
+### Earlier r26 coding comparison
 
 The completed Windows run used 3,908 generated coding tokens, four full NVMe
 mirrors, 28 OpenMP threads and three readers per drive. Every profile matched
@@ -60,10 +75,9 @@ measurement found a 65.83 GB/s parallel RAM read ceiling. The controller keeps
 The run also passed exact GPU checks for all 4,294,967,296 tested `exp/tanh`
 values, routed experts, shared decode, dense kernels, KDA, MLA and DSA.
 
-The r27 CPU kernel test reports byte-identical dense INT4 output for the full
-7168×6144 and 3584×7168 Kimi shapes. Its standalone timing is included in the
-r27 experiment notes. Full-model speed and the final launcher settings remain
-machine-test results and are not assumed in advance.
+### Earlier r25 coding comparison
+
+[All 25 runs, prompts and reproduction steps](docs/experiments/kimi-k31-coding-r25/README.md)
 
 The r25 Windows launcher generated **3,908 tokens of code in 49 min 19 s**, down from
 52 min 14 s with r24. Throughput rose **5.9%** on the same Ryzen 9 7950X3D, 192 GiB

@@ -47,14 +47,19 @@ def package(exe, output, k3_cuda):
                     "docs/experiments/kimi-k31-coding-r27",
                     "docs/experiments/kimi-k31-4090-2026-11-10/long/make_requests.py").splitlines():
         files[name] = ROOT / name
-    for name in ("build-windows.ps1", "build-windows.cmd"):
+    for name in ("build-windows.ps1", "build-windows.cmd", "RUN-R27-TESTS.cmd",
+                 "RUN-R27-SMOKE.cmd", "RUN-R27-A-G.cmd", "RESUME-R27.cmd"):
         files[name] = Path(__file__).with_name(name)
+    test = exe.parent / "tests" / "test_k31_decode.exe"
+    if not test.is_file() or b"MX %c %d experts" not in test.read_bytes():
+        raise SystemExit("Build tests/test_k31_decode.exe alongside the r27.3 engine")
+    files["test_k31_decode.exe"] = test
     data = {name: path.read_bytes() for name, path in files.items()}
     require_msvcrt_executable(exe)
     markers = (b"K3_MIRROR_SPLITS", b"dsa_config", b"K3_DRAFT_MAX", b"K3_MX_DECODE",
                b"K3_RA_CACHE", b"K3_PREFETCH_ADAPT", b"K3_DENSE_CACHE_RO",
                b"K3_CPU_DECODE", b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT", b"K3_IO_ADAPT",
-               b"K3_R27_DENSE_ROWS_8")
+               b"K3_R27_DENSE_ROWS_8", b"K3_MX_KERNEL", b"K3_I4_ROWS", b"[K31-CPU]")
     if any(key not in data["kimi_k3.exe"] for key in markers):
         raise SystemExit("The executable lacks current Kimi K3.1 features")
     if any(key not in data["coli_cuda_k3.dll"] for key in
@@ -62,7 +67,8 @@ def package(exe, output, k3_cuda):
         raise SystemExit("The K3 CUDA DLL lacks current Kimi K3.1 features")
     launcher = data["tools/start_kimi_k31_pro_4090.ps1"]
     if any(key not in launcher for key in (b"K3_MIRROR_SPLITS", b"K3_PREFETCH_TOP", b"K3_RA_CACHE",
-                                            b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT", b"K3_IO_ADAPT")):
+                                            b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT", b"K3_IO_ADAPT",
+                                            b"K3_MX_KERNEL", b"K3_I4_ROWS")):
         raise SystemExit("Wrong launcher")
     guide = data["docs/kimi_k31_4090.md"].replace(b"](kimi_k3.md)", b"](docs/kimi_k3.md)")
     guide = guide.replace(b"](../c/tools/bench_kimi_k31_r26.py)", b"](tools/bench_kimi_k31_r26.py)")
@@ -70,7 +76,8 @@ def package(exe, output, k3_cuda):
     info = [output.stem, f"commit: {commit}", "Windows x64, GCC msvcrt, CUDA_DLL=1 VK=0 ARCH=znver4",
             "K3 CUDA DLL built for sm_89, base CUDA DLL from the tracked RTX 4090 install",
             "Checks in docs/kimi_k31_4090.md", ""]
-    for name in ("kimi_k3.exe", "coli_cuda_k3.dll", "coli_cuda.dll", "tools/start_kimi_k31_pro_4090.ps1"):
+    for name in ("kimi_k3.exe", "coli_cuda_k3.dll", "coli_cuda.dll", "tools/start_kimi_k31_pro_4090.ps1",
+                 "tools/bench_kimi_k31_r27.py", "test_k31_decode.exe"):
         info.append(f"{hashlib.sha256(data[name]).hexdigest()}  {name}")
     data["BUILD-INFO-K31.txt"] = ("\n".join(info) + "\n").encode()
     with ZipFile(output, "x", ZIP_DEFLATED) as z:

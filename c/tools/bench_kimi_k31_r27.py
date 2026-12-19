@@ -5,6 +5,7 @@ r26.3 settings and r25 output/logit hashes. Speed runs omit FP32 dumps.
 --check-logits checks every saved r25 FP32 hash too.
 """
 import argparse
+import copy
 import csv
 import ctypes
 from datetime import datetime
@@ -29,7 +30,8 @@ BASE = dict(K3_PREFETCH="1", K3_PREFETCH_ROWS="8", K3_PREFETCH_TOP="8",
             K3_PREFETCH_LIMIT="64", K3_PREFETCH_ADAPT="1", K3_DRAFT_P="0.90",
             K3_DRAFT_MAX="7", K3_IO_ADAPT="1", K3_RA_CACHE="1",
             OMP_NUM_THREADS="28", K3_IO_PER_DRIVE="3")
-# r26.3 is the reference. Candidate profiles change one pressure point at a time.
+# "base" is the historical r25 prefetch control. Keep its meaning for saved plans.
+# "r27" uses r26.3's adaptive prefetch on the r27 host.
 PROFILES = {
     "base": dict(K3_PREFETCH_ROWS="4", K3_PREFETCH_ADAPT="0"),
     "r27": {},
@@ -44,7 +46,11 @@ PROFILES = {
     "threads30": dict(OMP_NUM_THREADS="30"),
     "shared": dict(K3_SHARED_DECODE="1"),
 }
-DEFAULT_PROFILES = ["base", "r27", "rows6", "top6", "top12", "limit32", "limit96", "readers2", "readers4", "threads24", "threads30"]
+LEGACY_PROFILES = list(PROFILES)[:-1]
+PROFILES["control"] = dict(K3_I4_ROWS="4", K3_MX_KERNEL="A", K3_IO_PER_DRIVE="4")
+for kernel in "ABCDEFG":
+    PROFILES[kernel] = dict(K3_I4_ROWS="8", K3_MX_KERNEL=kernel, K3_IO_PER_DRIVE="4")
+DEFAULT_PROFILES = ["control", *"ABCDEFG"]
 SWEEPS = {
     "top": ("K3_PREFETCH_TOP", ["4", "6", "8", "12"]),
     "limit": ("K3_PREFETCH_LIMIT", ["32", "64", "96"]),
@@ -72,10 +78,42 @@ def options(argv=None):
     tasks.add_argument("--tasks", nargs="+", choices=TASKS, default=list(TASKS))
     tasks.add_argument("--screen", action="store_true", help="320 MiniSQL tokens")
     tasks.add_argument("--smoke", action="store_true", help="32 Python tokens")
-    p.add_argument("--resume", type=Path, help="Resume a session with exactly the same arguments")
+    p.add_argument("--resume", type=Path, help="Restore the original schedule from this session's plan.json")
+    p.add_argument("--verify-only", action="store_true", help="Recheck saved runs without launching the model")
     p.add_argument("--output", type=Path, default=ENGINE / "bench-r27", help="Parent for timestamped sessions")
     p.add_argument("--dry-run", action="store_true", help="Check files and print plan without starting the model")
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = p.parse_args(argv)
+    flags = {s.split("=")[0] for s in argv if s.startswith("--")}
+    if args.verify_only and not args.resume:
+        p.error("--verify-only requires --resume")
+    if args.resume:
+        # Reconstruct only known CLI choices, never run a command from a saved plan.
+        # main compares every generated setting, prompt and executable hash again.
+        plan = json.loads((args.resume / "plan.json").read_text(encoding="utf-8"))
+        schedule = plan["jobs"]
+        if not schedule:
+            p.error("Empty saved schedule")
+        if "--repeat" not in flags:
+            args.repeat = max(j[1] for j in schedule)
+        if not flags.intersection(("--smoke", "--screen", "--tasks")):
+            args.smoke = schedule[0][3] == 32
+            args.screen = schedule[0][3] == 320
+            args.tasks = list(dict.fromkeys(j[2] for j in schedule))
+        if not args.check_logits:
+            args.check_logits = plan["check_logits"]
+        if "--profiles" not in flags:
+            names = list(plan["profiles"])
+            if not args.sweep and len(names)>1 and names[0] in PROFILES:
+                args.sweep = next((s for s in SWEEPS if names[1].startswith(names[0] + "-" + s + "-")), None)
+            args.profiles = names[:1] if args.sweep else names
+            if not all(name in PROFILES for name in args.profiles):
+                p.error("For a sweep include the original --sweep name")
+        for key in ("model", "draft", "cache", "mirrors", "splits"):
+            if "--" + key not in flags:
+                setattr(args, key, Path(plan[key]) if key in ("model", "draft", "cache") else plan[key])
+        if any(task not in TASKS for task in args.tasks):
+            p.error("Unknown task in saved schedule")
     if args.repeat < 1 or len(set(args.profiles)) != len(args.profiles) or len(set(args.tasks)) != len(args.tasks):
         p.error("Repeat must be positive. Specify each task and profile once.")
     if not re.fullmatch(r"\d+(?:\.\d+)?(?:;\d+(?:\.\d+)?){3}", args.splits) or min(map(float, args.splits.split(";"))) <= 0:
@@ -84,11 +122,17 @@ def options(argv=None):
     args.model = args.model.resolve()
     args.draft = (args.draft or Path(str(args.model) + "-DSpark")).resolve()
     args.cache = (args.cache or args.model / "k3_dense_cache.bin").resolve()
+    # Original r27..r27.2 hosts always ran A/8. Keep their saved plan
+    # byte-for-byte compatible. Their hash is still checked on every resume.
+    args.legacy = (args.exe.is_file() and b"K3_MX_KERNEL" not in args.exe.read_bytes())
+    if args.legacy and not args.resume and "--profiles" not in flags:
+        args.profiles = LEGACY_PROFILES
     return args
 
 
 def profiles(args):
-    chosen = {name: {**BASE, **PROFILES[name]} for name in args.profiles}
+    extra = {} if args.legacy else dict(K3_I4_ROWS="8", K3_MX_KERNEL="A")
+    chosen = {name: {**BASE, **extra, **PROFILES[name]} for name in args.profiles}
     if not args.sweep:
         return chosen
     name = args.profiles[0]
@@ -127,6 +171,8 @@ def environment(args, profile, folder, dump):
                COLI_USAGE=str(folder / "empty.usage"), K3_FILL="0", USAGE_SAVE="0")
     if args.check_logits:
         env["K3_LOGITS"] = str(dump)
+        env["K3_DRAFT_LOG"] = "1"
+        env["K3_CHAT_IDS"] = "1"
     else:
         env.pop("K3_LOGITS_DECODE", None)
     return env
@@ -141,6 +187,9 @@ def preflight(args):
     exe_bytes = args.exe.read_bytes()
     if not all(token in exe_bytes for token in (b"K3_DENSE_CACHE_RO", b"[K31-PF]", b"K3_R27_DENSE_ROWS_8")):
         raise ValueError("Run this benchmark with the rebuilt r27 executable")
+    if any("K3_MX_KERNEL" in cfg for cfg in profiles(args).values()) and (
+            b"K3_MX_KERNEL" not in exe_bytes or b"K3_I4_ROWS" not in exe_bytes):
+        raise ValueError("The kernel matrix needs r27.3 or later. Resume r27.2 with its original host.")
     dirs = [args.model] + [Path(d).resolve() for d in args.mirrors.split(";") if d]
     if len(set(dirs)) != 4 or len(dirs) != 4:
         raise ValueError("Provide four different model folders")
@@ -196,6 +245,12 @@ def parse(log, raw, cfg, task, limit, dump=None):
     match(r"188 of 188 shard files.*cut into 4 piece\(s\)")
     match(r"\[K3\] dense cache: \d+ matrices, [\d.]+ GB read from")
     match(r"\[K3-CUDA\] dense \(run\): [1-9]\d* matmuls")
+    if "K3_MX_KERNEL" in cfg:
+        match(rf"\[K31-CPU\] mx={cfg['K3_MX_KERNEL']} i4_rows={cfg['K3_I4_ROWS']}\b")
+    if cfg.get("K3_SHARED_DECODE") == "1":
+        match(r"\[K31-SHARED\] run: [1-9]\d* overlapped layer calls")
+    if "failed on the GPU" in log or "the device failed" in log:
+        raise ValueError("CUDA fallback during generation")
     expert_lines = re.findall(r"\[K3-CUDA\] experts: ([^\r\n]+)", log)
     if not expert_lines:
         raise ValueError("Missing engine statistic [K3-CUDA] experts")
@@ -262,16 +317,46 @@ def validate(row, task, limit, earlier):
     ref = reference(task, limit)
     if ref:
         if (row["tokens"], row["prompt"], row["eos"]) != tuple(int(ref[k]) for k in ("tokens", "prompt_tokens", "eos")):
-            raise ValueError(f"{task} sequence length differs from r25")
+            raise QualityError(f"{task} sequence length differs from r25")
     else:
         ref = next((r for r in earlier if r["task"] == task), None)
+    if not row["output_sha256"]:
+        raise ValueError(f"{task} has no output digest")
     if ref:
         for key in ("output_sha256", "logits_sha256"):
             if row[key] and row[key] != ref[key]:
-                raise ValueError(f"{task} {key} mismatch, got {row[key]}, expected {ref[key]}")
+                raise QualityError(f"{task} {key} mismatch, got {row[key]}, expected {ref[key]}")
 
 
-def save_report(folder, plan, rows, status):
+class QualityError(ValueError):
+    """A complete generation failed the reference check."""
+
+
+def saved_result(folder, job, cfg, check_logits, earlier):
+    """Verify cached results against their original output, log and requested job."""
+    tag, rep, task, limit, profile = job
+    done = folder / (tag + ".json")
+    if not done.exists():
+        return None
+    row = json.loads(done.read_text(encoding="utf-8"))
+    expected = dict(tag=tag, rep=rep, task=task, limit=limit, profile=profile, **cfg)
+    if (any(row.get(k) != v for k, v in expected.items()) or
+            bool(row["logits_sha256"]) != check_logits or
+            not re.fullmatch(re.escape(tag) + r"-[1-9]\d*\.log", row["engine_log"])):
+        raise ValueError(f"Inconsistent saved result {tag}")
+    log = folder / row["engine_log"]
+    if (folder / (task + ".txt")).read_bytes() != R25["prompt_text"](task).encode():
+        raise ValueError(f"Different prompt for {tag}")
+    parsed = parse(log.read_text(encoding="utf-8", errors="replace"),
+                   log.with_suffix(".out").read_bytes(), cfg, task, limit)
+    for key, value in parsed.items():
+        if key != "logits_sha256" and row.get(key) != value:
+            raise ValueError(f"Saved {key} disagrees with {log.name} or its output")
+    validate(row, task, limit, earlier)
+    return row
+
+
+def save_report(folder, plan, rows, status, rejected=None):
     def write(path, data):
         tmp = path.with_suffix(".tmp")
         tmp.write_text(data, encoding="utf-8")
@@ -282,7 +367,8 @@ def save_report(folder, plan, rows, status):
              f"Session {folder.name}   generated {datetime.now().astimezone().isoformat(timespec='seconds')}",
              "RAM bandwidth assumption 75 GB/s   mirror weights " + plan["splits"],
              "Reference hashes: r25 results.csv (32-token smoke uses first local run).",
-             "Local baseline: first profile on this r27 build. Decode times exclude startup/prefill.",
+             "First profile is the local baseline. base uses r25 prefetch, r27 uses r26.3 prefetch.",
+             "Decode times exclude startup and prefill.",
              *[f"{name}  {value}" for name, value in plan["hashes"].items()], ""]
     for name, cfg in plan["profiles"].items():
         lines.append(name + "   " + " ".join(f"{k}={v}" for k, v in cfg.items()))
@@ -307,64 +393,168 @@ def save_report(folder, plan, rows, status):
         lines.append(f"{name:<21}{len(sub):4} {n:10} {n/t:9.4f} {100*(base/t-1):+8.2f}% {wait:13.1f} {read:11.3f}")
     if plan["check_logits"]:
         lines += ["", "Timing includes the FP32 dump. Use speed runs to select settings."]
-    if status != "COMPLETE":
+    if rejected:
+        lines += ["", "Excluded from recommendations after a quality mismatch (including earlier attempts):"]
+        lines += [f"{name}   {reason}" for name, reason in rejected.items()]
+    if status not in ("COMPLETE", "FINISHED WITH EXCLUSIONS"):
         lines += ["", "Partial run. See progress.log for the current stage or exception."]
     write(folder / "summary.log", "\n".join(lines) + "\n")
     if rows:
         with (folder / "results.tmp").open("w", encoding="utf-8", newline="") as out:
-            writer = csv.DictWriter(out, fieldnames=rows[0])
+            writer = csv.DictWriter(out, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
             writer.writeheader()
             writer.writerows(rows)
         (folder / "results.tmp").replace(folder / "results.csv")
 
 
-def write_recommendation(folder, plan, rows):
-    """Emit launcher assignments for the fastest complete hash-validated profile."""
-    if not rows:
-        return
-    first = next(iter(plan["profiles"]))
-    base_keys = {(r["rep"], r["task"]) for r in rows if r["profile"] == first}
+def rank_profiles(plan, rows, rejected):
+    """Rank complete matched speed runs only. Diagnostics never contribute time."""
+    rejected = rejected or {}
+    if plan["check_logits"] or not rows:
+        return None
+    expected = {tuple(j) for j in plan["jobs"] if j[-1] not in rejected}
+    eligible = [r for r in rows if r["profile"] not in rejected]
+    actual = {(r["tag"], r["rep"], r["task"], r["limit"], r["profile"]) for r in eligible}
+    if (expected != actual or len(actual) != len(eligible) or
+            {t for _, _, t, _, _ in actual} != set(TASKS) or
+            any(n != TASKS[t] for _, _, t, n, _ in actual)):
+        return None
+    base_keys = {(r["rep"], r["task"]) for r in eligible}
     candidates = []
     for name in plan["profiles"]:
-        sub = [r for r in rows if r["profile"] == name]
-        if {(r["rep"], r["task"]) for r in sub} != base_keys:
+        if name in rejected:
             continue
+        sub = [r for r in eligible if r["profile"] == name]
+        if {(r["rep"], r["task"]) for r in sub} != base_keys:
+            return None
+        for row in sub:
+            validate(row, row["task"], row["limit"], [])
+            if row["logits_sha256"] or any(row.get(k) != v for k, v in plan["profiles"][name].items()):
+                return None
         seconds = sum(r["decode_s"] for r in sub)
         tokens = sum(r["tokens"] for r in sub)
         candidates.append((tokens / seconds, name, sub))
-    if not candidates:
-        return
-    rate, winner, sub = max(candidates, key=lambda x: x[0])
+    if len(candidates) < 2:
+        return None
+    return sorted(candidates, key=lambda x: -x[0])
+
+
+def write_recommendation(folder, plan, rows, rejected, checks):
+    """Require a separate full FP32 pass on each task for the winner."""
+    ranked = rank_profiles(plan, rows, rejected)
+    if not ranked:
+        return None
+    rate, winner, sub = ranked[0]
     cfg = plan["profiles"][winner]
-    def get(key, default):
-        return cfg.get(key, default)
+    if len(checks) != len(TASKS) or {r["task"] for r in checks} != set(TASKS):
+        return None
+    for row in checks:
+        if (row["profile"] != winner or row["limit"] != TASKS[row["task"]] or not row["logits_sha256"]
+                or any(row.get(k) != v for k, v in cfg.items())):
+            return None
+        validate(row, row["task"], row["limit"], [])
+    values = dict(Threads=cfg["OMP_NUM_THREADS"], IoPerDrive=cfg["K3_IO_PER_DRIVE"],
+                  MirrorSplits="'" + plan["splits"] + "'", Prefetch=cfg["K3_PREFETCH"],
+                  PrefetchRows=cfg["K3_PREFETCH_ROWS"], PrefetchTop=cfg["K3_PREFETCH_TOP"],
+                  PrefetchLimit=cfg["K3_PREFETCH_LIMIT"], PrefetchAdapt=cfg["K3_PREFETCH_ADAPT"],
+                  PrefetchStats="1", IoAdapt=cfg["K3_IO_ADAPT"], ReadAheadCache=cfg["K3_RA_CACHE"],
+                  DraftP=cfg["K3_DRAFT_P"], DraftMax=cfg["K3_DRAFT_MAX"], DraftAdapt="0",
+                  SharedDecode=cfg.get("K3_SHARED_DECODE", "0"),
+                  MxKernel=cfg.get("K3_MX_KERNEL", "A"), I4Rows=cfg.get("K3_I4_ROWS", "8"))
+    flags = " ".join(f"-{k} {v}" for k, v in values.items())
     lines = [
-        "# Generated by bench_kimi_k31_r27.py after complete hash-validated runs.",
-        f"# Winner: {winner}; weighted decode speed {rate:.4f} tok/s.",
-        "# Copy these values into c/tools/start_kimi_k31_pro_4090.ps1 after review.",
-        f"$Threads = {get('OMP_NUM_THREADS', '28')}",
-        f"$IoPerDrive = {get('K3_IO_PER_DRIVE', '3')}",
-        f"$PrefetchRows = {get('K3_PREFETCH_ROWS', '8')}",
-        f"$PrefetchLimit = {get('K3_PREFETCH_LIMIT', '64')}",
-        f"$PrefetchAdapt = {get('K3_PREFETCH_ADAPT', '1')}",
-        f"$PrefetchTop = {get('K3_PREFETCH_TOP', '8')}",
-        f"$DraftP = {get('K3_DRAFT_P', '0.90')}",
-        f"$DraftMax = {get('K3_DRAFT_MAX', '7')}",
-        f"$MirrorSplits = '{plan['splits']}'",
-        "",
-        "# Direct engine environment values for the same profile",
+        f"# Fastest eligible profile {winner} at {rate:.4f} tok/s. Output and FP32 hashes matched.",
+        "# From the extracted r27.3 directory, dot-source this file, then run",
+        r"# & .\tools\start_kimi_k31_pro_4090.ps1 @KimiSettings -NoFill",
+        "$KimiSettings = @{",
+        *[f"    {k} = " + (f"'{v}'" if k == "MxKernel" else v) for k, v in values.items()],
+        "}",
     ]
-    for key in ("K3_PREFETCH", "K3_PREFETCH_ROWS", "K3_PREFETCH_TOP", "K3_PREFETCH_LIMIT",
-                "K3_PREFETCH_ADAPT", "K3_DRAFT_P", "K3_DRAFT_MAX", "K3_IO_PER_DRIVE",
-                "K3_IO_ADAPT", "K3_RA_CACHE", "OMP_NUM_THREADS", "K3_SHARED_DECODE"):
-        if key in cfg:
-            lines.append(f"$env:{key} = '{cfg[key]}'")
-    lines += ["", f"# Profiles tested: {', '.join(plan['profiles'])}"]
     (folder / "recommendation.ps1").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    (folder / "recommendation.txt").write_text(
-        f"winner={winner}\nweighted_tok_s={rate:.4f}\n"
-        f"tokens={sum(r['tokens'] for r in sub)}\n"
-        f"recommendation_ps1={folder / 'recommendation.ps1'}\n", encoding="utf-8")
+    result = (f"Fastest eligible profile {winner}   {rate:.4f} tok/s   {sum(r['tokens'] for r in sub)} tokens\n"
+              "Separate FP32 and output verification passed for Python, TypeScript and MiniSQL.\n"
+              f"Excluded profiles {', '.join(rejected) or 'none'}\n"
+              f"PowerShell from the r27.3 package\n& .\\tools\\start_kimi_k31_pro_4090.ps1 {flags} -NoFill\n")
+    (folder / "recommendation.txt").write_text(result, encoding="utf-8")
+    return result
+
+def mismatch_detail(task, limit, output):
+    """Localize the mismatch without storing the original generated programs."""
+    path = SUITE.parent / "kimi-k31-coding-r27" / "output-blocks.json"
+    if limit != TASKS[task] or not path.is_file():
+        return ""
+    ref = json.loads(path.read_text(encoding="utf-8"))[task]
+    if ref["sha256"] != reference(task, limit)["output_sha256"]:
+        return ""
+    data = output.read_bytes().rpartition(b"TUNE decode: ")[0]
+    for i, expected in enumerate(ref["blocks"]):
+        begin = i * 256
+        if hashlib.sha256(data[begin:begin + 256]).hexdigest() != expected:
+            return f"First different output block at bytes {begin}..{begin+255} (zero based)"
+    return f"Expected {ref['bytes']} bytes, observed {len(data)}"
+
+
+def previous_failures(folder, schedule):
+    rejected = {}
+    for tag, _, task, limit, profile in schedule:
+        for path in folder.glob(tag + "-*.failed.json"):
+            if not re.fullmatch(re.escape(tag) + r"-\d+\.failed\.json", path.name):
+                continue
+            row = json.loads(path.read_text(encoding="utf-8"))
+            if row["tag"] != tag or row["profile"] != profile:
+                raise ValueError(f"Inconsistent failure record {path.name}")
+            rejected[profile] = path.name
+    return rejected
+
+
+def checked_run(args, folder, job, cfg, earlier, tell):
+    tag, _, task, limit, profile = job
+    row = saved_result(folder, job, cfg, args.check_logits, earlier)
+    if row is not None:
+        tell(f"SKIP verified {tag}")
+        return row
+    row, dump = execute(args, folder, job, cfg, tell)
+    try:
+        validate(row, task, limit, earlier)
+    except QualityError as exc:
+        failed = dump.with_suffix(".failed.json")
+        failed.write_text(json.dumps(row, indent=2), encoding="utf-8")
+        detail = mismatch_detail(task, limit, dump.with_suffix(".out")) if "output_sha256" in str(exc) else ""
+        tell(f"REJECTED {tag} {exc}. {detail}. See {failed.name}")
+        raise
+    done = folder / (tag + ".json")
+    tmp = done.with_suffix(".partial")
+    tmp.write_text(json.dumps(row, indent=2), encoding="utf-8")
+    tmp.replace(done)
+    if args.check_logits:
+        dump.unlink()
+    tell(f"OK {tag}  {row['tokens']} tokens  {row['tok_s']:.4f} tok/s  "
+         f"wait {row['wait_ms']} ms/tok  reads {row['read_gb_tok']:.3f} GB/tok  "
+         f"wide {row['wide']}  refilled {row['refilled']}  hashes OK")
+    return row
+
+
+def finalist_jobs(name):
+    return [(f"verify-{task}-{name}", 0, task, TASKS[task], name) for task in ("sql", "py", "ts")]
+
+
+def verify_winner(args, folder, plan, rows, rejected, tell):
+    quality = copy.copy(args)
+    quality.check_logits = True
+    while ranked := rank_profiles(plan, rows, rejected):
+        name = ranked[0][1]
+        checks = []
+        tell(f"FP32 verification of {name}. Diagnostic times are excluded.")
+        save_report(folder, plan, rows, "VERIFYING " + name, rejected)
+        try:
+            for job in finalist_jobs(name):
+                checks.append(checked_run(quality, folder, job, plan["profiles"][name], checks, tell))
+        except QualityError as exc:
+            rejected[name] = str(exc)
+            continue
+        return write_recommendation(folder, plan, rows, rejected, checks)
+    return None
+
 
 def execute(args, folder, job, cfg, tell):
     tag, rep, task, limit, profile = job
@@ -431,15 +621,41 @@ def main(args):
                 model=str(args.model), mirrors=args.mirrors, draft=str(args.draft), cache=str(args.cache),
                 check_logits=args.check_logits, ram_bandwidth_gbs_assumed=75,
                 prompts={t: hashlib.sha256(R25["prompt_text"](t).encode()).hexdigest() for t in TASKS})
+    if args.resume and json.loads(plan_path.read_text(encoding="utf-8")) != plan:
+        raise ValueError("Plan mismatch. Use the same options and binaries as the original session.")
+    if args.verify_only:
+        rows, pending = [], []
+        for job in schedule:
+            row = saved_result(folder, job, chosen[job[-1]], args.check_logits, rows)
+            if row is None:
+                pending.append(job[0])
+            else:
+                rows.append(row)
+        print(f"Verified {len(rows)}/{len(schedule)}. Next job {next(iter(pending), 'none')}. No model started.")
+        rejected = previous_failures(folder, schedule + [j for name in chosen for j in finalist_jobs(name)])
+        if rejected:
+            print("Profiles excluded after earlier mismatches: " + ", ".join(rejected))
+        ranked = rank_profiles(plan, rows, rejected)
+        if ranked:
+            name = ranked[0][1]
+            checks = []
+            for job in finalist_jobs(name):
+                row = saved_result(folder, job, chosen[name], True, checks)
+                if row is not None:
+                    checks.append(row)
+            print(f"{name} verified {len(checks)}/{len(TASKS)} saved FP32 results.")
+            if len(checks) != len(TASKS) and (folder / "recommendation.ps1").exists():
+                raise ValueError("Unverified recommendation. Resume to complete the FP32 checks.")
+        return
     if args.dry_run:
         for tag, _, _, limit, _ in schedule:
             print(f"{tag}  {limit} tokens")
+        if not args.check_logits and not args.smoke and not args.screen and len(chosen)>1 and set(args.tasks)==set(TASKS):
+            print("Plus three separate FP32 runs per finalist before recommending settings.")
         print("Preflight passed. No model started.")
         return
-    if args.resume:
-        if json.loads(plan_path.read_text(encoding="utf-8")) != plan:
-            raise ValueError("Plan mismatch. Use the same options and binaries as the original session.")
-    else:
+    check_idle(args.exe)
+    if not args.resume:
         folder.mkdir(parents=True, exist_ok=False)
         plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
     print(f"Summary: {folder / 'summary.log'}\nProgress: {folder / 'progress.log'}", flush=True)
@@ -456,48 +672,45 @@ def main(args):
             import msvcrt
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        verification = [job for name in chosen for job in finalist_jobs(name)]
+        rejected = previous_failures(folder, schedule + verification)
+        if rejected:
+            tell(f"Earlier quality failures {rejected}. Recheck pending jobs, exclude affected profiles from ranking.")
         try:
-            save_report(folder, plan, rows, "RUNNING")
+            save_report(folder, plan, rows, "RUNNING", rejected)
             for i, job in enumerate(schedule, 1):
                 tag, _, task, limit, profile = job
-                done = folder / (tag + ".json")
-                if done.exists():
-                    row = json.loads(done.read_text(encoding="utf-8"))
-                    if (row["tag"] != tag or row["profile"] != profile or
-                            bool(row["logits_sha256"]) != args.check_logits):
-                        raise ValueError(f"Inconsistent saved result {tag}")
-                    validate(row, task, limit, rows)
-                    tell(f"[{i}/{len(schedule)}] SKIP verified {tag}")
-                else:
-                    tell(f"[{i}/{len(schedule)}] {tag}")
-                    row, dump = execute(args, folder, job, chosen[profile], tell)
-                    try:
-                        validate(row, task, limit, rows)
-                    except ValueError:
-                        dump.with_suffix(".failed.json").write_text(json.dumps(row, indent=2), encoding="utf-8")
+                tell(f"[{i}/{len(schedule)}] {tag}")
+                try:
+                    row = checked_run(args, folder, job, chosen[profile], rows, tell)
+                except QualityError as exc:
+                    rejected[profile] = str(exc)
+                    save_report(folder, plan, rows, "RUNNING", rejected)
+                    if args.check_logits or args.smoke or args.screen:
                         raise
-                    tmp = done.with_suffix(".partial")
-                    tmp.write_text(json.dumps(row, indent=2), encoding="utf-8")
-                    tmp.replace(done)
-                    if args.check_logits:
-                        dump.unlink()
-                    tell(f"OK {tag}  {row['tokens']} tokens  {row['tok_s']:.4f} tok/s  "
-                         f"wait {row['wait_ms']} ms/tok  reads {row['read_gb_tok']:.3f} GB/tok  "
-                         f"wide {row['wide']}  refilled {row['refilled']}  hashes OK")
+                    continue
                 rows.append(row)
-                save_report(folder, plan, rows, "RUNNING")
-            save_report(folder, plan, rows, "COMPLETE")
-            write_recommendation(folder, plan, rows)
-            tell("COMPLETE. Share summary.log and results.csv from this session.")
+                save_report(folder, plan, rows, "RUNNING", rejected)
+            recommendation = verify_winner(args, folder, plan, rows, rejected, tell)
+            status = "FINISHED WITH EXCLUSIONS" if rejected else "COMPLETE"
+            save_report(folder, plan, rows, status, rejected)
+            if recommendation:
+                tell(recommendation)
+                with (folder / "summary.log").open("a", encoding="utf-8") as f:
+                    f.write("\n" + recommendation)
+            else:
+                tell("No speed recommendation. Requires full matched speed runs of at least two eligible profiles.")
+            tell(status + ". Share summary.log and results.csv from this session.")
+            return 2 if rejected else 0
         except (KeyboardInterrupt, Exception) as e:
             tell(f"STOPPED {type(e).__name__} {e}")
-            save_report(folder, plan, rows, "STOPPED")
+            save_report(folder, plan, rows, "STOPPED", rejected)
             raise
 
 
 if __name__ == "__main__":
     try:
-        main(options())
+        raise SystemExit(main(options()))
     except KeyboardInterrupt:
         raise SystemExit(130)
     except (ValueError, OSError, subprocess.SubprocessError) as error:

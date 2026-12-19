@@ -63,6 +63,8 @@
  *   K3_IDOT=0|1          int8-activation expert matmuls (default 1; 0 = float)
  *   K3_MX_DECODE=0|1     K3.1 small CPU expert waves on AVX2/FMA (default 1)
  *   K3_CPU_DECODE=0|1    K3.1 small int4 CPU batches and SIMD router picks (default 1)
+ *   K3_I4_ROWS=4|8       K3.1 specialized dense INT4 row cap (default 4)
+ *   K3_MX_KERNEL=A..G    K3.1 small MXFP4 kernel experiment (default A)
  *   K3_SHARED_DECODE=1   prioritize resident shared experts and overlap them with CPU waves
  *   K3_PIPE=0|1          expert reads on reader threads, beside the compute (default 1)
  *   K3_IO_PER_DRIVE=N    readers per storage device the shards are on (default 2; 3 when
@@ -741,6 +743,7 @@ static void rmsnorm_(float *out, const float *x, const float *w, int D, float ep
  * what the CPU's loop gathers and what the GPU's core gets as a mask. */
 static int g_k3_dsa_on;                    /* load_cfg: the checkpoint has dsa_config, K3_DSA != 0 */
 static int g_k31_cpu_decode;                /* K3.1 CPU int4 and router paths */
+static int g_k31_i4_rows=4;
 static int k3_dsa_indexer_on(void){ return g_k3_dsa_on; }
 static unsigned long long g_k3_dsa_rows, g_k3_dsa_pos;   /* rows selected for, positions scored */
 static unsigned long long g_k3_dsa_gpu_rows;             /* of them on the GPU (k3cu_dsa_mask) */
@@ -1243,7 +1246,7 @@ static void w_matmul(float *y, const float *x, const W *w, int S){
     }
     else if(w->fmt==1) matmul_q(y,x,w->q8,w->s,S,w->I,w->O);
 #if defined(__AVX2__) && defined(__FMA__)
-    else if(w->fmt==4&&g_k31_cpu_decode&&S>=1&&S<=8&&w->gs==64&&w->I%64==0)
+    else if(w->fmt==4&&g_k31_cpu_decode&&S>=1&&S<=g_k31_i4_rows&&w->gs==64&&w->I%64==0)
         k31_i4_decode(y,x,w->q4,w->s,S,w->I,w->O);
 #endif
     else if(w->fmt==4) matmul_i4_grouped(y,x,w->q4,w->s,S,w->I,w->O,w->gs);
@@ -2649,6 +2652,29 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
     g_k3_direct = getenv("K3_DIRECT")?atoi(getenv("K3_DIRECT")):1;
     g_k3_idot  = getenv("K3_IDOT")?atoi(getenv("K3_IDOT")):1;
     g_k31_mx_decode=!getenv("K3_MX_DECODE")||atoi(getenv("K3_MX_DECODE"))!=0;
+    g_k31_i4_rows=4;
+#ifdef K31_ZEN4_KERNELS
+    k31_variant='A';
+#endif
+    if(m->c.index_hd&&!segment_mode){
+        const char *rows=getenv("K3_I4_ROWS"), *kernel=getenv("K3_MX_KERNEL");
+        if(rows&&*rows&&strcmp(rows,"4")&&strcmp(rows,"8")){
+            fprintf(stderr,"K3_I4_ROWS must be 4 or 8\n"); exit(1);
+        }
+        if(kernel&&*kernel&&(kernel[1]||*kernel<'A'||*kernel>'G')){
+            fprintf(stderr,"K3_MX_KERNEL must be A through G\n"); exit(1);
+        }
+        char selected='A';
+#ifdef K31_ZEN4_KERNELS
+        if(kernel&&*kernel&&g_k31_mx_decode&&g_k3_idot&&!m->gx) selected=k31_variant=*kernel;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+        if(rows&&*rows=='8') g_k31_i4_rows=8;
+#endif
+        if(kernel&&*kernel&&*kernel!=selected)
+            fprintf(stderr,"[K31-CPU] requested kernel unavailable, using A\n");
+        if(rows||kernel) fprintf(stderr,"[K31-CPU] mx=%c i4_rows=%d\n",selected,g_k31_cpu_decode?g_k31_i4_rows:0);
+    }
     m->pf_adapt=m->c.index_hd&&!segment_mode&&getenv("K3_PREFETCH_ADAPT")&&atoi(getenv("K3_PREFETCH_ADAPT"))==1;
     m->pf_stats=m->c.index_hd&&(m->pf_adapt||(getenv("K3_PREFETCH_STATS")&&atoi(getenv("K3_PREFETCH_STATS"))));
     { /* Recurrent-state checkpoints are strictly OPT-IN: unset or 0 keeps
@@ -5240,8 +5266,8 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
         if(!G){   /* small K3.1 wave: each block owns whole quantization groups */
             const int8_t *xq=XQ+(size_t)first[j]*LT;
             const float *xs=XS+(size_t)first[j]*gb1;
-            k31_block(sg,rows,xq,xs,w1p+(size_t)o0*rb1,w1s+(size_t)o0*gb1,r,LT,rows);
-            k31_block(su,rows,xq,xs,w3p+(size_t)o0*rb1,w3s+(size_t)o0*gb1,r,LT,rows);
+            k31_gate_up(sg,su,xq,xs,w1p+(size_t)o0*rb1,w1s+(size_t)o0*gb1,
+                        w3p+(size_t)o0*rb1,w3s+(size_t)o0*gb1,r,LT,rows);
             for(int i=0;i<r;i++){
                 float *g=sg+(size_t)i*rows;
                 for(int k=0;k<rows;k++) g[k]=situf_(g[k],su[(size_t)i*rows+k],b1,b2);

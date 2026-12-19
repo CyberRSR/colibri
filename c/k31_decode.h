@@ -39,11 +39,8 @@ static inline int k31_best_score(const float *v, int n, float floor_score){
  * verification rows and preserve matmul_i4_grouped's eight FMA lanes,
  * reduction tree and group order. The row count is constant per call.
  *
- * Kimi's decode blocks are often wider than four rows. Keeping all eight
- * rows in one pass means that each packed weight vector and each scale is
- * decoded once for the block. The old path stopped at four and sent rows
- * 5..8 through the generic grouped-int4 kernel, which repeated those
- * weight loads. */
+ * The generic path fills 8 lanes by repeating the final input row.
+ * Specialize for the real count and schedule 16 outputs per task. */
 static inline __attribute__((always_inline)) void k31_i4_rows(
         float *y, const float *x, const uint8_t *q, const float *sc,
         int I, int O, int o, int n){
@@ -132,7 +129,7 @@ static inline __attribute__((always_inline)) void k31_dot_rows(
     }
 }
 
-static void k31_block(float *y, int stride, const int8_t *xq, const float *xs,
+static void k31_block_a(float *y, int stride, const int8_t *xq, const float *xs,
                       const uint8_t *w, const uint8_t *sc, int n, int I, int rows){
 #define K31_ROWS(N) case N: k31_dot_rows(y,stride,xq,xs,w,sc,I,rows,N); break
     switch(n){
@@ -140,6 +137,38 @@ static void k31_block(float *y, int stride, const int8_t *xq, const float *xs,
         K31_ROWS(5); K31_ROWS(6); K31_ROWS(7); K31_ROWS(8);
     }
 #undef K31_ROWS
+}
+
+#if defined(__AVX512VBMI__) && defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+#define K31_ZEN4_KERNELS 1
+#include "k31_zen4.h"
+#endif
+
+/* The old kernel handles every portable build, all tails and larger batches. */
+static void k31_block(float *y,int stride,const int8_t *xq,const float *xs,
+                      const uint8_t *w,const uint8_t *sc,int n,int I,int rows){
+#ifdef K31_ZEN4_KERNELS
+    if(k31_variant!='A' && k31_variant!='F' && n<=2){
+        int used=k31_zen4_block(y,stride,xq,xs,w,sc,n,I,rows,k31_variant);
+        if(used==rows) return;
+        w+=(size_t)used*(I/2); sc+=(size_t)used*(I/32); y+=used; rows-=used;
+    }
+#endif
+    k31_block_a(y,stride,xq,xs,w,sc,n,I,rows);
+}
+
+static void k31_gate_up(float *yg,float *yu,const int8_t *xq,const float *xs,
+                        const uint8_t *wg,const uint8_t *sg,const uint8_t *wu,const uint8_t *su,
+                        int n,int I,int rows){
+#ifdef K31_ZEN4_KERNELS
+    if(k31_variant=='F'&&n<=2){
+        if(n==1) k31_paired(yg,yu,rows,xq,xs,wg,sg,wu,su,I,rows,1,2,1);
+        else     k31_paired(yg,yu,rows,xq,xs,wg,sg,wu,su,I,rows,2,2,1);
+        return;
+    }
+#endif
+    k31_block(yg,rows,xq,xs,wg,sg,n,I,rows);
+    k31_block(yu,rows,xq,xs,wu,su,n,I,rows);
 }
 #endif
 #endif
