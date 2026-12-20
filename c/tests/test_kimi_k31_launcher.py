@@ -37,7 +37,8 @@ function python {
       [bool]$env:K3_DRAFT, [bool]$env:K3_SHARED_DECODE, [bool]$env:K3_DRAFT_ADAPT,
       [string]$env:K3_PREFETCH_ROWS, [string]$env:K3_PREFETCH_TOP, [string]$env:K3_PREFETCH_LIMIT,
       [string]$env:K3_PREFETCH_ADAPT, [string]$env:K3_PREFETCH_STATS,
-      $env:K3_MX_KERNEL, $env:K3_I4_ROWS, $env:K3_IO_PER_DRIVE) |
+      $env:K3_MX_KERNEL, $env:K3_I4_ROWS, $env:K3_IO_PER_DRIVE,
+      $env:OMP_NUM_THREADS, $env:K3_MIRROR_SPLITS, $env:K3_PREFETCH) |
         ConvertTo-Json -Compress
     $global:LASTEXITCODE = 0
 }
@@ -50,10 +51,12 @@ function python {
 
     def test_coding_defaults(self):
         self.assertEqual(self.launch(), ["0.9", "7", "1", "1", True, False, False,
-                                         "8", "", "64", "1", "1", "A", "8", "4"])
+                                         "8", "", "64", "1", "1", "D", "8", "4",
+                                         "28", "1.2;1.2;1.1;0.5", "1"])
 
     def test_r27(self):
-        self.assertEqual(self.launch("-MxKernel f -I4Rows 4 -IoPerDrive 3")[-3:], ["F", "4", "3"])
+        self.assertEqual(self.launch("-MxKernel f -I4Rows 4 -IoPerDrive 3")[12:15], ["F", "4", "3"])
+        self.assertEqual(self.launch("-MxKernel A -I4Rows 4")[12:15], ["A", "4", "4"])
 
     def test_prefetch(self):
         inherited = dict(K3_PREFETCH_ROWS="6", K3_PREFETCH_LIMIT="32", K3_PREFETCH_ADAPT="0")

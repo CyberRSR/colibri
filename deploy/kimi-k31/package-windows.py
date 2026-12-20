@@ -52,7 +52,7 @@ def package(exe, output, k3_cuda):
         files[name] = Path(__file__).with_name(name)
     test = exe.parent / "tests" / "test_k31_decode.exe"
     if not test.is_file() or b"MX %c %d experts" not in test.read_bytes():
-        raise SystemExit("Build tests/test_k31_decode.exe alongside the r27.3 engine")
+        raise SystemExit("Build tests/test_k31_decode.exe alongside the engine")
     files["test_k31_decode.exe"] = test
     data = {name: path.read_bytes() for name, path in files.items()}
     require_msvcrt_executable(exe)

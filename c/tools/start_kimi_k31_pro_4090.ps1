@@ -136,8 +136,8 @@ param(
     [ValidateRange(0,1)][int]$DraftAdapt,
     # Tune mirror shares from actual read times and cap queued speculative reads.
     [ValidateRange(0,1)][int]$IoAdapt = 1,
-    # r27.2 readers4 won the 33-run matrix and passed all three FP32 checks.
-    [ValidateSet('A','B','C','D','E','F','G')][string]$MxKernel = 'A',
+    # D/8 won the r27.3 coding comparison with four readers and passed all three FP32 checks.
+    [ValidateSet('A','B','C','D','E','F','G')][string]$MxKernel = 'D',
     [ValidateSet(4,8)][int]$I4Rows = 8
 )
 $ErrorActionPreference = 'Stop'

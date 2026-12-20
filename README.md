@@ -15,12 +15,40 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download the r27.3 Windows test package](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r27.3)**
+**[Download r27.4 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r27.4)**
 · [Kernel test instructions](docs/experiments/kimi-k31-coding-r27/README.md)
 · [Setup and tuning](docs/kimi_k31_4090.md)
 · [r26.3 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r26.3)
 
 ### Latest Kimi K3.1 speed results
+
+**r27.4 selects MXFP4 D and dense INT4 up to 8 rows.** Start with
+`START-KIMI-K31-PRO.cmd`. The launcher uses 28 CPU workers, four readers
+per NVMe, initial E/F/C/D weights of 1.2/1.2/1.1/0.5, adaptive prefetch
+with 8 rows, 8 candidates and a queue limit of 64, and DSpark 0.90 / 7.
+It uses the same executable and CUDA libraries as the [r27.3 full-model
+comparison](docs/experiments/kimi-k31-coding-r27/r27.3-results.csv).
+
+| Coding task | Control A/4 | Previous default A/8 | New default D/8 |
+|---|---:|---:|---:|
+| Python, 836 tokens | 1.4433 | 1.4437 | **1.4853** |
+| TypeScript, 1,024 tokens | 1.3630 | 1.3862 | **1.3993** |
+| MiniSQL, 2,048 tokens | 1.4500 | 1.4640 | **1.4860** |
+| **Total tokens / total decode seconds** | **1.4247** | **1.4385** | **1.4621** |
+| Decode time, seconds | 2,742.971 | 2,716.685 | 2,672.798 |
+| Waiting for reads, ms/token | 49.0 | 49.7 | 37.0 |
+| SSD reads, GB/token | 12.415 | 12.418 | 12.564 |
+
+D generated 3,908 tokens in **44 min 33 s**, saving 70.2 seconds against
+the control (**+2.63%** throughput) and 43.9 seconds against A/8 (**+1.64%**).
+All eight profiles used four readers on each drive on the same Ryzen 9
+7950X3D, 192 GiB DDR5 and RTX 4090. Speeds in tok/s exclude startup,
+prefill and quality checks. Each task ran once per profile. D finished
+only 5.8 seconds ahead of B across the three tasks, so their order may
+vary on repeat runs. All 24 outputs matched r25. Separate checks of D
+also matched all 4,431 FP32 logit rows.
+
+### Earlier r27.2 storage comparison
 
 The [completed r27.2 benchmark](docs/experiments/kimi-k31-coding-r27/r27.2-results.csv)
 compared 11 profiles on three coding tasks. Four readers per drive won at
@@ -44,14 +72,6 @@ with storage load. All 33 speed runs matched the r25 output hashes. The
 winner also matched all 4,431 FP32 logit rows in three separate checks.
 An earlier, separate MiniSQL base run diverged at output token 899. Its
 diagnostic rerun matched r25 in full. The underlying cause remains open.
-
-The r27.3 PowerShell launcher uses the winning profile with 28 CPU workers,
-four readers per volume, initial E/F/C/D weights of 1.2/1.2/1.1/0.5, adaptive
-prefetch at 8 rows, 8 candidates and queue limit 64, DSpark 0.90 / 7, MXFP4 A
-and dense INT4 up to 8 rows. Extract into a fresh directory. Run
-`RUN-R27-TESTS.cmd` to compare the control and MXFP4 A–G with identical I/O.
-Full-model speed for B–G still needs measurement. The runner writes its
-PowerShell recommendation after checking the finalist against r25.
 
 ### Earlier r26 coding comparison
 

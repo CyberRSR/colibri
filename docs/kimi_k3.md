@@ -287,9 +287,10 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 
 ## Environment variables
 
-The table gives the native engine defaults. The [K3.1 r25 Windows launcher](kimi_k31_4090.md#r25)
-sets `K3_DRAFT_P=0.90`, `K3_DRAFT_MAX=7`, `K3_IO_ADAPT=1` and `K3_RA_CACHE=1`
-by default for long code generation.
+The table gives the native engine defaults. The [K3.1 r27.4 Windows launcher](kimi_k31_4090.md)
+selects MXFP4 D, dense INT4 up to eight rows, four readers per drive and
+adaptive prefetch. It keeps `K3_DRAFT_P=0.90`, `K3_DRAFT_MAX=7`,
+`K3_IO_ADAPT=1` and `K3_RA_CACHE=1` for long code generation.
 
 | var | default | meaning |
 |---|---|---|
@@ -305,7 +306,9 @@ by default for long code generation.
 | `K3_DIRECT` | 1 | O_DIRECT expert reads (0 = buffered + WILLNEED) |
 | `K3_IDOT` | 1 | int8-activation expert matmuls (0 = exact-float kernel) |
 | `K3_MX_DECODE` | 1 | K3.1 CPU MXFP4 expert batches of up to eight rows on AVX2/FMA |
-| `K3_CPU_DECODE` | 1 | K3.1 CPU int4 matrices with groups of 64 for one to four rows, plus SIMD expert selection on AVX2/FMA |
+| `K3_MX_KERNEL` | A | K3.1 MXFP4 variant A–G for small batches on supported builds. D uses two independent groups of 32 weights with AVX-512. |
+| `K3_CPU_DECODE` | 1 | K3.1 CPU INT4 matrices with groups of 64, plus SIMD expert selection on AVX2/FMA |
+| `K3_I4_ROWS` | 4 | Maximum rows for the specialized K3.1 CPU INT4 path, either 4 or 8 |
 | `K3_SHARED_DECODE` | 0 | K3.1 with the exact K3 CUDA library and `K3_CUDA_DENSE=1`. Prioritize resident shared experts and overlap up to eight rows with CPU waves. See [measurements](kimi_k31_4090.md). |
 | `K3_PIPE` | 1 | expert reads on reader threads, beside the compute |
 | `K3_IO_PER_DRIVE` | 2; 3 with copies | readers per physical storage device (up to 8 devices; 3 when every expert file is whole on two drives, `K3_MIRROR`: a third reader slowed the cut layout's decode and sped up the copies') |

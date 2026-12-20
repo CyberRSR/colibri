@@ -464,7 +464,7 @@ def write_recommendation(folder, plan, rows, rejected, checks):
     flags = " ".join(f"-{k} {v}" for k, v in values.items())
     lines = [
         f"# Fastest eligible profile {winner} at {rate:.4f} tok/s. Output and FP32 hashes matched.",
-        "# From the extracted r27.3 directory, dot-source this file, then run",
+        "# From an extracted r27.3 or newer package, dot-source this file, then run",
         r"# & .\tools\start_kimi_k31_pro_4090.ps1 @KimiSettings -NoFill",
         "$KimiSettings = @{",
         *[f"    {k} = " + (f"'{v}'" if k == "MxKernel" else v) for k, v in values.items()],
@@ -474,7 +474,7 @@ def write_recommendation(folder, plan, rows, rejected, checks):
     result = (f"Fastest eligible profile {winner}   {rate:.4f} tok/s   {sum(r['tokens'] for r in sub)} tokens\n"
               "Separate FP32 and output verification passed for Python, TypeScript and MiniSQL.\n"
               f"Excluded profiles {', '.join(rejected) or 'none'}\n"
-              f"PowerShell from the r27.3 package\n& .\\tools\\start_kimi_k31_pro_4090.ps1 {flags} -NoFill\n")
+              f"PowerShell from r27.3 or newer\n& .\\tools\\start_kimi_k31_pro_4090.ps1 {flags} -NoFill\n")
     (folder / "recommendation.txt").write_text(result, encoding="utf-8")
     return result
 
