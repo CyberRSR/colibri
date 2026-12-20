@@ -40,6 +40,11 @@
  * K3_DRAFT_P=0.98       a draft is checked when its probability is at least this
  * K3_DRAFT_MAX=3        the most drafts a block carries (1..7); each is 0.43 GB of state beside the live one
  * K3_DRAFT_ADAPT=1      K3.1 adjusts block length after verification, within K3_DRAFT_MAX
+ * K3_DRAFT_COST=1       K3.1 prices each prefix using measured verify and rollback time
+ * K3_DRAFT_HEAD=1       use the DSpark confidence head with the cost policy
+ * K3_DRAFT_LOOKUP=1     also consider an exact continuation of this request's history
+ * K3_DRAFT_STATS=1      report decode costs by depth, including for fixed policy controls
+ * K3_DRAFT_RESTORE=1    retain up to 256 tap rows at each of two disk session boundaries
  * K3_DRAFT_MINCTX=256   the fewest context rows the ring must hold (fewer when the conversation is shorter)
  * K3_DRAFT_LOG=1        a line a block
  * K3_DRAFT_DUMP=prefix  (tests) the context rows as the device gets them (<prefix>.taps.f32) and every
@@ -52,6 +57,9 @@
 #define K3_DRAFT_H
 
 #define K3D_MAXN 7
+#define K31_KEEP 256
+#define K31_TAIL (K31_KEEP+K3D_MAXN)
+#include "k31_draft_cost.h"
 typedef struct {
     int blocks;                                  /* a step may carry drafts: the draft model's (on) or K3_DRAFT_ORACLE's */
     int on, loaded;                              /* the device holds the draft model; its weights are there, the head not yet */
@@ -71,6 +79,12 @@ typedef struct {
     float **win0, **raw;                         /* [layer]: its three windows before the block, the block's raw q, k, v */
     int max_n, minctx, log; float min_p;
     int adapt, depth, rejected, cooldown;
+    int cost, head, lookup, stats, sync_pos, sync_kept;
+    float *head_w, *head_rows, head_b;
+    float *tail, *prompt_rows;
+    int tail_lo, tail_hi, prompt_pos, restored;
+    uint64_t prompt_hash;
+    K31Cost timing;
     uint64_t grows, shrinks, skipped;
     /* a request's counts */
     uint64_t s_steps, s_blocks, s_drafts, s_kept, s_passes; double s_time;
@@ -92,7 +106,34 @@ static int k3d_max_env(void){
 static double k3d_plan_gb(const Cfg *c){
     if(!k3d_wanted()) return 0.0;
     int nk=0; for(int i=0;i<c->n_layers;i++) nk+=c->is_kda[i]!=0;
-    return ((double)k3d_max_env()*nk*c->kda_heads*c->kda_hd*c->kda_hd*4.0+0.6e9)/1e9;
+    double keep=g_k3d.tail?(double)(K31_KEEP+K31_TAIL)*g_k3d.T*g_k3d.D*sizeof(float):0;
+    return ((double)k3d_max_env()*nk*c->kda_heads*c->kda_hd*c->kda_hd*4.0+0.6e9+keep)/1e9;
+}
+
+/* Keep enough slack to discard a whole rejected block without losing any
+ * of the last K31_KEEP committed rows. Only the draft consumes these. */
+static void k31_tail_push(K3Draft *g,const float *rows,int pos,int count){
+    if(!g->tail) return;
+    if(pos!=g->tail_hi) g->tail_lo=pos;
+    const size_t width=(size_t)g->T*g->D;
+    for(int i=count>K31_TAIL?count-K31_TAIL:0;i<count;i++)
+        memcpy(g->tail+(pos+i)%K31_TAIL*width,rows+i*width,width*sizeof(float));
+    g->tail_hi=pos+count;
+    if(g->tail_lo<g->tail_hi-K31_TAIL) g->tail_lo=g->tail_hi-K31_TAIL;
+}
+static void k31_tail_cut(K3Draft *g,int pos,int valid){
+    if(!valid||pos<g->tail_lo||pos>g->tail_hi) g->tail_lo=pos;
+    g->tail_hi=pos;
+}
+static void k31_prompt_copy(K3Draft *g,int pos){
+    if(!g->tail) return;
+    g->prompt_pos=0;
+    const int first=pos>K31_KEEP?pos-K31_KEEP:0;
+    if(!g->on||g->tail_hi!=pos||g->tail_lo>first||g->ph_pos!=pos) return;
+    const size_t width=(size_t)g->T*g->D;
+    for(int i=first;i<pos;i++)
+        memcpy(g->prompt_rows+(i-first)*width,g->tail+i%K31_TAIL*width,width*sizeof(float));
+    g->prompt_pos=pos; g->prompt_hash=g->ph;
 }
 
 #ifdef COLI_K3_CUDA
@@ -216,6 +257,15 @@ static void k3d_load(Model *m){
     }
     K3D_MAT(K3CU_DM_W2,0,"markov_head.markov_w2.weight",dc.V,dc.R);
     K3D_MAT(-1,0,"markov_head.markov_w1.weight",dc.V,dc.R);
+    if(ok&&c->index_hd&&getenv("K3_DRAFT_HEAD")&&atoi(getenv("K3_DRAFT_HEAD"))){
+        float *bias=k3d_vec(S,"confidence_head.proj.bias",1);
+        float *weights=k3d_vec(S,"confidence_head.proj.weight",D+dc.R);
+        if(bias&&weights){
+            g->head_w=weights; g->head_b=*bias;
+            g->head_rows=falloc((int64_t)D*dc.block);
+        } else free(weights);
+        free(bias);
+    }
     #undef K3D_MAT
     #undef K3D_VEC
     st_destroy(S); free(S);
@@ -268,6 +318,9 @@ static void k3d_sync(const int *ids, int n){
     for(int i=0;i<n;i++) h=k3d_hmix(h,ids[i]);
     if(n>0&&g->hi>=n&&n-1>=g->lo&&g->hash[(n-1)%g->ring]==h) g->hi=n;
     else g->lo=g->hi=n;
+    g->sync_pos=n; g->sync_kept=n-g->lo;
+    g->prompt_pos=g->restored=0;
+    k31_tail_cut(g,n,g->sync_kept>0);
     g->ph=h; g->ph_pos=n;
 }
 /* A step of C rows at pos0 begins: which of its rows are tapped (the last win - 1: a later
@@ -319,13 +372,14 @@ static void k3d_step_end(Model *m, const int *ids, int pos0, int C, int complete
         fwrite(g->taps,sizeof(float),(size_t)(C-r0)*g->T*g->D,g->dump_taps); fflush(g->dump_taps);
     }
     if(!k3cu_draft_rows(g->taps,C-r0,pos0+r0)){ k3d_off("the device refused the context rows"); return; }
+    k31_tail_push(g,g->taps,pos0+r0,C-r0);
     g->s_time+=now_s()-t0;
     if(g->tap_cap>(int64_t)64*g->T*g->D){ free(g->taps); g->taps=NULL; g->tap_cap=0; }   /* a prompt step's: back to the OS */
 }
 /* The ring after a block that ended early: the rows up to position hi (exclusive) stand. */
 static void k3d_ring_cut(int hi){
     K3Draft *g=&g_k3d;
-    if(g->on&&g->hi>hi){ g->hi=hi; g->ph=g->hash[(hi-1)%g->ring]; g->ph_pos=hi; }
+    if(g->on&&g->hi>hi){ g->hi=hi; g->ph=g->hash[(hi-1)%g->ring]; g->ph_pos=hi; k31_tail_cut(g,hi,1); }
 }
 /* The draft model's guesses after the token tk at position pos: at most `most`, the leading ones
  * whose probability is K3_DRAFT_P or more. */
@@ -333,11 +387,15 @@ static int k3d_model_propose(Model *m, int tk, int pos, int most, int *d){
     K3Draft *g=&g_k3d;
     if(!g->on||tk<0||g->hi!=pos||g->ph_pos!=pos) return 0;
     const int have=pos-g->lo, need=pos<g->minctx?pos:g->minctx;
-    if(have<need||have<1) return 0;
+    if(have<need||have<1){ g->timing.cold++; return 0; }
     const double t0=now_s();
     if(most>g->B) most=g->B;
     k3_embed(m,&tk,pos,1,g->e0);
     if(!k3cu_draft_block(pos,g->lo,g->e0)){ k3d_off("the device refused a draft's pass"); return 0; }
+    if(g->head&&!k3cu_draft_hidden(g->head_rows,most,g->D)){
+        fprintf(stderr,"[K31-COST] confidence unavailable, using token probability\n");
+        g->head=0;
+    }
     int n=0, prev=tk, open=1;
     if(g->dump_ev) fprintf(g->dump_ev,"D %d %d %d",pos,tk,g->lo);
     for(int i=0;i<(g->dump_ev?g->B:most);i++){   /* K3_DRAFT_DUMP: every pick of the pass, the gate as without it */
@@ -347,7 +405,20 @@ static int k3d_model_propose(Model *m, int tk, int pos, int most, int *d){
         if(!k3cu_draft_pick(i,g->me,&id,&p)){ k3d_off("the device refused a draft's pick"); return 0; }
         if(g->dump_ev) fprintf(g->dump_ev," %d %.9g",id,(double)p);
         if(id<0||id>=g->V) break;
-        if(!(p>=g->min_p)||i>=most) open=0;
+        if(i<most&&g->stats){
+            K31Cost *a=&g->timing;
+            a->p[i]=p; a->conf[i]=-1;
+            if(g->head){
+                /* dspark2_eval.py: sigmoid(proj([RMSNorm(h), Markov(prev)])). */
+                const float *row=g->head_rows+(int64_t)i*g->D;
+                double z=g->head_b;
+                for(int r=0;r<g->D;r++) z+=row[r]*g->head_w[r];
+                for(int r=0;r<g->R;r++) z+=g->me[r]*g->head_w[g->D+r];
+                a->conf[i]=(float)(1.0/(1.0+exp(-z)));
+            }
+            a->estimate[i]=g->head?a->conf[i]:p;
+        }
+        if(i>=most||!((g->head?g->timing.estimate[i]:p)>=g->min_p)) open=0;
         if(open) d[n++]=id;
         else if(!g->dump_ev) break;
         prev=id;
@@ -400,6 +471,22 @@ static void k3d_ready(Model *m){
     g->max_n=k3d_max_env();
     if(g->on&&g->max_n>g->B) g->max_n=g->B;
     g->adapt=c->index_hd&&getenv("K3_DRAFT_ADAPT")&&atoi(getenv("K3_DRAFT_ADAPT"));
+    g->cost=c->index_hd&&getenv("K3_DRAFT_COST")&&atoi(getenv("K3_DRAFT_COST"));
+    g->lookup=g->cost&&getenv("K3_DRAFT_LOOKUP")&&atoi(getenv("K3_DRAFT_LOOKUP"));
+    g->head=g->cost&&g->head_w&&g->head_rows&&getenv("K3_DRAFT_HEAD")&&atoi(getenv("K3_DRAFT_HEAD"));
+    if(c->index_hd&&g->on&&getenv("K3_DRAFT_RESTORE")&&atoi(getenv("K3_DRAFT_RESTORE"))&&
+       getenv("K3_SESSION_DIR")&&*getenv("K3_SESSION_DIR")&&g->minctx<=K31_KEEP&&g->win>K31_KEEP){
+        const size_t width=(size_t)g->T*g->D;
+        g->tail=malloc(K31_TAIL*width*sizeof(float));
+        g->prompt_rows=malloc(K31_KEEP*width*sizeof(float));
+        if(!g->tail||!g->prompt_rows){
+            free(g->tail); free(g->prompt_rows); g->tail=g->prompt_rows=NULL;
+            fprintf(stderr,"[K31-RESTORE] insufficient memory, using cold context\n");
+        }
+    }
+    g->stats=g->cost||g->tail||(c->index_hd&&getenv("K3_DRAFT_STATS")&&atoi(getenv("K3_DRAFT_STATS")));
+    if(g->cost) g->adapt=0;
+    if(g->stats) m->pf_stats=1;
     g->depth=g->adapt&&g->max_n>3?3:g->max_n;
     g->log=getenv("K3_DRAFT_LOG")?atoi(getenv("K3_DRAFT_LOG")):0;
     const size_t ks=(size_t)c->kda_heads*c->kda_hd*c->kda_hd;
@@ -449,10 +536,11 @@ static void k31_draft_feedback(K3Draft *g,int n,int accepted){
     if(g->depth<old) g->shrinks++;
 }
 /* The block ends on its row j: the state after that row is the live one, the rows past it gone. */
-static void k3d_settle(Model *m){
+static void k3d_settle(Model *m,int mismatch){
     K3Draft *g=&g_k3d; Cfg *c=&m->c;
     if(!g->n) return;
     const int j=g->j, n=g->n;
+    const double start=g->stats&&j<n?now_s():0;
     const size_t P=(size_t)c->kda_proj, K=(size_t)c->conv_k;
     for(int li=0;li<c->n_layers;li++) if(m->L[li].kda){
         if(j>=1){ float *t=m->kstate[li]; m->kstate[li]=g->chain[j-1][li]; g->chain[j-1][li]=t; }
@@ -473,6 +561,7 @@ static void k3d_settle(Model *m){
         if(m->kvp.len==g->pos0+n+1) m->kvp.len=g->pos0+j+1;   /* the record of the tokens fed: the rows kept */
         k3d_ring_cut(g->pos0+j+1);
     }
+    if(g->stats) k31_cost_result(&g->timing,n,j,mismatch,j<n?now_s()-start:0);
     if(g->log) fprintf(stderr,"[K3-DRAFT] at %d: %d of %d drafts stood\n",g->pos0,j,n);
     g->n=0; g->j=0;
 }
@@ -483,7 +572,10 @@ static int k3d_propose(Model *m, int tk, int pos, int most, int *d){
     if(most<1) return 0;
     if(g->orc){
         int n=0;
-        while(n<most&&pos+1+n<g->orc_n&&g->orc[pos+1+n]>=0){ d[n]=g->orc[pos+1+n]; n++; }
+        while(n<most&&pos+1+n<g->orc_n&&g->orc[pos+1+n]>=0){
+            d[n]=g->orc[pos+1+n];
+            g->timing.estimate[n]=1; g->timing.conf[n]=-1; n++;
+        }
         return n;
     }
     return k3d_model_propose(m,tk,pos,most,d);
@@ -494,6 +586,72 @@ static float *k3d_row_logits(Model *m, int row){
     w_matmul(lo,g_k3d.mix+(int64_t)row*m->c.hidden,&m->lm_head,1);
     m->t_head+=now_s()-t0;
     if(g_lfp) fwrite(lo,sizeof(float),(size_t)m->c.vocab,g_lfp);
+    return lo;
+}
+/* DSpark has already paid for its pass. An exact history match competes
+ * only when DSpark has a short prefix. Never use a different conversation,
+ * image placeholders, uncommitted rows or a tail past the generation cap. */
+static int k31_choose(Model *m,int tk,int pos,int room,int *d,int n,double start){
+    K3Draft *g=&g_k3d;
+    K31Cost *a=&g->timing;
+    int most=room<g->max_n?room:g->max_n;
+    double rate;
+    int best=k31_best(a,SPEC_SRC_MTP,a->estimate,n,now_s()-start,&rate);
+    if(g->lookup&&best<most&&best<=2&&!g_k3_img_n&&m->kvp.len==pos&&!m->kvp.tainted&&m->kvp.fed){
+        int copy[K3D_MAXN];
+        const double t=now_s();
+        int found=k31_lookup(m->kvp.fed,pos,tk,most,copy);
+        a->lookups++; a->lookup_time+=now_s()-t;
+        for(int i=0;i<found;i++) if(copy[i]<0||copy[i]>=m->c.vocab){ found=i; break; }
+        if(found>best&&!memcmp(d,copy,(size_t)best*sizeof(int))){
+            a->matches++;
+            /* A history extension has its own acceptance statistics. */
+            float p[K3D_MAXN];
+            int same=1;
+            for(int i=0;i<found;i++){
+                same=same&&i<n&&d[i]==copy[i];
+                p[i]=same?a->estimate[i]:0.82f;
+            }
+            double alt;
+            int k=k31_best(a,SPEC_SRC_LOOKUP,p,found,now_s()-start,&alt);
+            if(k>best&&alt>rate){
+                memcpy(d,copy,(size_t)k*sizeof(int));
+                memcpy(a->estimate,p,(size_t)k*sizeof(float));
+                a->src=SPEC_SRC_LOOKUP; a->chosen++;
+                return k;
+            }
+        }
+    }
+    /* Refresh rarely used depths, without crossing the configured floor. */
+    if(best<n&&++a->gate.picks[SPEC_SRC_MTP]%SPEC_PROBE==0){ best++; a->probes++; }
+    else if(best&&a->gate.since_plain>=SPEC_REFRESH){ best=0; a->probes++; }
+    return best;
+}
+
+static double k31_read_bytes(void){
+    double total=0;
+    if(g_io.nth){
+        pthread_mutex_lock(&g_io.mx);
+        for(int d=0;d<g_io.ndrive;d++) total+=g_io.rbytes[d];
+        pthread_mutex_unlock(&g_io.mx);
+    }
+    return total;
+}
+
+static float *k31_verify(Model *m,const int *ids,int pos,int n,double start){
+    K3Draft *g=&g_k3d;
+    if(!g->stats) return step_chunk(m,ids,pos,n+1);
+    K31Cost *a=&g->timing;
+    K31Depth *b=&a->depth[n];
+    K31PrefetchStats *pf=&m->pf_stats_total;
+    const uint64_t unique=m->hits+m->miss, queued=pf->queue_sum, samples=pf->queue_samples;
+    const double read=k31_read_bytes(), wait=m->t_eload, t=now_s();
+    float *lo=step_chunk(m,ids,pos,n+1);
+    double elapsed=now_s()-t;
+    spec_gate_forward(&a->gate,n+1,elapsed);
+    b->steps++; b->context+=pos; b->propose+=t-start; b->verify+=elapsed;
+    b->experts+=m->hits+m->miss-unique; b->read+=k31_read_bytes()-read;
+    b->wait+=m->t_eload-wait; b->queue+=pf->queue_sum-queued; b->samples+=pf->queue_samples-samples;
     return lo;
 }
 /* One decode step: the token tk goes in at position pos and the logits after it come back. `room`:
@@ -508,33 +666,40 @@ static float *k3d_step(Model *m, int tk, int pos, int room){
 #ifdef COLI_VULKAN
     if(g_k3c_on) plain=1;
 #endif
-    if(plain){ k3d_settle(m); return step_chunk(m,&tk,pos,1); }
+    if(plain){ k3d_settle(m,0); return step_chunk(m,&tk,pos,1); }
     if(g->n>g->j&&pos==g->pos0+g->j+1&&tk==g->ids[g->j+1]){   /* the draft stood: its row is computed */
         g->s_at_ok[g->j]++;
         g->j++; g->s_kept++;
-        return k3d_row_logits(m,g->j);
+        double before=m->t_head;
+        float *lo=k3d_row_logits(m,g->j);
+        if(g->stats) spec_ema(&g->timing.head,&g->timing.head_w,m->t_head-before,SPEC_T_W);
+        return lo;
     }
     k31_draft_feedback(g,g->n,g->j);
-    k3d_settle(m);
+    k3d_settle(m,1);
+    const double start=g->stats?now_s():0;
+    g->timing.src=SPEC_SRC_MTP;
     int d[K3D_MAXN];
     int n=0;
     if(g->adapt&&g->cooldown&&room>0){ g->cooldown--; g->skipped++; }
     else n=k3d_propose(m,tk,pos,g->adapt&&room>g->depth?g->depth:room,d);
+    if(g->cost&&g->blocks&&room>0) n=k31_choose(m,tk,pos,room,d,n,start);
     g->s_steps++;
-    if(n<1) return step_chunk(m,&tk,pos,1);
+    if(n<1) return k31_verify(m,&tk,pos,0,start);
     g->ids[0]=tk; memcpy(g->ids+1,d,(size_t)n*sizeof(int));
     g->n=n; g->j=0; g->pos0=pos;
     g->s_blocks++; g->s_drafts+=(uint64_t)n;
     for(int i=0;i<n;i++) g->s_at[i]++;
     g_k3d_blk=n+1; g_k3d_mix=g->mix;
     for(int t=0;t<n;t++) g_k3d_chain[t]=g->chain[t];
-    float *lo=step_chunk(m,g->ids,pos,n+1);
+    float *lo=k31_verify(m,g->ids,pos,n,start);
     g_k3d_blk=0;
     if(lo&&g_lfp) fwrite(lo,sizeof(float),(size_t)m->c.vocab,g_lfp);   /* K3_LOGITS: a row's when it is taken, as the plain loop's */
     return lo;
 }
 static void k3d_stats_reset(void){
     K3Draft *g=&g_k3d;
+    if(g->stats) k31_cost_init(&g->timing);
     g->depth=g->adapt&&g->max_n>3?3:g->max_n;
     g->rejected=g->cooldown=0;
     g->grows=g->shrinks=g->skipped=0;
@@ -544,6 +709,26 @@ static void k3d_stats_reset(void){
 static void k3d_report(const char *scope, int tokens){
     K3Draft *g=&g_k3d;
     if(!g->blocks||!g->s_steps) return;
+    if(g->stats){
+        const K31Cost *a=&g->timing;
+        fprintf(stderr,"[K31-COST] cost=%d head=%d lookup=%d adapt=%d probes=%d searches=%d matches=%d selected=%d "
+                "lookup_ms=%.4f scored=%d p_brier=%.6f head_brier=%.6f sync_pos=%d sync_kept=%d cold=%d restore=%d restored=%d\n",
+                g->cost,g->head,g->lookup,g->adapt,a->probes,a->lookups,a->matches,a->chosen,
+                1000*a->lookup_time,a->scored,a->scored?a->brier_p/a->scored:0,a->scored?a->brier_h/a->scored:0,
+                g->sync_pos,g->sync_kept,a->cold,g->tail!=NULL,g->restored);
+        for(int k=0;k<=g->max_n;k++){
+            const K31Depth *b=&a->depth[k];
+            fprintf(stderr,"[K31-DEPTH] k=%d steps=%llu kept=%llu rejected=%llu propose_s=%.6f verify_s=%.6f "
+                    "rollback_s=%.6f experts=%llu read_gb=%.6f wait_s=%.6f queue=%.3f context=%.1f\n",
+                    k,b->steps,b->kept,b->rejected,b->propose,b->verify,b->rollback,b->experts,b->read/1e9,b->wait,
+                    b->samples?(double)b->queue/b->samples:0,b->steps?(double)b->context/b->steps:0);
+        }
+        for(int s=0;s<SPEC_NSRC;s++){
+            fprintf(stderr,"[K31-JUDGED] source=%s",s==SPEC_SRC_MTP?"dspark":"lookup");
+            for(int j=0;j<g->max_n;j++) fprintf(stderr," %llu/%llu",a->gate.hit[s][j],a->gate.prop[s][j]);
+            fputc('\n',stderr);
+        }
+    }
     if(g->adapt) fprintf(stderr,"[K31-DRAFT] depth %d of %d, %llu increases, %llu reductions, %llu skipped passes\n",
         g->depth,g->max_n,(unsigned long long)g->grows,(unsigned long long)g->shrinks,(unsigned long long)g->skipped);
     char by[160]; int o=0; by[0]=0;

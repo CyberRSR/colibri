@@ -20,6 +20,12 @@
 · [Setup and tuning](docs/kimi_k31_4090.md)
 · [r26.3 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r26.3)
 
+**[r28 test build](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r28)**
+compares six DSpark policies with the r27.4 coding settings. Extract it into
+a separate directory and run `RUN-R28-TESTS.cmd`. The [test guide](docs/experiments/kimi-k31-coding-r28/README.md)
+explains the per-depth results, FP32 verification and optional session recovery test.
+The full speed comparison is pending.
+
 ### Latest Kimi K3.1 speed results
 
 **r27.4 selects MXFP4 D and dense INT4 up to 8 rows.** Start with

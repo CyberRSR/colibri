@@ -4,6 +4,53 @@
 #include "../kimi_k3.c"
 #undef main
 
+static int check_draft_cost(void){
+    K31Cost a;
+    k31_cost_init(&a);
+    float p[7]={1,1,1,1,1,1,1};
+    double rate;
+    for(int k=0;k<8;k++) spec_gate_forward(&a.gate,k+1,1+.5*k);
+    if(k31_best(&a,0,p,7,.01,&rate)!=7) return 1;
+    p[2]=0;
+    if(k31_best(&a,0,p,7,.01,&rate)!=2) return 2;
+    p[0]=0;
+    if(k31_best(&a,0,p,7,.01,&rate)!=0) return 3;
+    p[0]=.8f;
+    if(k31_best(&a,0,p,1,.01,&rate)!=1) return 4;
+    a.back=5;
+    if(k31_best(&a,0,p,1,.01,&rate)!=0) return 5;
+    k31_cost_result(&a,7,2,1,.02);
+    k31_cost_result(&a,7,2,0,.03);
+    if(a.gate.hit[0][1]!=2||a.gate.prop[0][2]!=1||a.gate.prop[0][3]!=0) return 6;
+
+    static Model m;
+    int ids[]={1,2,3,4,5,6,7,8,1,2,3,4}, d[7]={0};
+    m.kvp.fed=ids; m.kvp.len=12; m.c.vocab=20;
+    g_k3d.max_n=7; g_k3d.lookup=1;
+    k31_cost_init(&g_k3d.timing);
+    int n=k31_choose(&m,5,12,2,d,0,now_s());
+    if(n<1||n>2||d[0]!=6||g_k3d.timing.src!=SPEC_SRC_LOOKUP) return 7;
+    m.kvp.tainted=1;
+    if(k31_choose(&m,5,12,2,d,0,now_s())) return 8;
+    m.kvp.tainted=0; ids[5]=-1;
+    if(k31_choose(&m,5,12,2,d,0,now_s())) return 9;
+    ids[5]=6; m.kvp.len=11;
+    if(k31_choose(&m,5,12,2,d,0,now_s())) return 10;
+    float taps[310], tail[K31_TAIL], prompt[K31_KEEP];
+    for(int i=0;i<310;i++) taps[i]=(float)i;
+    g_k3d.on=g_k3d.T=g_k3d.D=1; g_k3d.tail=tail; g_k3d.prompt_rows=prompt;
+    k31_tail_push(&g_k3d,taps,0,303);
+    k31_tail_push(&g_k3d,taps+303,303,7);
+    k31_tail_cut(&g_k3d,303,1); g_k3d.ph_pos=303;
+    k31_prompt_copy(&g_k3d,303);
+    if(g_k3d.prompt_pos!=303||memcmp(prompt,taps+303-K31_KEEP,sizeof prompt)) return 11;
+    k31_tail_cut(&g_k3d,303,0);
+    k31_prompt_copy(&g_k3d,303);
+    if(g_k3d.prompt_pos!=0) return 12;
+    memset(&g_k3d,0,sizeof g_k3d);
+    return 0;
+}
+
 #if defined(__AVX2__) && defined(__FMA__)
 static uint32_t seed=37;
 static uint32_t next_bits(void){
@@ -211,6 +258,8 @@ static int check(int lt, int mi, int ne, int rows, int bench){
 #endif
 
 int main(int argc,char **argv){
+    int code=check_draft_cost();
+    if(code){ fprintf(stderr,"K3.1 draft cost failure %d\n",code); return 1; }
 #if defined(__AVX2__) && defined(__FMA__)
     int bad=check(96,160,8,0,0)+check(32,32,1,1,0)+check(3584,3072,1,3,0);
     if(check_best()||check_router()){ fprintf(stderr,"K3.1 router mismatch\n"); bad++; }

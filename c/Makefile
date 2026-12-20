@@ -2043,7 +2043,7 @@ endif
 endif
 backend_cuda_k3_loader.o: backend_cuda_k3_loader.c backend_cuda_k3.h .build-config
 	$(CC) $(CFLAGS) -c $< -o $@
-kimi_k3$(EXE): kimi_k3.c backend_cuda_k3.h $(CUDA_OBJ) $(K3_CUDA_OBJ) $(MIMO_OMP_OBJ) $(VK_OBJ) $(VK_SPV) $(METAL_OBJ) .build-config
+kimi_k3$(EXE): kimi_k3.c k3_draft.h k31_draft_cost.h k3_sessions.h k31_draft_session.h spec_draft.h k31_decode.h k31_zen4.h backend_cuda_k3.h $(CUDA_OBJ) $(K3_CUDA_OBJ) $(MIMO_OMP_OBJ) $(VK_OBJ) $(VK_SPV) $(METAL_OBJ) .build-config
 	$(CC) $(CFLAGS) $(K3_CUDA_FLAGS) kimi_k3.c $(CUDA_OBJ) $(K3_CUDA_OBJ) $(MIMO_OMP_OBJ) $(VK_OBJ) $(METAL_OBJ) -o kimi_k3$(EXE) $(LDFLAGS) $(MIMO_OMP_LDFLAGS)
 # k3_exact_tables.h: the floats whose exp_f or tanhf k3_exact.h's double arithmetic leaves
 # undecided, with MinGW's bits, every other float checked (MinGW only; about 7 s)

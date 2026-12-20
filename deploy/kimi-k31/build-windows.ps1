@@ -118,6 +118,8 @@ try {
                 & $python tests/test_kimi_k3_tiny.py --binary ./kimi_k3.exe --fixture ./kimi_k3_tiny }
             Run 'the tiny K3.1 model against the numpy DSA reference' {
                 & $python tests/test_kimi_k31_dsa.py --binary ./kimi_k3.exe --fixture ./kimi_k31_tiny --k3-fixture ./kimi_k3_tiny }
+            Run 'DSpark verification and rollback, including K3.1 cost policies' {
+                & $python tests/kimi_k3_draft_harness.py --binary ./kimi_k3.exe --fixture ./kimi_k31_tiny }
             Run 'the expert cache lending its slots (the caches grown, a large step): the same logits' {
                 & $python tests/kimi_k3_lend_harness.py --binary ./kimi_k3.exe --fixture ./kimi_k31_tiny }
             Run 'the dense cache written, read, stale and damaged: the same logits' {

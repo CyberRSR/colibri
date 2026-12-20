@@ -38,7 +38,9 @@ function python {
       [string]$env:K3_PREFETCH_ROWS, [string]$env:K3_PREFETCH_TOP, [string]$env:K3_PREFETCH_LIMIT,
       [string]$env:K3_PREFETCH_ADAPT, [string]$env:K3_PREFETCH_STATS,
       $env:K3_MX_KERNEL, $env:K3_I4_ROWS, $env:K3_IO_PER_DRIVE,
-      $env:OMP_NUM_THREADS, $env:K3_MIRROR_SPLITS, $env:K3_PREFETCH) |
+      $env:OMP_NUM_THREADS, $env:K3_MIRROR_SPLITS, $env:K3_PREFETCH,
+      $env:K3_DRAFT_COST, $env:K3_DRAFT_HEAD, $env:K3_DRAFT_LOOKUP, $env:K3_DRAFT_STATS,
+      $env:K3_DRAFT_RESTORE) |
         ConvertTo-Json -Compress
     $global:LASTEXITCODE = 0
 }
@@ -52,7 +54,13 @@ function python {
     def test_coding_defaults(self):
         self.assertEqual(self.launch(), ["0.9", "7", "1", "1", True, False, False,
                                          "8", "", "64", "1", "1", "D", "8", "4",
-                                         "28", "1.2;1.2;1.1;0.5", "1"])
+                                         "28", "1.2;1.2;1.1;0.5", "1", "0", "0", "0", "0", "0"])
+
+    def test_r28(self):
+        opts = "-DraftCost 1 -DraftHead 1 -DraftLookup 1 -DraftStats 1 -DraftRestore 1 -DraftP 0.70"
+        result = self.launch(opts)
+        self.assertEqual(result[-5:], ["1"]*5)
+        self.assertEqual(result[0], "0.7")
 
     def test_r27(self):
         self.assertEqual(self.launch("-MxKernel f -I4Rows 4 -IoPerDrive 3")[12:15], ["F", "4", "3"])

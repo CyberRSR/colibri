@@ -44,6 +44,7 @@ static size_t (*p_draft_bytes)(void);
 static int (*p_draft_rows)(const float *, int, int);
 static int (*p_draft_block)(int, int, const float *);
 static int (*p_draft_pick)(int, const float *, int *, float *);
+static int (*p_draft_hidden)(float *, int, int);
 static void (*p_draft_free)(void);
 static int (*p_host_register)(void *, size_t);   /* optional: registered rows beside the kernels */
 static void (*p_host_unregister)(void *);
@@ -98,6 +99,8 @@ int k3cu_init(int device) {
             memcpy(&p_draft_bytes, &fn[4], sizeof fn[0]); memcpy(&p_draft_rows, &fn[5], sizeof fn[0]);
             memcpy(&p_draft_block, &fn[6], sizeof fn[0]); memcpy(&p_draft_pick, &fn[7], sizeof fn[0]);
             memcpy(&p_draft_free, &fn[8], sizeof fn[0]);
+            FARPROC opt = GetProcAddress(h, "k3cu_draft_hidden");
+            if (opt) memcpy(&p_draft_hidden, &opt, sizeof opt);
         }
     }
     { FARPROC fn = GetProcAddress(h, "k3cu_host_register"), fu = GetProcAddress(h, "k3cu_host_unregister");
@@ -174,5 +177,8 @@ int k3cu_draft_rows(const float *taps, int n, int pos0) { return module && p_dra
 int k3cu_draft_block(int a, int lo, const float *first) { return module && p_draft_block ? p_draft_block(a, lo, first) : 0; }
 int k3cu_draft_pick(int slot, const float *me, int *id, float *prob) { return module && p_draft_pick ? p_draft_pick(slot, me, id, prob) : 0; }
 void k3cu_draft_free(void) { if (module && p_draft_free) p_draft_free(); }
+int k3cu_draft_hidden(float *rows, int count, int width) {
+    return module && p_draft_hidden ? p_draft_hidden(rows, count, width) : 0;
+}
 void k3cu_report(void) { if (module) p_report(); }
 void k3cu_shutdown(void) { if (module) p_shutdown(); }

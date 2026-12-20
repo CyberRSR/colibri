@@ -202,6 +202,8 @@ K3CU_API size_t k3cu_draft_bytes(void);
 K3CU_API int k3cu_draft_rows(const float *taps, int n, int pos0);
 K3CU_API int k3cu_draft_block(int a, int lo, const float *first);
 K3CU_API int k3cu_draft_pick(int slot, const float *me, int *id, float *prob);
+/* Optional. Normalized rows of the last DSpark block for its confidence head. */
+K3CU_API int k3cu_draft_hidden(float *rows, int count, int width);
 K3CU_API void k3cu_draft_free(void);
 K3CU_API void k3cu_report(void);
 K3CU_API void k3cu_shutdown(void);

@@ -37,8 +37,9 @@ ENV = {"COLI_TEMP": "0", "AUTOPIN": "0", "USAGE_SAVE": "0", "K3_MAXT": "4096", "
 
 def go(binary, fixture, ids, ngen, extra, guesses=None):
     env = dict(os.environ, **ENV)
-    env.pop("K3_DRAFT", None)
-    env.pop("K3_DRAFT_ADAPT", None)
+    for k in list(env):
+        if k.startswith("K3_DRAFT"):
+            del env[k]
     env.update(extra)
     made = []
     with tempfile.NamedTemporaryFile(suffix=".f32", delete=False) as tmp:
@@ -167,6 +168,21 @@ def check(binary, fixture, vocab):
         same("adaptive cap", capped, ref)
         if max(n for _, n in ends(capped[2])) != 2:
             raise AssertionError("adaptive mode did not respect maximum depth")
+
+        for label, guesses, target, temp in (("right", right, ref, {}), ("wrong", wrong, ref, {}),
+                                              ("sampled", sguess, sref, hot), ("short", right, sh, {})):
+            got = go(binary, fixture, ids, 5 if label == "short" else ngen,
+                     dict(opts, **temp, K3_DRAFT_COST="1", K3_DRAFT_LOOKUP="1"), guesses)
+            same(f"cost {label}", got, target)
+            _, steps, kept, drafts = counts(got[2])
+            depth = re.findall(r"\[K31-DEPTH\] k=(\d+) steps=(\d+) kept=(\d+)", got[2])
+            if (len(depth) != 8 or sum(int(s) for _, s, _ in depth) != steps
+                    or sum(int(k)*int(s) for k, s, _ in depth) != drafts
+                    or sum(int(j) for _, _, j in depth) != kept
+                    or "cost=1 head=0 lookup=1 adapt=0" not in got[2]):
+                raise AssertionError(got[2][-2500:])
+            print(f"ok cost {label}: {kept}/{drafts} in {steps} steps, identical tokens and logits")
+
 
 
 def main():

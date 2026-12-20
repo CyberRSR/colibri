@@ -128,6 +128,8 @@ static void k3_sess_unlink(uint64_t id){
     k3_sess_path(p,sizeof p,id,"k3s"); remove(p);
     k3_sess_path(p,sizeof p,id,"k3s.tmp"); remove(p);
     k3_sess_path(p,sizeof p,id,"k3r"); remove(p);
+    k3_sess_path(p,sizeof p,id,"k3d"); remove(p);
+    k3_sess_path(p,sizeof p,id,"k3d.tmp"); remove(p);
 }
 static int64_t k3_sess_fsize(const char *path){
     int fd=open(path,COMPAT_O_RDONLY);
@@ -243,6 +245,7 @@ static int k3_state_io(FILE *f,Model *m,float **ks,float **cq,float **ck,float *
     return ok;
 }
 
+#include "k31_draft_session.h"
 /* ---- the table ---- */
 static void k3_sess_free_ram(Model *m,K3Sess *s){
     if(!s->ram) return;
@@ -340,6 +343,9 @@ static int k3_sess_adopt(Model *m,uint64_t id){
     if(si<0){ free(fed); return 0; }
     K3Sess *s=&g_k3_sess[si];
     s->on=1; s->ram=0; s->id=id; s->saved=h.len; s->dbytes=(double)msize+(double)rsize;
+    char side[1024]; k3_sess_path(side,sizeof side,id,"k3d");
+    int64_t extra=k3_sess_fsize(side);
+    if(extra>0) s->dbytes+=(double)extra;
     s->fed=fed; s->len=h.len; s->ppos=h.ppos; s->plog=h.ppos>0&&h.plog; s->used=h.stamp;
     return 1;
 }
@@ -351,7 +357,8 @@ static void k3_sess_scan(Model *m){
     uint64_t *ids=NULL; int n=0,cap=0; struct dirent *e;
     while((e=readdir(d))){
         char *endp=NULL; const unsigned long long id=strtoull(e->d_name,&endp,10);
-        if(endp!=e->d_name+8||!id||(strcmp(endp,".k3s")&&strcmp(endp,".k3r")&&strcmp(endp,".k3s.tmp"))) continue;
+        if(endp!=e->d_name+8||!id||(strcmp(endp,".k3s")&&strcmp(endp,".k3r")&&strcmp(endp,".k3s.tmp")&&
+                                   strcmp(endp,".k3d")&&strcmp(endp,".k3d.tmp"))) continue;
         int seen=0;
         for(int i=0;i<n;i++) if(ids[i]==id) seen=1;
         if(seen) continue;
@@ -520,6 +527,8 @@ static int k3_live_save(Model *m,const char *why){
     const double wrote=(double)(len-from)*(double)rb+head;
     g_k3_live_saved=len; g_k3_live_dirty=0;
     g_k3_live_dbytes=(double)len*(double)rb+head;
+    char side[1024]; k3_sess_path(side,sizeof side,g_k3_live_id,"k3d"); remove(side);
+    g_k3_live_dbytes+=k31_taps_save(m,g_k3_sess_disk-g_k3_live_dbytes);
     fprintf(stderr,"[K3-SESS] the %d-token conversation written to its file (%s): %.2f GB in %.1fs, its rows from "
             "position %d, the state at its end%s\n",len,why,wrote/1e9,now_s()-t0,from,
             ph?" and the photo of its last prompt's end":"");

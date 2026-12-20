@@ -134,6 +134,12 @@ param(
     [ValidateRange(0,1)][int]$SharedDecode,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
     [ValidateRange(0,1)][int]$DraftAdapt,
+    # r28 experiments. The verified r27.4 fixed policy remains the default.
+    [ValidateRange(0,1)][int]$DraftCost = 0,
+    [ValidateRange(0,1)][int]$DraftHead = 0,
+    [ValidateRange(0,1)][int]$DraftLookup = 0,
+    [ValidateRange(0,1)][int]$DraftStats = 0,
+    [ValidateRange(0,1)][int]$DraftRestore = 0,
     # Tune mirror shares from actual read times and cap queued speculative reads.
     [ValidateRange(0,1)][int]$IoAdapt = 1,
     # D/8 won the r27.3 coding comparison with four readers and passed all three FP32 checks.
@@ -215,6 +221,13 @@ $env:K3_DRAFT = $draftDir
 $env:K3_DRAFT_P = $DraftP.ToString([Globalization.CultureInfo]::InvariantCulture)
 $env:K3_DRAFT_MAX = [string]$DraftMax
 if ($PSBoundParameters.ContainsKey('DraftAdapt')) { $env:K3_DRAFT_ADAPT = [string]$DraftAdapt }
+if (($DraftHead -or $DraftLookup) -and !$DraftCost) { throw 'Use -DraftCost 1 with -DraftHead or -DraftLookup' }
+if ($DraftCost) { $env:K3_DRAFT_ADAPT = '0' }
+$env:K3_DRAFT_COST = [string]$DraftCost
+$env:K3_DRAFT_HEAD = [string]$DraftHead
+$env:K3_DRAFT_LOOKUP = [string]$DraftLookup
+$env:K3_DRAFT_STATS = [string]$DraftStats
+$env:K3_DRAFT_RESTORE = [string]$DraftRestore
 $env:K3_DIRS = $shardDirs -join ';'
 $env:K3_MIRROR = $(if ($NoMirror) { '0' } else { '1' })
 $env:K3_MIRROR_SPLIT = [string]$MirrorSplit
@@ -288,7 +301,7 @@ Write-Host "K3.1's index scores and picks: $(if ($indexerOnGpu) { 'on the GPU (k
 Write-Host "Context $Context tokens, replies up to $MaxOutput tokens, prompt steps of $Chunk (read-ahead $($env:K3_READAHEAD_GB) GB), $Photos photos (the system prompt's end and the turns')"
 Write-Host "Dense matrices' quantization: $(if ($NoDenseCache) { 'from the checkpoint at every start (-NoDenseCache)' } else { 'kept in ' + $(if ($DenseCache) { $DenseCache } else { Join-Path $ModelDir 'k3_dense_cache.bin' }) + ' (33 GB, written by the first start)' })"
 Write-Host "Conversations kept aside: $(if ($Sessions -gt 0) { "up to $Sessions, in $sessionPath (up to $SessionDiskGB GB), none in RAM" } else { 'off (-Sessions 0)' })"
-Write-Host "Draft model: $(if ($draftDir) { "$draftDir -- up to $DraftMax guesses a step, each checked at probability $DraftP or more; the replies' tokens are the same" } elseif ($NoDraft) { 'off (-NoDraft)' } else { 'none (Inferact/Kimi-K3.1-Pro-DSpark beside the model as <ModelDir>-DSpark turns it on)' })"
+Write-Host "Draft model: $(if ($draftDir) { "$draftDir -- up to $DraftMax guesses per step, DSpark threshold $DraftP, cost $DraftCost, confidence head $DraftHead, lookup $DraftLookup" } elseif ($NoDraft) { 'off (-NoDraft)' } else { 'none (Inferact/Kimi-K3.1-Pro-DSpark beside the model as <ModelDir>-DSpark turns it on)' })"
 Write-Host "API: http://127.0.0.1:$Port/v1, model $ModelId"
 & python (Join-Path $EngineDir 'coli') serve --model $ModelDir --ram $RamGB --ctx $Context `
     --ngen $MaxOutput --host 127.0.0.1 --port $Port --model-id $ModelId --kv-slots 1 `

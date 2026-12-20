@@ -391,6 +391,12 @@ extern "C" int k3cu_draft_block(int a, int lo, const float *first) {
     kd.n_blocks++; kd.t_block += now_s() - t0;
     return 1;
 }
+// Only the opt-in confidence policy needs this copy. The last block is synchronized above.
+extern "C" int k3cu_draft_hidden(float *rows, int count, int width) {
+    if (!kd.on || !on_device() || !rows || !kd.n_blocks || count < 1 || count > kd.B || width != kd.D) return 0;
+    return kd_ok(cudaMemcpyAsync(rows, kd.hh, (size_t)count * width * sizeof(float), cudaMemcpyDeviceToHost, kd.st), "confidence rows")
+        && kd_ok(cudaStreamSynchronize(kd.st), "confidence rows");
+}
 // Row `slot` of the block's logits plus the Markov bias w2 . me (me [R]: w1's row of the token
 // before it); its first maximum and that token's probability.
 extern "C" int k3cu_draft_pick(int slot, const float *me, int *id, float *prob) {

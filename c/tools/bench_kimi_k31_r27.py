@@ -62,15 +62,16 @@ SWEEPS = {
 MIRRORS = r"F:\AI\Kimi-K3.1-Pro;C:\AI\Kimi-K3.1-Pro;D:\AI\Models\Kimi-K3.1-Pro"
 
 
-def options(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+def options(argv=None, *, suite=None):
+    p = argparse.ArgumentParser(description=suite.__doc__ if suite else __doc__)
+    presets = suite.PROFILES if suite else PROFILES
     p.add_argument("--exe", type=Path, default=ENGINE / "kimi_k3.exe")
     p.add_argument("--model", type=Path, default=Path(r"E:\AI\Kimi-K3.1-Pro"))
     p.add_argument("--draft", type=Path, help="Defaults to <model>-DSpark")
     p.add_argument("--cache", type=Path, help="Defaults to the model's existing k3_dense_cache.bin")
     p.add_argument("--mirrors", default=MIRRORS)
     p.add_argument("--splits", default="1.2;1.2;1.1;0.5", help="Initial weights in model and mirror order")
-    p.add_argument("--profiles", nargs="+", choices=PROFILES, default=DEFAULT_PROFILES)
+    p.add_argument("--profiles", nargs="+", choices=presets, default=list(presets) if suite else DEFAULT_PROFILES)
     p.add_argument("--sweep", choices=SWEEPS, help="Vary one setting of the first selected profile")
     p.add_argument("--repeat", type=int, default=1, help="Reverse profile order on even passes")
     p.add_argument("--check-logits", action="store_true", help="Write, hash and discard one FP32 dump at a time")
@@ -80,10 +81,12 @@ def options(argv=None):
     tasks.add_argument("--smoke", action="store_true", help="32 Python tokens")
     p.add_argument("--resume", type=Path, help="Restore the original schedule from this session's plan.json")
     p.add_argument("--verify-only", action="store_true", help="Recheck saved runs without launching the model")
-    p.add_argument("--output", type=Path, default=ENGINE / "bench-r27", help="Parent for timestamped sessions")
+    p.add_argument("--output", type=Path, default=ENGINE / ("bench-r28" if suite else "bench-r27"),
+                   help="Parent for timestamped sessions")
     p.add_argument("--dry-run", action="store_true", help="Check files and print plan without starting the model")
     argv = list(sys.argv[1:] if argv is None else argv)
     args = p.parse_args(argv)
+    args.suite = suite
     flags = {s.split("=")[0] for s in argv if s.startswith("--")}
     if args.verify_only and not args.resume:
         p.error("--verify-only requires --resume")
@@ -104,10 +107,10 @@ def options(argv=None):
             args.check_logits = plan["check_logits"]
         if "--profiles" not in flags:
             names = list(plan["profiles"])
-            if not args.sweep and len(names)>1 and names[0] in PROFILES:
+            if not args.sweep and len(names)>1 and names[0] in presets:
                 args.sweep = next((s for s in SWEEPS if names[1].startswith(names[0] + "-" + s + "-")), None)
             args.profiles = names[:1] if args.sweep else names
-            if not all(name in PROFILES for name in args.profiles):
+            if not all(name in presets for name in args.profiles):
                 p.error("For a sweep include the original --sweep name")
         for key in ("model", "draft", "cache", "mirrors", "splits"):
             if "--" + key not in flags:
@@ -125,14 +128,15 @@ def options(argv=None):
     # Original r27..r27.2 hosts always ran A/8. Keep their saved plan
     # byte-for-byte compatible. Their hash is still checked on every resume.
     args.legacy = (args.exe.is_file() and b"K3_MX_KERNEL" not in args.exe.read_bytes())
-    if args.legacy and not args.resume and "--profiles" not in flags:
+    if args.legacy and not suite and not args.resume and "--profiles" not in flags:
         args.profiles = LEGACY_PROFILES
     return args
 
 
 def profiles(args):
     extra = {} if args.legacy else dict(K3_I4_ROWS="8", K3_MX_KERNEL="A")
-    chosen = {name: {**BASE, **extra, **PROFILES[name]} for name in args.profiles}
+    presets = args.suite.PROFILES if args.suite else PROFILES
+    chosen = {name: {**BASE, **extra, **presets[name]} for name in args.profiles}
     if not args.sweep:
         return chosen
     name = args.profiles[0]
@@ -185,6 +189,8 @@ def preflight(args):
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing or empty file {path}")
     exe_bytes = args.exe.read_bytes()
+    if args.suite:
+        args.suite.check_build(exe_bytes, binaries[-1].read_bytes())
     if not all(token in exe_bytes for token in (b"K3_DENSE_CACHE_RO", b"[K31-PF]", b"K3_R27_DENSE_ROWS_8")):
         raise ValueError("Run this benchmark with the rebuilt r27 executable")
     if any("K3_MX_KERNEL" in cfg for cfg in profiles(args).values()) and (
@@ -302,7 +308,7 @@ def parse(log, raw, cfg, task, limit, dump=None):
         if dump.stat().st_size != (prompt + tokens - int(eos)) * 163840 * 4:
             raise ValueError("Wrong number of FP32 logit rows")
         logits_hash = digest(dump)
-    return dict(tokens=tokens, prompt=prompt, eos=int(eos), startup_s=startup, tokenize_s=tokenize,
+    result = dict(tokens=tokens, prompt=prompt, eos=int(eos), startup_s=startup, tokenize_s=tokenize,
                 prefill_s=prefill, first_token_s=first, decode_s=elapsed, tok_s=round(tokens / elapsed, 5),
                 cpu_experts_ms=cpu, wait_ms=wait, read_gb_tok=round(sum(drives.values()) / tokens, 4),
                 **{f"read_{k}_gb": v for k, v in sorted(drives.items())}, rss_gb=rss, steps=steps,
@@ -311,6 +317,10 @@ def parse(log, raw, cfg, task, limit, dump=None):
                 misses=int(misses), adjusted=adjusted, **stats, mean_ms=float(pf["mean_ms"]),
                 **{f"expert_rows_{i}": v for i, v in enumerate(rows, 1)},
                 output_sha256=hashlib.sha256(data).hexdigest(), logits_sha256=logits_hash)
+    if "K3_DRAFT_STATS" in cfg:
+        from bench_kimi_k31_r28 import draft_stats
+        result.update(draft_stats(log, cfg, result))
+    return result
 
 def validate(row, task, limit, earlier):
     """Compare full and 320-token runs to published hashes, smoke to its local first run."""
@@ -363,11 +373,13 @@ def save_report(folder, plan, rows, status, rejected=None):
         tmp.replace(path)
 
     mode = "QUALITY / FP32" if plan["check_logits"] else "SPEED / NO LOGIT DUMP"
-    lines = [f"Kimi K3.1 Pro r27   {mode}   {status}   {len(rows)}/{len(plan['jobs'])}",
+    version = plan.get("version", "r27")
+    lines = [f"Kimi K3.1 Pro {version}   {mode}   {status}   {len(rows)}/{len(plan['jobs'])}",
              f"Session {folder.name}   generated {datetime.now().astimezone().isoformat(timespec='seconds')}",
              "RAM bandwidth assumption 75 GB/s   mirror weights " + plan["splits"],
              "Reference hashes: r25 results.csv (32-token smoke uses first local run).",
-             "First profile is the local baseline. base uses r25 prefetch, r27 uses r26.3 prefetch.",
+             "First profile is the local baseline. " + ("fixed uses r27.4 settings." if version == "r28"
+                                                        else "base uses r25 prefetch, r27 uses r26.3 prefetch."),
              "Decode times exclude startup and prefill.",
              *[f"{name}  {value}" for name, value in plan["hashes"].items()], ""]
     for name, cfg in plan["profiles"].items():
@@ -398,6 +410,9 @@ def save_report(folder, plan, rows, status, rejected=None):
         lines += [f"{name}   {reason}" for name, reason in rejected.items()]
     if status not in ("COMPLETE", "FINISHED WITH EXCLUSIONS"):
         lines += ["", "Partial run. See progress.log for the current stage or exception."]
+    if version == "r28" and rows:
+        from bench_kimi_k31_r28 import draft_report
+        lines += draft_report(folder, rows)
     write(folder / "summary.log", "\n".join(lines) + "\n")
     if rows:
         with (folder / "results.tmp").open("w", encoding="utf-8", newline="") as out:
@@ -458,13 +473,17 @@ def write_recommendation(folder, plan, rows, rejected, checks):
                   PrefetchRows=cfg["K3_PREFETCH_ROWS"], PrefetchTop=cfg["K3_PREFETCH_TOP"],
                   PrefetchLimit=cfg["K3_PREFETCH_LIMIT"], PrefetchAdapt=cfg["K3_PREFETCH_ADAPT"],
                   PrefetchStats="1", IoAdapt=cfg["K3_IO_ADAPT"], ReadAheadCache=cfg["K3_RA_CACHE"],
-                  DraftP=cfg["K3_DRAFT_P"], DraftMax=cfg["K3_DRAFT_MAX"], DraftAdapt="0",
+                  DraftP=cfg["K3_DRAFT_P"], DraftMax=cfg["K3_DRAFT_MAX"], DraftAdapt=cfg.get("K3_DRAFT_ADAPT", "0"),
                   SharedDecode=cfg.get("K3_SHARED_DECODE", "0"),
                   MxKernel=cfg.get("K3_MX_KERNEL", "A"), I4Rows=cfg.get("K3_I4_ROWS", "8"))
+    version = plan.get("version", "r27.3")
+    if version == "r28":
+        values.update(DraftCost=cfg["K3_DRAFT_COST"], DraftHead=cfg["K3_DRAFT_HEAD"],
+                      DraftLookup=cfg["K3_DRAFT_LOOKUP"], DraftStats="1")
     flags = " ".join(f"-{k} {v}" for k, v in values.items())
     lines = [
         f"# Fastest eligible profile {winner} at {rate:.4f} tok/s. Output and FP32 hashes matched.",
-        "# From an extracted r27.3 or newer package, dot-source this file, then run",
+        f"# From an extracted {version} or newer package, dot-source this file, then run",
         r"# & .\tools\start_kimi_k31_pro_4090.ps1 @KimiSettings -NoFill",
         "$KimiSettings = @{",
         *[f"    {k} = " + (f"'{v}'" if k == "MxKernel" else v) for k, v in values.items()],
@@ -474,7 +493,7 @@ def write_recommendation(folder, plan, rows, rejected, checks):
     result = (f"Fastest eligible profile {winner}   {rate:.4f} tok/s   {sum(r['tokens'] for r in sub)} tokens\n"
               "Separate FP32 and output verification passed for Python, TypeScript and MiniSQL.\n"
               f"Excluded profiles {', '.join(rejected) or 'none'}\n"
-              f"PowerShell from r27.3 or newer\n& .\\tools\\start_kimi_k31_pro_4090.ps1 {flags} -NoFill\n")
+              f"PowerShell from {version} or newer\n& .\\tools\\start_kimi_k31_pro_4090.ps1 {flags} -NoFill\n")
     (folder / "recommendation.txt").write_text(result, encoding="utf-8")
     return result
 
@@ -615,12 +634,15 @@ def main(args):
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         folder = parent / (stamp + ("-quality" if args.check_logits else "-speed"))
         plan_path = folder / "plan.json"
-    print(f"r27: {len(schedule)} runs, {', '.join(chosen)}, weights {args.splits}", flush=True)
+    version = "r28" if args.suite else "r27"
+    print(f"{version}: {len(schedule)} runs, {', '.join(chosen)}, weights {args.splits}", flush=True)
     hashes = preflight(args)
     plan = dict(profiles=chosen, jobs=[list(j) for j in schedule], hashes=hashes, splits=args.splits,
                 model=str(args.model), mirrors=args.mirrors, draft=str(args.draft), cache=str(args.cache),
                 check_logits=args.check_logits, ram_bandwidth_gbs_assumed=75,
                 prompts={t: hashlib.sha256(R25["prompt_text"](t).encode()).hexdigest() for t in TASKS})
+    if args.suite:
+        plan["version"] = version
     if args.resume and json.loads(plan_path.read_text(encoding="utf-8")) != plan:
         raise ValueError("Plan mismatch. Use the same options and binaries as the original session.")
     if args.verify_only:
@@ -674,6 +696,10 @@ def main(args):
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         verification = [job for name in chosen for job in finalist_jobs(name)]
         rejected = previous_failures(folder, schedule + verification)
+        if args.suite:
+            # Never present a stale recommendation while resuming or after a failure.
+            for name in ("recommendation.txt", "recommendation.ps1"):
+                (folder / name).unlink(missing_ok=True)
         if rejected:
             tell(f"Earlier quality failures {rejected}. Recheck pending jobs, exclude affected profiles from ranking.")
         try:

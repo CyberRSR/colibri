@@ -339,6 +339,7 @@ static int g_k3_mux_slots=1;   /* KV_SLOTS: the conversations a serve decodes at
 typedef struct {
     uint64_t batches, wide, adaptive, retries, refilled, issued, capped;
     uint64_t expert_rows[8];
+    uint64_t queue_sum, queue_samples;
     double window_sum;
 } K31PrefetchStats;
 
@@ -4923,6 +4924,7 @@ static void k31_prefetch_issue(Model *m,K31Prediction *p,int adaptive,int left,i
     else if(adaptive){ stats->adaptive++; stats->window_sum+=window; }
     pthread_mutex_lock(&g_io.mx);
     unsigned waiting=g_io.waiting;
+    if(m->pf_stats){ stats->queue_sum+=waiting; stats->queue_samples++; }
     if(g_io.adapt&&!g_k3_io_whole){
         const int cap=k31_prefetch_room(room,m->e_slot,window,adaptive);
         if(cap<room&&cap<p->count-p->next&&!retry){ g_io.limited++; stats->capped++; }
@@ -8774,6 +8776,9 @@ static int k3_serve_start(Model *m, Tok *T, ServeReq *q, int **ids_out, int *np_
     k3_sess_pick(m,ids,np,np+q->max_tok+8,chat?chat_key:np);   /* another conversation's request: the live one aside */
     int reuse=prepare_request_state(m,ids,np,np+q->max_tok+8);
     k3d_sync(ids,reuse);   /* K3_DRAFT: the draft model's context rows that are this state's */
+#ifdef COLI_K3_CUDA
+    k31_taps_restore(ids,reuse,np-reuse);
+#endif
     if(g_k3_img_n&&!k3_img_rows(q->id,reuse)){   /* the pictures past the reused prefix: their rows */
         coli_serve_write_error(stdout,q->id,"the vision tower could not compute a picture (out of memory?)");
         k3_cancel_unpublished_state(m);
@@ -8891,6 +8896,7 @@ static int k3_serve_start(Model *m, Tok *T, ServeReq *q, int **ids_out, int *np_
     /* Turn boundary: the state now covers exactly the prompt. A photo here is
      * what an agentic edit of the NEXT request restores from. */
     k3_ckpt_save(m, lo, q->pin);
+    k31_prompt_copy(&g_k3d,np);
     if(q->pin) fprintf(stderr,"[PIN] stato fotografato a %d token\n",np);
     g_echo_k=0; g_echo_id=NULL;   /* la lettura riguarda il prefill, non la decodifica */
     *ids_out=ids; *np_out=np; *lo_out=lo;
@@ -8973,7 +8979,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
             forwards+=g_k3d.blocks?(int)(g_k3d.s_steps-st0):1;
         }
     }
-    k3d_settle(m);   /* a block the reply ended inside: the rows past its last token taken back */
+    k3d_settle(m,0);   /* the reply ended inside a block, no further draft was judged */
     if(poll.fatal){ free(lo); free(ids); return -1; }
     free(lo); free(ids);
     /* End of the reply: the next turn's transcript extends THIS state, and an
@@ -9476,6 +9482,7 @@ int main(int argc, char **argv){
     K3IoStat io_decode; k3_io_stat(&io_decode);
     k31_prefetch_stats_reset(&m);
     K31Reads decode_reads; k31_reads(&m,&decode_reads);
+    k3d_stats_reset();
     char buf[512];
     /* chat print filter: hide the XTML structure, label the channels.
      * Structural runs are <|open|>/<|close|> TAGTEXT <|sep|> — suppress them
@@ -9523,7 +9530,7 @@ int main(int argc, char **argv){
                     ntok,el/ntok,100.0*m.hits/(m.hits+m.miss+1e-9),m.ebytes/1e9);
     }
     if(lo) free(lo);
-    k3d_settle(&m);
+    k3d_settle(&m,0);
     if(g_lfp){ fclose(g_lfp); g_lfp=NULL; }   /* K3_LOGITS_DECODE: the decode's rows too */
     double dt=now_s()-tg;
     fprintf(stderr,"\n[K3] decode %d tokens in %.1fs (%.2f tok/s) | expert hit %.1f%% (%llu/%llu) | %.1f GB streamed\n",
