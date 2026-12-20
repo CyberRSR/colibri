@@ -1,5 +1,89 @@
 # Kimi K3.1 Pro r28 DSpark tests
 
+## r28.1 selection
+
+The Windows launcher selects **cost70 with disk recovery**. The engine
+and CUDA libraries match the r28 test build byte for byte. All runs used
+a Ryzen 9 7950X3D, 192 GiB DDR5 and a GeForce RTX 4090 on Windows.
+
+### Continuous generation
+
+The [coding results](r28-results.csv) separate the 18 speed runs from the
+three quality checks. Each profile generated 3,908 tokens across Python,
+TypeScript and MiniSQL in separate processes with greedy decoding.
+No session was loaded. The table excludes startup, prefill and FP32 checks.
+
+| Policy | Seconds | tok/s | vs fixed | Steps | Kept / proposed | CPU routed ms/tok | Read wait ms/tok |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fixed | 2,674.638 | 1.4611 | baseline | 931 | 2,976 / 3,253 | 466.5 | 39.2 |
+| adapt | 2,690.791 | 1.4524 | −0.60% | 991 | 2,916 / 3,167 | 470.7 | 37.4 |
+| cost90 | 2,668.970 | 1.4642 | +0.21% | 1,027 | 2,880 / 3,071 | 468.7 | 32.4 |
+| **cost70** | **2,667.690** | **1.4649** | **+0.26%** | 930 | 2,977 / 3,256 | 472.6 | 34.6 |
+| lookup | 2,677.507 | 1.4596 | −0.11% | 929 | 2,978 / 3,266 | 472.9 | 35.1 |
+| head | 2,722.468 | 1.4355 | −1.76% | 1,048 | 2,859 / 3,117 | 481.2 | 30.7 |
+
+The 6.948-second lead over fixed came from TypeScript (12.750 seconds
+saved). Python took 4.122 seconds longer and MiniSQL took 1.680 seconds
+longer. The margin over cost90 was 1.280 seconds. Each task ran once per
+profile. The small differences may fall within normal run-to-run variation.
+Elapsed times including startup and prefill totaled 2,829.243 seconds for
+fixed and 2,820.232 seconds for cost70.
+
+The [depth counters](r28-depths.csv) show that cost70 changed the mix
+of blocks. Seven-draft steps fell from 243 to 119, and steps with no
+drafts fell from 177 to 102. Only one more draft was accepted overall.
+The number of layer/expert pairs processed rose from 4,166,055 to
+4,211,984. Per token, the CPU spent about 6.1 ms more computing routed
+experts and 4.6 ms less waiting on reads. These averages weight the
+rounded per-task counters by output tokens. SSD traffic rose from 12.536
+to 12.616 GB per token. These counters do not measure DDR5 bandwidth.
+
+With cost70, the target forwards alone took 2,646.611 seconds, including
+the routed expert computations. Draft proposals took 16.621 seconds
+and rollback took 0.688 seconds. Lookup selected 12 history continuations
+in 387 searches. In the head profile, the token probability had a lower
+Brier score than the confidence head on the same judged positions
+(0.0366 vs 0.0405).
+
+All 18 texts matched r25. Separate checks of cost70 matched all three
+output and FP32 hashes, covering 996 Python, 1,178 TypeScript and 2,257
+MiniSQL rows. These checks cover the tested prompts and decoding settings.
+
+### Saved conversations
+
+The [session comparison](r28-sessions.csv) includes five profiles and
+five requests per profile. All 25 replies matched their reference text
+and tool hashes. Each tool request had the expected name and arguments.
+The restore profile used the **fixed 0.90** policy. The session minimum
+was reduced to eight tokens for this 123-token prompt. Both recovery
+cases reloaded 123 rows and reduced target steps from 95 to 39.
+
+| 96-token request | Fixed | Fixed with recovery | Time saved |
+|---|---:|---:|---:|
+| Switch back | 98.945 s | 69.422 s | 29.523 s |
+| Restart | 113.753 s | 84.986 s | 28.767 s |
+
+The [paired restart check](r28-restarts.csv) tested **cost70** with the
+normal 1,024-token session minimum. Each process loaded its own copy of
+the same saved chat and repeated a 1,177-token prompt for 24 output tokens.
+Time covers the request through the final reply including engine startup.
+The initial session creation, file copies and process shutdown are excluded.
+
+| Pair | Order | Recovery off | Recovery on |
+|---|---|---:|---:|
+| 1 | off, on | 42.724 s | 30.403 s |
+| 2 | on, off | 40.584 s | 30.787 s |
+| 3 | off, on | 40.809 s | 30.159 s |
+| **Mean** | | **41.372 s** | **30.450 s** |
+
+Recovery saved **26.4%** of elapsed time on this example. All six replies
+matched the initial text. Recovery rebuilt 256 rows in 114.76 to 115.62 ms
+and reduced target steps from 23 to 4. The number of cold steps fell from
+22 to zero. A separate switch and restart check of the same prompt also
+reproduced the reply. No FP32 dumps were taken in the session tests.
+
+## Reproduce the tests
+
 Extract the Windows ZIP into its own folder. Close other Kimi processes.
 The benchmark uses a full model on each of four NVMe drives, an existing
 read-only dense cache and the adjacent DSpark checkpoint. It disables
@@ -13,6 +97,7 @@ shard copying and usage updates. No launcher or production session is edited.
 | `RESUME-R28.cmd --verify-only` | Recheck saved logs, outputs and recorded finalist digests without inference |
 | `RUN-R28-SMOKE.cmd` | Compare 32 Python tokens and FP32 logits for fixed, lookup and head |
 | `RUN-R28-SESSIONS.cmd` | Optional reasoning, synthetic tool and conversation recovery diagnostics |
+| `RUN-R28-SESSIONS.cmd --restart-pairs` | Three cost70 recovery pairs in alternating order with the normal session minimum. See `bench-r28\*-pairs\pairs.csv` |
 
 Use the main test first. Each profile generates the same Python, TypeScript
 and MiniSQL tasks as r27.4. One pass takes roughly six hours at the earlier
@@ -105,7 +190,7 @@ wall times, decode rates, prefix reuse, rows recovered and cold steps.
 The first request of a process includes startup in wall time. This test
 does not feed the coding recommendation.
 
-The optional `-DraftRestore 1` keeps up to 256 FP32 input rows at the prompt
+The r28.1 default `-DraftRestore 1` keeps up to 256 FP32 input rows at the prompt
 and conversation ends in a disposable `.k3d` file beside the session.
 At K3.1 widths this costs up to 73.4 MB on disk per session and about
 74.4 MB of host buffers for the live conversation. The target session format
@@ -118,4 +203,5 @@ conversation without saved rows took seven target steps for an eight-token
 reply. With recovery enabled, the engine loaded 123 rows in 60.50 ms
 after a switch and 57.35 ms after a restart. Both took three target steps
 and reproduced the initial reply. These checks cover one short example.
-The full coding and session speed comparisons are pending.
+Pass `-DraftRestore 0` to disable recovery. A chat saved without draft
+rows warms up as usual until the next eligible save.

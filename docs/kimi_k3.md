@@ -287,9 +287,10 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 
 ## Environment variables
 
-The table gives the native engine defaults. The [K3.1 r27.4 Windows launcher](kimi_k31_4090.md)
+The table gives the native engine defaults. The [K3.1 r28.1 Windows launcher](kimi_k31_4090.md)
 selects MXFP4 D, dense INT4 up to eight rows, four readers per drive and
-adaptive prefetch. It keeps `K3_DRAFT_P=0.90`, `K3_DRAFT_MAX=7`,
+adaptive prefetch. It sets `K3_DRAFT_P=0.70`, `K3_DRAFT_MAX=7`,
+`K3_DRAFT_COST=1`, `K3_DRAFT_RESTORE=1`, `K3_DRAFT_STATS=1`,
 `K3_IO_ADAPT=1` and `K3_RA_CACHE=1` for long code generation.
 
 | var | default | meaning |
@@ -368,6 +369,11 @@ adaptive prefetch. It keeps `K3_DRAFT_P=0.90`, `K3_DRAFT_MAX=7`,
 | `K3_DRAFT_P` | 0.98 | a draft is checked when the draft model gives its pick this probability or more |
 | `K3_DRAFT_MAX` | 3 | the most drafts a step carries, 1..7 (each 0.43 GB of RAM: a KDA state beside the live one) |
 | `K3_DRAFT_ADAPT` | 0 | K3.1 adjusts the number of drafts after verification, within the same confidence and maximum depth settings. See [measurements](kimi_k31_4090.md). |
+| `K3_DRAFT_COST` | 0 | Choose how many DSpark proposals to verify using measured verification time and estimated acceptance. Takes precedence over `K3_DRAFT_ADAPT`. |
+| `K3_DRAFT_HEAD` | 0 | Use the optional DSpark confidence head with cost selection. |
+| `K3_DRAFT_LOOKUP` | 0 | Allow matching continuations from recent token history with cost selection. |
+| `K3_DRAFT_STATS` | 0 | Log verification depths and acceptance. Cost selection and disk recovery also enable these counters. |
+| `K3_DRAFT_RESTORE` | 0 | Save up to 256 DSpark input rows per boundary beside disk sessions and recover them on a matching prefix. |
 | `K3_DRAFT_MINCTX` | 256 | the fewest context rows the draft model's ring must hold before it drafts (fewer when the conversation is shorter) |
 | `K3_DRAFT_LOG` | 0 | 1: a line for every block |
 | `K3_DRAFT_DUMP` | unset | tests: the context rows the card was given and every pass's picks, for `tools/k3_draft_ref.py` |

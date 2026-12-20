@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -88,16 +89,77 @@ def session(args, folder, env, name, turns):
     metrics = re.findall(r"\[K31-COST\] ([^\r\n]+)", text)
     if len(metrics)!=len(rows) or "[K3-DRAFT] off:" in text:
         raise ValueError(f"Incomplete turn metrics in {log}")
-    for row, metric in zip(rows, metrics):
+    counts = re.findall(r"\[K3-DRAFT\] turn: (\d+) tokens in (\d+) steps .*?; (\d+) of (\d+) drafts stood", text)
+    if len(counts) != len(rows):
+        raise ValueError(f"Missing draft step counts in {log}")
+    for row, metric, count in zip(rows, metrics, counts):
         row.update(r28.fields(metric))
-        for key in ("cost","head","lookup","adapt"):
-            if row[key]!=env["K3_DRAFT_"+key.upper()]:
+        for key in ("cost","head","lookup","adapt","restore"):
+            if row[key]!=env.get("K3_DRAFT_"+key.upper(), "0"):
                 raise ValueError(f"Wrong policy in {log}")
+        tokens, steps, kept, proposed = map(int, count)
+        if tokens != row["tokens"] or kept > proposed:
+            raise ValueError(f"Invalid draft counts in {log}")
+        row.update(steps=steps, kept=kept, proposed=proposed, K3_DRAFT_P=env["K3_DRAFT_P"])
     return rows
 
 
+def restart_pairs(args, folder, hashes):
+    """Isolate recovery cost at the normal 1,024-token session minimum."""
+    cfg = profiles(args)["cost70"]
+    wire = render_chat_kimi([dict(role="user", content="Sample Python source:\n" +
+        "\n".join(f"FIELD_{i} = {i}" for i in range(160)) +
+        "\nGenerate Python code for a class called FieldTable that maps the above field names "
+        "to their integer values in order. Include all names and use a Python dict.")], enable_thinking=False)
+    order = ((0, 1), (1, 0), (0, 1))
+    print("cost70, one seed and three restart pairs. Report", folder / "pairs.csv", flush=True)
+    if args.dry_run:
+        return
+    folder.mkdir(parents=True)
+    plan = dict(profile=cfg, hashes=hashes, splits=args.splits, order=order, prompt=wire, limit=24)
+    (folder/"plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    env = environment(args, cfg, folder, None)
+    env.update(SERVE="1", SNAP=str(args.model), KV_SLOTS="1", K3_SESSIONS="16",
+               K3_SESSION_GB="0", K3_VISION="0", K3_SESSION_DISK_GB="8", K3_DRAFT_RESTORE="1")
+    with tempfile.TemporaryDirectory(dir=folder) as seed, (folder/"pairs.csv").open("x", encoding="utf-8", newline="") as out:
+        env["K3_SESSION_DIR"] = seed
+        ref = session(args, folder, env, "seed", [("initial", wire, 24)])[0]
+        if ref["prompt"] < 1024 or ref["tokens"] != 24 or len(list(Path(seed).glob("*.k3d"))) != 1:
+            raise ValueError("Missing complete seed session or saved draft rows")
+        writer = None
+        for pair, settings in enumerate(order, 1):
+            for enabled in settings:
+                name = f"pair{pair}-restore{enabled}"
+                with tempfile.TemporaryDirectory(dir=folder) as work:
+                    for file in Path(seed).iterdir():
+                        shutil.copyfile(file, Path(work)/file.name)
+                    run = dict(env, K3_SESSION_DIR=work, K3_DRAFT_RESTORE=str(enabled))
+                    row = session(args, folder, run, name, [("restart", wire, 24)])[0]
+                if any(ref[key] != row[key] for key in ("tokens","prompt","text_sha256","tool_sha256")):
+                    raise ValueError(f"Reply mismatch in {name}")
+                if (int(row["sync_pos"]) != ref["prompt"] or int(row["restored"]) != 256*enabled
+                        or int(row["cold"]) != (0 if enabled else ref["tokens"]-2)):
+                    raise ValueError(f"Unexpected prefix reuse or warmup in {name}")
+                log = (folder/(name+".log")).read_text(encoding="utf-8", errors="replace")
+                ms = re.search(r"\[K31-RESTORE\] .* in ([.\d]+) ms", log)
+                if bool(ms) != bool(enabled):
+                    raise ValueError(f"Missing or unexpected restore log in {name}")
+                row.update(pair=pair, restore_ms=ms[1] if ms else "")
+                if writer is None:
+                    writer = csv.DictWriter(out, fieldnames=row)
+                    writer.writeheader()
+                writer.writerow(row)
+                out.flush()
+    print("Completed. Compare wall_s, steps and restored in", folder/"pairs.csv")
+
+
 def main(argv):
-    if not any(a=="--profiles" or a.startswith("--profiles=") for a in argv):
+    paired = "--restart-pairs" in argv
+    if paired:
+        if any(a=="--profiles" or a.startswith("--profiles=") for a in argv):
+            raise ValueError("--restart-pairs uses cost70 only")
+        argv = [a for a in argv if a != "--restart-pairs"] + ["--profiles", "cost70"]
+    elif not any(a=="--profiles" or a.startswith("--profiles=") for a in argv):
         argv = [*argv, "--profiles", "fixed", "cost70", "head", "lookup"]
     args = r28.options(argv)
     if args.resume or args.sweep or args.smoke or args.screen or args.check_logits or args.repeat!=1:
@@ -106,7 +168,10 @@ def main(argv):
     if "fixed" in configs:
         configs["restore"] = {**configs["fixed"], "K3_DRAFT_RESTORE":"1"}
     hashes = preflight(args)
-    folder = args.output.resolve() / datetime.now().strftime("%Y%m%d-%H%M%S-%f-sessions")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    if paired:
+        return restart_pairs(args, args.output.resolve() / (stamp+"-pairs"), hashes)
+    folder = args.output.resolve() / (stamp+"-sessions")
     reasoning = render_chat_kimi(QUESTION, enable_thinking=True, reasoning_effort="high")
     arguments = render_chat_kimi(TASK, tools=TOOLS, tool_choice="required")
     history = TASK + [dict(role="assistant", content="", tool_calls=[dict(id="read1", type="function",

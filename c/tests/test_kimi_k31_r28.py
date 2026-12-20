@@ -5,9 +5,11 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import bench_kimi_k31_r28 as r28
+import bench_kimi_k31_r28_sessions as sessions
 from bench_kimi_k31_r27 import jobs, profiles, reference, save_report, write_recommendation
 
 
@@ -79,6 +81,38 @@ class Bench28(unittest.TestCase):
     def test_old_build(self):
         with self.assertRaises(ValueError):
             r28.check_build(b"[K31-DEPTH]",b"k3cu_draft_begin")
+
+    def test_restart_pairs(self):
+        args = r28.options(["--profiles", "cost70"])
+        def replay(args, folder, env, name, turns):
+            self.assertEqual((env["K3_DRAFT_P"], env["K3_DRAFT_COST"]), ("0.70", "1"))
+            self.assertNotIn("K3_SESSION_MIN", env)
+            path = Path(env["K3_SESSION_DIR"]) / "seed.k3d"
+            row = dict(prompt=1177, tokens=24, tool_sha256="tools", text_sha256="same")
+            if name == "seed":
+                path.write_bytes(b"seed")
+                return [row]
+            self.assertEqual(path.read_bytes(), b"seed")
+            path.write_bytes(b"changed")
+            enabled = int(env["K3_DRAFT_RESTORE"])
+            (folder/(name+".log")).write_text("[K31-RESTORE] 256 rows in 112.9 ms" if enabled else "")
+            return [dict(row, restore=enabled, sync_pos=1177, restored=256*enabled, cold=22*(1-enabled))]
+
+        with patch.object(sessions, "session", replay):
+            sessions.restart_pairs(args, self.root/"paired", {})
+        with (self.root/"paired"/"pairs.csv").open(newline="") as f:
+            results = list(csv.DictReader(f))
+        self.assertEqual([r["restore"] for r in results], list("011001"))
+        self.assertEqual([r["pair"] for r in results], list("112233"))
+        self.assertEqual(results[1]["restore_ms"], "112.9")
+
+        def wrong(*a):
+            rows = replay(*a)
+            if a[3] != "seed":
+                rows[0]["text_sha256"] = "different"
+            return rows
+        with patch.object(sessions, "session", wrong), self.assertRaisesRegex(ValueError, "Reply mismatch"):
+            sessions.restart_pairs(args, self.root/"wrong", {})
 
 
 if __name__ == "__main__":

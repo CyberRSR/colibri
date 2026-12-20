@@ -34,7 +34,7 @@ class LauncherTests(unittest.TestCase):
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
 function python {
     @($env:K3_DRAFT_P, $env:K3_DRAFT_MAX, $env:K3_IO_ADAPT, $env:K3_RA_CACHE,
-      [bool]$env:K3_DRAFT, [bool]$env:K3_SHARED_DECODE, [bool]$env:K3_DRAFT_ADAPT,
+      [bool]$env:K3_DRAFT, [bool]$env:K3_SHARED_DECODE, [string]$env:K3_DRAFT_ADAPT,
       [string]$env:K3_PREFETCH_ROWS, [string]$env:K3_PREFETCH_TOP, [string]$env:K3_PREFETCH_LIMIT,
       [string]$env:K3_PREFETCH_ADAPT, [string]$env:K3_PREFETCH_STATS,
       $env:K3_MX_KERNEL, $env:K3_I4_ROWS, $env:K3_IO_PER_DRIVE,
@@ -52,9 +52,20 @@ function python {
             return json.loads(out.splitlines()[-1])
 
     def test_coding_defaults(self):
-        self.assertEqual(self.launch(), ["0.9", "7", "1", "1", True, False, False,
+        self.assertEqual(self.launch(), ["0.7", "7", "1", "1", True, False, "0",
                                          "8", "", "64", "1", "1", "D", "8", "4",
-                                         "28", "1.2;1.2;1.1;0.5", "1", "0", "0", "0", "0", "0"])
+                                         "28", "1.2;1.2;1.1;0.5", "1", "1", "0", "0", "1", "1"])
+
+    def test_fixed_and_legacy_adapt(self):
+        fixed = self.launch("-DraftCost 0 -DraftRestore 0 -DraftStats 0")
+        self.assertEqual((fixed[0], fixed[-5:]), ("0.9", ["0"]*5))
+        custom = self.launch("-DraftCost 0 -DraftP 0.92")
+        self.assertEqual((custom[0], custom[-5]), ("0.92", "0"))
+        for result in (self.launch("-DraftAdapt 1"), self.launch(K3_DRAFT_ADAPT="1")):
+            self.assertEqual((result[0], result[6], result[-5]), ("0.9", "1", "0"))
+        cost = self.launch("-DraftCost 1", K3_DRAFT_ADAPT="1")
+        self.assertEqual((cost[0], cost[6], cost[-5]), ("0.7", "0", "1"))
+        self.assertEqual(self.launch("-Sessions 0")[-1], "0")
 
     def test_r28(self):
         opts = "-DraftCost 1 -DraftHead 1 -DraftLookup 1 -DraftStats 1 -DraftRestore 1 -DraftP 0.70"
@@ -74,7 +85,7 @@ function python {
 
     def test_inherited_opt_out(self):
         result = self.launch(K3_IO_ADAPT="0", K3_RA_CACHE="0")
-        self.assertEqual(result[:4], ["0.9", "7", "0", "0"])
+        self.assertEqual(result[:4], ["0.7", "7", "0", "0"])
 
     def test_explicit_r24_settings(self):
         result = self.launch("-DraftP 0.98 -DraftMax 3 -IoAdapt 0 -ReadAheadCache 0",
@@ -84,7 +95,9 @@ function python {
     def test_no_draft(self):
         for flag in ("-Cpu", "-NoDraft"):
             with self.subTest(flag=flag):
-                self.assertFalse(self.launch(flag)[4])
+                result = self.launch(flag)
+                self.assertFalse(result[4])
+                self.assertEqual(result[-1], "0")
 
 
 if __name__ == "__main__":

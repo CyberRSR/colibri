@@ -15,24 +15,53 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r27.4 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r27.4)**
-· [Kernel test instructions](docs/experiments/kimi-k31-coding-r27/README.md)
+**[Download r28.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r28.1)**
+· [DSpark results and tests](docs/experiments/kimi-k31-coding-r28/README.md)
 · [Setup and tuning](docs/kimi_k31_4090.md)
-· [r26.3 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r26.3)
-
-**[r28 test build](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r28)**
-compares six DSpark policies with the r27.4 coding settings. Extract it into
-a separate directory and run `RUN-R28-TESTS.cmd`. The [test guide](docs/experiments/kimi-k31-coding-r28/README.md)
-explains the per-depth results, FP32 verification and optional session recovery test.
-The full speed comparison is pending.
+· [r27.4 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r27.4)
 
 ### Latest Kimi K3.1 speed results
 
-**r27.4 selects MXFP4 D and dense INT4 up to 8 rows.** Start with
-`START-KIMI-K31-PRO.cmd`. The launcher uses 28 CPU workers, four readers
+**r28.1 speeds up replies after a saved chat reloads.** Start with
+`START-KIMI-K31-PRO.cmd`. The Windows launcher uses `cost70` for DSpark
+and saves up to 256 context rows per session boundary. The r28 executable
+and both CUDA DLLs are unchanged. The measurements below used a Ryzen 9
+7950X3D, 192 GiB DDR5, an RTX 4090 and four full NVMe mirrors.
+
+| Saved chat test | Recovery off | Recovery on | Less time |
+|---|---:|---:|---:|
+| Switch back, 96 tokens, fixed policy | 98.945 s | 69.422 s | 29.8% |
+| Restart, 96 tokens, fixed policy | 113.753 s | 84.986 s | 25.3% |
+| Restart, 24 tokens, cost70, mean of three pairs | 41.372 s | 30.450 s | **26.4%** |
+
+These are elapsed request times including startup on restart. The
+[first two tests](docs/experiments/kimi-k31-coding-r28/r28-sessions.csv)
+lowered the session minimum to 8 tokens for a 123-token prompt. The
+[three pairs](docs/experiments/kimi-k31-coding-r28/r28-restarts.csv)
+used the normal 1,024-token minimum and a 1,177-token prompt. All replies
+matched their references. Recovery helps when a matching saved prefix
+would otherwise leave DSpark waiting for context.
+
+| Coding task | r27.4 settings on r28 | cost70 | Throughput change |
+|---|---:|---:|---:|
+| Python, 836 tokens | 1.4857 | 1.4749 | −0.73% |
+| TypeScript, 1,024 tokens | 1.3989 | 1.4236 | +1.77% |
+| MiniSQL, 2,048 tokens | 1.4841 | 1.4823 | −0.12% |
+| **Total, 3,908 tokens** | **1.4611 tok/s** | **1.4649 tok/s** | **+0.26%** |
+
+Continuous generation was nearly tied. `cost70` saved 6.948 seconds over
+44 minutes, with only one fewer target step. Each task ran once per profile,
+so the ranking may change on a repeat. These [six coding profiles](docs/experiments/kimi-k31-coding-r28/r28-results.csv)
+ran without session recovery. Rates exclude startup, prefill and FP32 checks.
+All 18 texts matched r25. Separate checks of `cost70` matched the reference
+hashes for all 4,431 FP32 logit rows.
+
+### Earlier r27.3 kernel comparison
+
+**r27.4 selected MXFP4 D and dense INT4 up to 8 rows.** It used 28 CPU workers, four readers
 per NVMe, initial E/F/C/D weights of 1.2/1.2/1.1/0.5, adaptive prefetch
 with 8 rows, 8 candidates and a queue limit of 64, and DSpark 0.90 / 7.
-It uses the same executable and CUDA libraries as the [r27.3 full-model
+It used the same executable and CUDA libraries as the [r27.3 full-model
 comparison](docs/experiments/kimi-k31-coding-r27/r27.3-results.csv).
 
 | Coding task | Control A/4 | Previous default A/8 | New default D/8 |
@@ -124,14 +153,14 @@ between profiles. The first two outputs reached their token limits. The third fi
 and passed its ten unit tests. These runs test long answers to short prompts. Speed and
 quality on other requests, including long agent histories, need separate measurement.
 
-The launcher lets [DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark)
+The r25 launcher lets [DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark)
 propose up to seven tokens at a confidence threshold of 0.90. Kimi still verifies every
 proposal. Adaptive reads balance the drives, and idle prompt buffers hold more experts.
 The target model took 931 steps instead of 1,379. The drives supplied 14.7% fewer bytes
 per generated token. The engine binaries, quantization and API reasoning settings are unchanged.
 
 **Memory trade-off.** Final resident memory rose from 140.3 to 157.1 GB. For 139.0 GB
-and 1.3022 tok/s (+4.4% over r24), add `-DraftP 0.95 -ReadAheadCache 0`.
+and 1.3022 tok/s (+4.4% over r24), the r25 test used `-DraftP 0.95 -ReadAheadCache 0`.
 
 ### Run Kimi K3.1 Pro on Windows
 

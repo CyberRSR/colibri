@@ -110,8 +110,8 @@ param(
     # more; -DraftMax: the most guesses a step carries (each 0.43 GB of RAM)
     [string]$Draft = '',
     [switch]$NoDraft,
-    # See docs/experiments/kimi-k31-coding-r25 for the long coding runs.
-    [ValidateRange(0.5,1)][double]$DraftP = 0.90,
+    # r28 cost70 uses this floor before pricing prefixes of up to seven tokens.
+    [ValidateRange(0.5,1)][double]$DraftP = 0.70,
     [ValidateRange(1,7)][int]$DraftMax = 7,
     # No GPU: the dense matrices stay on the CPU (a CPU build, or to compare)
     [switch]$Cpu,
@@ -134,12 +134,13 @@ param(
     [ValidateRange(0,1)][int]$SharedDecode,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
     [ValidateRange(0,1)][int]$DraftAdapt,
-    # r28 experiments. The verified r27.4 fixed policy remains the default.
-    [ValidateRange(0,1)][int]$DraftCost = 0,
+    # r28.1 defaults. -DraftCost 0 returns to the fixed 0.90 floor unless -DraftP is explicit.
+    [ValidateRange(0,1)][int]$DraftCost = 1,
     [ValidateRange(0,1)][int]$DraftHead = 0,
     [ValidateRange(0,1)][int]$DraftLookup = 0,
-    [ValidateRange(0,1)][int]$DraftStats = 0,
-    [ValidateRange(0,1)][int]$DraftRestore = 0,
+    [ValidateRange(0,1)][int]$DraftStats = 1,
+    # Save up to 256 DSpark input rows at each disk session boundary.
+    [ValidateRange(0,1)][int]$DraftRestore = 1,
     # Tune mirror shares from actual read times and cap queued speculative reads.
     [ValidateRange(0,1)][int]$IoAdapt = 1,
     # D/8 won the r27.3 coding comparison with four readers and passed all three FP32 checks.
@@ -218,9 +219,12 @@ if (!$NoDraft -and !$Cpu) {
     }
 }
 $env:K3_DRAFT = $draftDir
+if ($PSBoundParameters.ContainsKey('DraftAdapt')) { $env:K3_DRAFT_ADAPT = [string]$DraftAdapt }
+if ($env:K3_DRAFT_ADAPT -eq '1' -and !$PSBoundParameters.ContainsKey('DraftCost')) { $DraftCost = 0 }
+if (!$DraftCost -and !$PSBoundParameters.ContainsKey('DraftP')) { $DraftP = 0.90 }
+if (!$draftDir -or !$Sessions) { $DraftRestore = 0 }
 $env:K3_DRAFT_P = $DraftP.ToString([Globalization.CultureInfo]::InvariantCulture)
 $env:K3_DRAFT_MAX = [string]$DraftMax
-if ($PSBoundParameters.ContainsKey('DraftAdapt')) { $env:K3_DRAFT_ADAPT = [string]$DraftAdapt }
 if (($DraftHead -or $DraftLookup) -and !$DraftCost) { throw 'Use -DraftCost 1 with -DraftHead or -DraftLookup' }
 if ($DraftCost) { $env:K3_DRAFT_ADAPT = '0' }
 $env:K3_DRAFT_COST = [string]$DraftCost
@@ -301,7 +305,7 @@ Write-Host "K3.1's index scores and picks: $(if ($indexerOnGpu) { 'on the GPU (k
 Write-Host "Context $Context tokens, replies up to $MaxOutput tokens, prompt steps of $Chunk (read-ahead $($env:K3_READAHEAD_GB) GB), $Photos photos (the system prompt's end and the turns')"
 Write-Host "Dense matrices' quantization: $(if ($NoDenseCache) { 'from the checkpoint at every start (-NoDenseCache)' } else { 'kept in ' + $(if ($DenseCache) { $DenseCache } else { Join-Path $ModelDir 'k3_dense_cache.bin' }) + ' (33 GB, written by the first start)' })"
 Write-Host "Conversations kept aside: $(if ($Sessions -gt 0) { "up to $Sessions, in $sessionPath (up to $SessionDiskGB GB), none in RAM" } else { 'off (-Sessions 0)' })"
-Write-Host "Draft model: $(if ($draftDir) { "$draftDir -- up to $DraftMax guesses per step, DSpark threshold $DraftP, cost $DraftCost, confidence head $DraftHead, lookup $DraftLookup" } elseif ($NoDraft) { 'off (-NoDraft)' } else { 'none (Inferact/Kimi-K3.1-Pro-DSpark beside the model as <ModelDir>-DSpark turns it on)' })"
+Write-Host "Draft model: $(if ($draftDir) { "$draftDir -- up to $DraftMax guesses per step, DSpark threshold $DraftP, cost $DraftCost, confidence head $DraftHead, lookup $DraftLookup, session recovery $DraftRestore" } elseif ($NoDraft) { 'off (-NoDraft)' } else { 'none (Inferact/Kimi-K3.1-Pro-DSpark beside the model as <ModelDir>-DSpark turns it on)' })"
 Write-Host "API: http://127.0.0.1:$Port/v1, model $ModelId"
 & python (Join-Path $EngineDir 'coli') serve --model $ModelDir --ram $RamGB --ctx $Context `
     --ngen $MaxOutput --host 127.0.0.1 --port $Port --model-id $ModelId --kv-slots 1 `
