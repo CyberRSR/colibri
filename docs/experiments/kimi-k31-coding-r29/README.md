@@ -1,11 +1,87 @@
 # Kimi K3.1 Pro r29 on the Ryzen 9 7950X3D
 
-This test release keeps the r28.1 launcher defaults. It targets a Windows host with
+The r29 experiment and r29.1 release target a Windows host with
 16 cores, 32 logical processors, two L3 groups, 192 GiB of RAM, one RTX 4090 and
 four complete SSD copies. The tests use D/8, DSpark cost70 with up to seven drafts,
 four readers per drive, adaptive prefetch, 174 GB for the process and initial
 mirror weights `1.2;1.2;1.1;0.5`. The engine still checks every draft. File
 layout and the final order of addition within each token stay unchanged.
+
+## Full coding results, 21 December 2026
+
+**r29.1 selects `lp16` on the tested host.** It ships the r29 executable and
+CUDA DLLs used for both series. The [launcher guide](../../kimi_k31_4090.md)
+lists the defaults and overrides. The benchmark still uses `stock` as its
+first profile to preserve the original comparison.
+
+| Series | Profile | Decode s | tok/s | Gain over stock | Startup + prefill + decode s |
+|---|---|---:|---:|---:|---:|
+| CPU | stock | 2,685.796 | 1.4551 | — | 2,829.28 |
+| CPU | cores16 | 2,622.648 | 1.4901 | +2.41% | 2,769.40 |
+| CPU | **split16** | 2,620.376 | **1.4914** | **+2.50%** | 2,768.66 |
+| CPU | pipe16 | 2,623.955 | 1.4894 | +2.36% | 2,774.49 |
+| CPU | fused128 | 2,647.439 | 1.4761 | +1.45% | 2,796.57 |
+| Memory | stock | 2,690.855 | 1.4523 | — | 2,831.40 |
+| Memory | split16 | 2,583.563 | 1.5126 | +4.15% | 2,728.02 |
+| Memory | fused128 | 2,584.700 | 1.5120 | +4.11% | 2,726.67 |
+| Memory | **lp16** | 2,570.213 | **1.5205** | **+4.69%** | 2,718.00 |
+| Memory | lp32 | 2,592.465 | 1.5074 | +3.80% | 2,736.31 |
+
+Each row covers 3,908 tokens from three separate processes with greedy
+decoding, thinking off and no saved conversation. The control used the r28.1
+CPU settings on the same r29 executable. CPU sampling was on for every job.
+[All 18 totals](r29-totals.csv) use the ratio of summed tokens to summed
+decode time. Compare within each series. Each task ran once per profile
+per series. A repeat may reorder close results.
+
+| Memory series | Tokens | stock tok/s | split16 tok/s | fused128 tok/s | lp16 tok/s | lp16 vs stock |
+|---|---:|---:|---:|---:|---:|---:|
+| Python | 836 | 1.4474 | 1.5198 | 1.5243 | **1.5349** | +6.04% |
+| TypeScript | 1,024 | 1.4110 | 1.4462 | 1.4528 | **1.4707** | +4.23% |
+| MiniSQL | 2,048 | 1.4760 | **1.5452** | 1.5382 | 1.5407 | +4.38% |
+
+* With ordinary pages, `split16` beat `stock` on each task in both series.
+  In the CPU series, pinning 16 workers with unconstrained readers was
+  already within 2.3 seconds of `split16`. Pinning 24 or 28 workers slowed
+  down the complete profiles.
+* The closest comparison for large pages is `fused128` to `lp16` in the
+  memory series. The same schedule gained 0.56% (14.49 seconds), with 11
+  fewer target steps. Relative to `split16`, `lp16` gained 0.52%. The
+  incremental benefit of large pages alone remains uncertain.
+* Against `stock`, `lp16` saved 120.642 seconds of decode. The sum of startup,
+  prefill and decode fell by 113.40 seconds, or 4.00%. Startup took 7.94
+  seconds longer over three processes. The [phase data](r29-cpu.csv) show
+  910 mappings of 18 MiB each (15.996 GiB), 16 bound readers, no allocation
+  errors and at least 18 GiB of physical RAM free at the end of each of the
+  three timed `lp16` runs.
+* Weighted by output tokens, CPU routed experts fell from 474.5 to 460.4
+  ms/token, attention from 85.6 to 75.6 and shared experts from 40.5 to
+  36.8. Waiting for reads rose from 36.4 to 38.6 ms/token. SSD traffic
+  stayed close to 12.64 GB/token. The expert kernels still take about 70%
+  of decode time. Measured weight payload per CPU wave second rose from
+  40.06 to 41.06 GB/s. This includes cache reuse.
+
+### Output checks and exclusions
+
+The [per-run table](r29-results.csv) includes 54 ranked speed runs, six
+separate FP32 verification runs and three excluded Python runs. The runner
+skipped the two remaining tasks for each excluded profile. This accounts
+for 27 of 30 planned speed jobs ranked in the first series and 27 of 33 in
+the second. Both finished with exclusions.
+
+All 54 ranked texts matched the [r25 references](../kimi-k31-coding-r25/results.csv).
+Both finalists matched the text and FP32 hashes for all three tasks in
+separate runs (996 Python, 1,178 TypeScript and 2,257 MiniSQL logit rows
+per finalist). The runner hashes each FP32 dump before discarding it.
+The release check re-read the output bytes and logs and compared the stored
+hashes. These checks cover the tested prompts and decoding settings.
+
+* `split28` produced 858 tokens on Python instead of 836. Its generated
+  unit tests differed. The cause remains open. The launcher avoids this
+  combination when given `-Threads 28`.
+* `lp64` and `lpAll` matched the Python text but Windows returned error
+  1450 after 57.059 and 58.395 GiB of large pages, respectively. The engine
+  continued with ordinary allocations. Neither partial pool qualified.
 
 ## Run the comparisons
 
@@ -33,7 +109,7 @@ A completed job is reused. An interrupted one restarts with a fresh log.
 At the previous full coding rate of about 1.46 tok/s, allow roughly 9 hours
 for the main series and 10 hours for the memory series, including verification.
 Actual times will vary. To confirm a small lead, repeat just the finalists, for
-example `RUN-R29-TESTS.cmd --profiles stock split16 fused128 --repeat 2`.
+example `RUN-R29-TESTS.cmd --profiles stock split16 fused128 lp16 --repeat 2`.
 Even passes reverse the order. The short `--screen` option uses 320 MiniSQL
 tokens and cannot select a winner.
 
@@ -85,7 +161,7 @@ logical processors and lets Windows place the readers.
 
 | PowerShell option | Environment | Values |
 |---|---|---|
-| Threads | OMP_NUM_THREADS | Decode workers, normally 28 |
+| Threads | OMP_NUM_THREADS | Decode workers, 16 in r29.1 |
 | PrefillThreads | K3_PREFILL_THREADS | 0 follows Threads, 1–32 selects prefill workers |
 | CpuPin | K3_CPU_PIN | 1 alternates L3 domains and fills physical cores before siblings |
 | IoSeparate | K3_IO_SEPARATE | 1 restricts readers to the remaining logical processors, requires CpuPin |
@@ -107,8 +183,9 @@ protects the quantized input. The output ranges are disjoint. Large prefill
 waves keep the existing quantization and GPU feeder.
 
 [Windows large pages](https://learn.microsoft.com/en-us/windows/win32/memory/large-page-support)
-require the process token to have the lock-memory privilege. r29 attempts
-to enable it only for an explicit request. No account policy changes are made.
+require the process token to have the lock-memory privilege. The engine enables
+it for the process when the requested limit is positive. No account policy
+changes are made.
 CUDA staging gets priority. The engine requests one mapping per eligible
 slot on first use, allowing prompt or KV growth to release individual slots.
 It reserves space for rounding, stops requesting large pages after an allocation

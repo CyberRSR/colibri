@@ -287,9 +287,11 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 
 ## Environment variables
 
-The table gives the native engine defaults. The [K3.1 r28.1 Windows launcher](kimi_k31_4090.md)
+The table gives the native engine defaults. The [K3.1 r29.1 Windows launcher](kimi_k31_4090.md)
 selects MXFP4 D, dense INT4 up to eight rows, four readers per drive and
-adaptive prefetch. It sets `K3_DRAFT_P=0.70`, `K3_DRAFT_MAX=7`,
+adaptive prefetch. On the tested 7950X3D it pins 16 workers, separates SSD
+readers and uses 128-row blocks with a 16 GiB large-page cap. It sets
+`K3_DRAFT_P=0.70`, `K3_DRAFT_MAX=7`,
 `K3_DRAFT_COST=1`, `K3_DRAFT_RESTORE=1`, `K3_DRAFT_STATS=1`,
 `K3_IO_ADAPT=1` and `K3_RA_CACHE=1` for long code generation.
 

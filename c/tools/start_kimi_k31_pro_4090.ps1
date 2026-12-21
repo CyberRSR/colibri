@@ -21,15 +21,15 @@ param(
     [string]$ModelId = 'kimi-k3.1-pro',
     # The whole process's RAM ceiling, GB: the expert cache gets what the rest leaves
     [ValidateRange(16,190)][double]$RamGB = 174,
-    [ValidateRange(1,32)][int]$Threads = 28,
-    # r29 CPU experiments. Zero keeps the r28.1 policy.
+    # r29.1 lp16 on the 7950X3D. One worker per core, readers on the SMT siblings.
+    [ValidateRange(1,32)][int]$Threads = 16,
     [ValidateRange(0,32)][int]$PrefillThreads = 0,
-    [ValidateSet(0,1)][int]$CpuPin = 0,
-    [ValidateSet(0,1)][int]$IoSeparate = 0,
-    [ValidateSet(0,32,64,128,256)][int]$WaveRows = 0,
-    [ValidateSet(0,1,2)][int]$WaveMode = 0,
-    [ValidateSet(0,1)][int]$CpuStats = 0,
-    [ValidateRange(0,1024)][int]$LargePagesGB = 0,
+    [ValidateSet(0,1)][int]$CpuPin = 1,
+    [ValidateSet(0,1)][int]$IoSeparate = 1,
+    [ValidateSet(0,32,64,128,256)][int]$WaveRows = 128,
+    [ValidateSet(0,1,2)][int]$WaveMode = 1,
+    [ValidateSet(0,1)][int]$CpuStats = 1,
+    [ValidateRange(0,1024)][int]$LargePagesGB = 16,
     # Readers per drive; 0: the engine's choice -- 2, or 3 when the files are on both drives (a third
     # reader slowed the cut layout's decode and sped up the copies')
     [ValidateRange(0,8)][int]$IoPerDrive = 4,
@@ -156,6 +156,20 @@ param(
     [ValidateSet(4,8)][int]$I4Rows = 8
 )
 $ErrorActionPreference = 'Stop'
+# Keep the tested combination together. Avoid enabling split28 implicitly when
+# an older command requests 28 threads. The native engine checks the L3 masks.
+$useLp16 = $CpuPin -and $Threads -eq 16 -and $PrefillThreads -in @(0,16) -and
+    $env:COLI_OMP_SPIN -ne '0' -and [Environment]::OSVersion.Platform -eq 'Win32NT' -and
+    [Environment]::ProcessorCount -eq 32 -and
+    [Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity.ToInt64() -eq 4294967295L
+if (!$useLp16) {
+    if (!$PSBoundParameters.ContainsKey('CpuPin')) { $CpuPin = 0 }
+    if (!$PSBoundParameters.ContainsKey('IoSeparate')) { $IoSeparate = 0 }
+    if (!$PSBoundParameters.ContainsKey('WaveRows')) { $WaveRows = 0 }
+    if (!$PSBoundParameters.ContainsKey('WaveMode')) { $WaveMode = 0 }
+    if (!$PSBoundParameters.ContainsKey('CpuStats')) { $CpuStats = 0 }
+    if (!$PSBoundParameters.ContainsKey('LargePagesGB')) { $LargePagesGB = 0 }
+}
 if ($IoSeparate -and (!$CpuPin -or [Math]::Max($Threads,$PrefillThreads) -ge 32)) {
     throw 'IoSeparate needs -CpuPin 1 and fewer than 32 compute threads in each phase.'
 }

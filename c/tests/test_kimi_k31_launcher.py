@@ -51,7 +51,7 @@ function python {
     $global:LASTEXITCODE = 0
 }
 & ./tools/start_kimi_k31_pro_4090.ps1 -ModelDir ./model -ShardDir '' -NoFill """ + flags
-            env = {k: v for k, v in os.environ.items() if not k.startswith("K3_")}
+            env = {k: v for k, v in os.environ.items() if not k.startswith("K3_") and k != "COLI_OMP_SPIN"}
             if cpu:
                 env["TEST_K31_CPU"] = "1"
             out = subprocess.check_output(
@@ -62,7 +62,7 @@ function python {
     def test_coding_defaults(self):
         self.assertEqual(self.launch(), ["0.7", "7", "1", "1", True, False, "0",
                                          "8", "", "64", "1", "1", "D", "8", "4",
-                                         "28", "1.2;1.2;1.1;0.5", "1", "1", "0", "0", "1", "1"])
+                                         "16", "1.2;1.2;1.1;0.5", "1", "1", "0", "0", "1", "1"])
 
     def test_fixed_and_legacy_adapt(self):
         fixed = self.launch("-DraftCost 0 -DraftRestore 0 -DraftStats 0")
@@ -82,10 +82,29 @@ function python {
         self.assertEqual(result[0], "0.7")
 
     def test_r29(self):
-        self.assertEqual(self.launch(cpu=True), ["28"]+["0"]*7)
         opts = ("-Threads 24 -PrefillThreads 16 -CpuPin 1 -IoSeparate 1 "
                 "-WaveRows 64 -WaveMode 2 -CpuStats 1 -LargePagesGB 16")
         self.assertEqual(self.launch(opts,cpu=True), ["24","16","1","1","64","2","1","16"])
+
+    def test_r291_defaults(self):
+        # A restricted process or a smaller machine must still be able to launch.
+        use_lp16 = False
+        if os.name == "nt" and os.cpu_count() == 32:
+            import ctypes
+            mask, system = ctypes.c_size_t(), ctypes.c_size_t()
+            self.assertTrue(ctypes.windll.kernel32.GetProcessAffinityMask(
+                ctypes.c_void_p(-1), ctypes.byref(mask), ctypes.byref(system)))
+            use_lp16 = mask.value == 0xffffffff
+        expected = ["16","0","1","1","128","1","1","16"] if use_lp16 else ["16"] + ["0"]*7
+        self.assertEqual(self.launch(cpu=True), expected)
+        self.assertEqual(self.launch("-LargePagesGB 0", cpu=True), expected[:-1] + ["0"])
+        self.assertEqual(self.launch("-CpuPin 0", cpu=True), ["16"] + ["0"]*7)
+        self.assertEqual(self.launch(cpu=True, COLI_OMP_SPIN="0"), ["16"] + ["0"]*7)
+        for n in (28, 32):
+            self.assertEqual(self.launch(f"-Threads {n}", cpu=True), [str(n)] + ["0"]*7)
+        self.assertEqual(self.launch("-PrefillThreads 32", cpu=True), ["16","32"] + ["0"]*6)
+        split = "-CpuPin 1 -IoSeparate 1 -WaveMode 0 -WaveRows 0 -LargePagesGB 0 -CpuStats 1"
+        self.assertEqual(self.launch(split, cpu=True), ["16","0","1","1","0","0","1","0"])
 
     def test_r27(self):
         self.assertEqual(self.launch("-MxKernel f -I4Rows 4 -IoPerDrive 3")[12:15], ["F", "4", "3"])

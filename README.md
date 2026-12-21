@@ -15,31 +15,46 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r28.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r28.1)**
-· [DSpark results and tests](docs/experiments/kimi-k31-coding-r28/README.md)
+**[Download r29.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r29.1)**
+· [Full results and test guide](docs/experiments/kimi-k31-coding-r29/README.md)
 · [Setup and tuning](docs/kimi_k31_4090.md)
-· [r27.4 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r27.4)
-
-### r29 CPU and memory preview
-
-[Download the r29 test build](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r29)
-and extract it separately. The [test guide and measurements](docs/experiments/kimi-k31-coding-r29/README.md)
-cover CPU placement across the two L3 groups, expert scheduling and Windows large pages.
-The launcher keeps the r28.1 defaults.
-
-In one **32-token Python check with FP32 logging**, `fused128` reached 1.3123 tok/s
-against 1.2434 for `stock` on the same r29 executable (+5.54%). The combined
-`pipe64lp` profile reached 1.0739 tok/s. All three produced the same text and
-193 FP32 rows as r28.1. The full coding comparison is pending. Run
-`RUN-R29-TESTS.cmd` first, then `RUN-R29-MEMORY.cmd` separately.
+· [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r28.1)
 
 ### Latest Kimi K3.1 speed results
 
-**r28.1 speeds up replies after a saved chat reloads.** Start with
-`START-KIMI-K31-PRO.cmd`. The Windows launcher uses `cost70` for DSpark
-and saves up to 256 context rows per session boundary. The r28 executable
-and both CUDA DLLs are unchanged. The measurements below used a Ryzen 9
-7950X3D, 192 GiB DDR5, an RTX 4090 and four full NVMe mirrors.
+**r29.1 generated 3,908 coding tokens in 42 min 50 s, saving 2 min 1 s.**
+Run `START-KIMI-K31-PRO.cmd`. On the Ryzen 9 7950X3D with 192 GiB DDR5,
+one RTX 4090 and four NVMe mirrors, the launcher selects `lp16`. It pins
+one worker to each physical core, leaves the other logical processors for
+SSD readers and uses 128-row blocks with a 16 GiB large-page limit.
+
+| Memory series | r28.1 settings on r29 | lp16 | Throughput change |
+|---|---:|---:|---:|
+| Python, 836 tokens | 1.4474 | 1.5349 | +6.04% |
+| TypeScript, 1,024 tokens | 1.4110 | 1.4707 | +4.23% |
+| MiniSQL, 2,048 tokens | 1.4760 | 1.5407 | +4.38% |
+| **Total, 3,908 tokens** | **1.4523 tok/s** | **1.5205 tok/s** | **+4.69%** |
+
+The [two series](docs/experiments/kimi-k31-coding-r29/r29-totals.csv) used the
+same r29 executable. Rates divide tokens by total decode time, excluding
+startup, prefill and FP32 checks. With ordinary pages, `split16` won the
+CPU series (+2.50%) and gained 4.15% in the memory series. In the latter,
+`lp16` led `split16` by 0.52% and the otherwise identical `fused128` by
+0.56%. Each profile ran once per task per series. The small differences
+between finalists may vary on repeat.
+
+All 54 [ranked outputs](docs/experiments/kimi-k31-coding-r29/r29-results.csv)
+matched the r25 references. Separate checks for `split16` and `lp16` matched
+all three text hashes and the FP32 hashes over 4,431 rows each. The runner
+excluded `split28` after a different Python reply and `lp64` and `lpAll` after
+Windows rejected further large-page allocations. Use `-LargePagesGB 0` for
+ordinary pages or `-Threads 28` for the previous CPU settings.
+
+### r28.1 saved chats and DSpark
+
+The launcher retains `cost70` and saves up to 256 context rows per session
+boundary. The [r28.1 measurements](docs/experiments/kimi-k31-coding-r28/README.md)
+below used the same hardware.
 
 | Saved chat test | Recovery off | Recovery on | Less time |
 |---|---:|---:|---:|
