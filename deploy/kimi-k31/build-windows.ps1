@@ -100,6 +100,8 @@ try {
     }
     $flags = @('CUDA_DLL=1', 'ARCH=native', 'VK=0')
     Run 'kimi_k3.exe (MinGW-w64)' { & $make kimi_k3.exe @flags }
+    Run 'K3.1 CPU wave and RAM checks (build)' { & $make tests/test_k31_decode.exe @flags }
+    if (!$SkipTests) { Run 'K3.1 CPU bit equality' { & .\tests\test_k31_decode.exe } }
     if (!$SkipTests) {
         $hasNumpy = $true
         & $python -c "import numpy" 2>$null
@@ -143,6 +145,7 @@ try {
 
 if ($NoCopy) { Write-Host 'Built (not copied: -NoCopy).'; exit 0 }
 if (!(Test-Path -LiteralPath $Bundle -PathType Container)) { throw "no install at $Bundle (pass -Bundle)" }
+Copy-Item -LiteralPath (Join-Path $c 'tests\test_k31_decode.exe') -Destination (Join-Path $Bundle 'test_k31_decode.exe') -Force
 $files = @('kimi_k3.exe', 'coli_cuda_k3.dll')
 if ($CudaDll) { $files += 'coli_cuda.dll' }
 foreach ($f in $files) { Copy-Item -LiteralPath (Join-Path $c $f) -Destination (Join-Path $Bundle $f) -Force }

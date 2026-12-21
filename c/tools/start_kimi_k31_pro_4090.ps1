@@ -22,6 +22,14 @@ param(
     # The whole process's RAM ceiling, GB: the expert cache gets what the rest leaves
     [ValidateRange(16,190)][double]$RamGB = 174,
     [ValidateRange(1,32)][int]$Threads = 28,
+    # r29 CPU experiments. Zero keeps the r28.1 policy.
+    [ValidateRange(0,32)][int]$PrefillThreads = 0,
+    [ValidateSet(0,1)][int]$CpuPin = 0,
+    [ValidateSet(0,1)][int]$IoSeparate = 0,
+    [ValidateSet(0,32,64,128,256)][int]$WaveRows = 0,
+    [ValidateSet(0,1,2)][int]$WaveMode = 0,
+    [ValidateSet(0,1)][int]$CpuStats = 0,
+    [ValidateRange(0,1024)][int]$LargePagesGB = 0,
     # Readers per drive; 0: the engine's choice -- 2, or 3 when the files are on both drives (a third
     # reader slowed the cut layout's decode and sped up the copies')
     [ValidateRange(0,8)][int]$IoPerDrive = 4,
@@ -148,6 +156,9 @@ param(
     [ValidateSet(4,8)][int]$I4Rows = 8
 )
 $ErrorActionPreference = 'Stop'
+if ($IoSeparate -and (!$CpuPin -or [Math]::Max($Threads,$PrefillThreads) -ge 32)) {
+    throw 'IoSeparate needs -CpuPin 1 and fewer than 32 compute threads in each phase.'
+}
 $EngineDir = Split-Path -Parent $PSScriptRoot
 $need = @('kimi_k3.exe', 'coli')
 if (!$Cpu) { $need += 'coli_cuda.dll' }
@@ -275,6 +286,13 @@ $env:K3_SESSIONS = [string]$Sessions
 $env:K3_SESSION_DIR = $(if ($Sessions -gt 0) { $sessionPath } else { '' })
 $env:K3_SESSION_DISK_GB = [string]$SessionDiskGB
 $env:OMP_NUM_THREADS = [string]$Threads
+$env:K3_PREFILL_THREADS = [string]$PrefillThreads
+$env:K3_CPU_PIN = [string]$CpuPin
+$env:K3_IO_SEPARATE = [string]$IoSeparate
+$env:K3_WAVE_ROWS = [string]$WaveRows
+$env:K3_WAVE_MODE = [string]$WaveMode
+$env:K3_CPU_STATS = [string]$CpuStats
+$env:K3_LARGE_PAGES_GB = [string]$LargePagesGB
 $env:COLI_NO_OMP_TUNE = '1'
 $env:COLI_VULKAN = '0'
 $env:COLI_CUDA = '0'                   # the launcher's own GPU tier is for other engines
@@ -299,6 +317,7 @@ if ($shardDirs.Count) {
 }
 Write-Host "Requested adaptive mirror reads (K3_IO_ADAPT) $env:K3_IO_ADAPT, idle read-ahead cache (K3_RA_CACHE) $env:K3_RA_CACHE"
 Write-Host "Kimi K3.1 requested MXFP4 kernel $env:K3_MX_KERNEL, dense INT4 up to $env:K3_I4_ROWS rows"
+Write-Host "CPU prefill $(if ($PrefillThreads) { $PrefillThreads } else { $Threads }), decode $Threads, pin $CpuPin, separate readers $IoSeparate, wave rows $WaveRows, mode $WaveMode, Large Pages limit $LargePagesGB GiB"
 Write-Host "Prefetch rows $(if ($env:K3_PREFETCH_ROWS) { $env:K3_PREFETCH_ROWS } else { 4 }), candidates $(if ($env:K3_PREFETCH_TOP) { $env:K3_PREFETCH_TOP } else { 'auto' }), queue limit $(if ($env:K3_PREFETCH_LIMIT) { $env:K3_PREFETCH_LIMIT } else { 64 }), adaptive window $(if ($env:K3_PREFETCH_ADAPT -eq '1') { 'requested' } else { 'off' })"
 Write-Host "RAM $RamGB GB, CPU $Threads, readers $(if ($IoPerDrive -gt 0) { $IoPerDrive } else { '2 (3 with the files on both drives)' }) per drive, prefetch $Prefetch, $(if ($env:K3_CUDA_DENSE -eq '1') { "dense matrices on the GPU up to $DenseGB GiB" } else { 'dense matrices on the CPU' })$(if ($env:K3_GPU_EXPERTS -eq '1') { ', a prompt step''s experts on the GPU too' })"
 Write-Host "K3.1's index scores and picks: $(if ($indexerOnGpu) { 'on the GPU (k3cu_dsa_mask)' } elseif ($Cpu -or $CpuExperts) { 'on the CPU, as asked' } else { 'ON THE CPU: a long prompt waits here, see coli_cuda_k3.dll' })"

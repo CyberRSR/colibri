@@ -71,7 +71,8 @@ def options(argv=None, *, suite=None):
     p.add_argument("--cache", type=Path, help="Defaults to the model's existing k3_dense_cache.bin")
     p.add_argument("--mirrors", default=MIRRORS)
     p.add_argument("--splits", default="1.2;1.2;1.1;0.5", help="Initial weights in model and mirror order")
-    p.add_argument("--profiles", nargs="+", choices=presets, default=list(presets) if suite else DEFAULT_PROFILES)
+    p.add_argument("--profiles", nargs="+", choices=presets,
+                   default=getattr(suite, "DEFAULT_PROFILES", list(presets)) if suite else DEFAULT_PROFILES)
     p.add_argument("--sweep", choices=SWEEPS, help="Vary one setting of the first selected profile")
     p.add_argument("--repeat", type=int, default=1, help="Reverse profile order on even passes")
     p.add_argument("--check-logits", action="store_true", help="Write, hash and discard one FP32 dump at a time")
@@ -81,7 +82,8 @@ def options(argv=None, *, suite=None):
     tasks.add_argument("--smoke", action="store_true", help="32 Python tokens")
     p.add_argument("--resume", type=Path, help="Restore the original schedule from this session's plan.json")
     p.add_argument("--verify-only", action="store_true", help="Recheck saved runs without launching the model")
-    p.add_argument("--output", type=Path, default=ENGINE / ("bench-r28" if suite else "bench-r27"),
+    version = getattr(suite, "VERSION", "r28" if suite else "r27")
+    p.add_argument("--output", type=Path, default=ENGINE / ("bench-" + version),
                    help="Parent for timestamped sessions")
     p.add_argument("--dry-run", action="store_true", help="Check files and print plan without starting the model")
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -270,7 +272,10 @@ def parse(log, raw, cfg, task, limit, dump=None):
         raise ValueError(f"Missing runtime K3 CUDA expert statistic, got: {expert_lines[0]}")
     match(r"K3_RA_CACHE: up to [1-9]\d*")
     match(rf"expert readers: {4*int(cfg['K3_IO_PER_DRIVE'])} on 4 device")
-    match(rf"spinning team: {int(cfg['OMP_NUM_THREADS'])} threads")
+    if "K3_CPU_STATS" in cfg:
+        match(r"spinning team: [1-9]\d* threads")
+    else:
+        match(rf"spinning team: {int(cfg['OMP_NUM_THREADS'])} threads")
     draft = match(r"\[K3-DRAFT\] on: .*probability is ([\d.]+) .*at most (\d+) a step")
     if float(draft[1]) != float(cfg["K3_DRAFT_P"]) or draft[2] != cfg["K3_DRAFT_MAX"]:
         raise ValueError("DSpark settings mismatch")
@@ -320,16 +325,24 @@ def parse(log, raw, cfg, task, limit, dump=None):
     if "K3_DRAFT_STATS" in cfg:
         from bench_kimi_k31_r28 import draft_stats
         result.update(draft_stats(log, cfg, result))
+    if "K3_CPU_STATS" in cfg:
+        from bench_kimi_k31_r29 import cpu_stats
+        result.update(cpu_stats(log, cfg, result))
     return result
 
 def validate(row, task, limit, earlier):
     """Compare full and 320-token runs to published hashes, smoke to its local first run."""
     ref = reference(task, limit)
+    if limit == 32 and "K3_CPU_STATS" in row:
+        from bench_kimi_k31_r29 import SMOKE
+        ref = SMOKE
     if ref:
         if (row["tokens"], row["prompt"], row["eos"]) != tuple(int(ref[k]) for k in ("tokens", "prompt_tokens", "eos")):
             raise QualityError(f"{task} sequence length differs from r25")
     else:
         ref = next((r for r in earlier if r["task"] == task), None)
+    if row.get("cpu_ineligible"):
+        raise QualityError(row["cpu_ineligible"])
     if not row["output_sha256"]:
         raise ValueError(f"{task} has no output digest")
     if ref:
@@ -377,8 +390,10 @@ def save_report(folder, plan, rows, status, rejected=None):
     lines = [f"Kimi K3.1 Pro {version}   {mode}   {status}   {len(rows)}/{len(plan['jobs'])}",
              f"Session {folder.name}   generated {datetime.now().astimezone().isoformat(timespec='seconds')}",
              "RAM bandwidth assumption 75 GB/s   mirror weights " + plan["splits"],
-             "Reference hashes: r25 results.csv (32-token smoke uses first local run).",
-             "First profile is the local baseline. " + ("fixed uses r27.4 settings." if version == "r28"
+             "Reference hashes: r25 results.csv " + ("(32-token smoke uses r28.1)." if version == "r29"
+                                                       else "(32-token smoke uses first local run)."),
+             "First profile is the local baseline. " + ("stock uses r28.1 settings." if version == "r29"
+                                                        else "fixed uses r27.4 settings." if version == "r28"
                                                         else "base uses r25 prefetch, r27 uses r26.3 prefetch."),
              "Decode times exclude startup and prefill.",
              *[f"{name}  {value}" for name, value in plan["hashes"].items()], ""]
@@ -406,13 +421,16 @@ def save_report(folder, plan, rows, status, rejected=None):
     if plan["check_logits"]:
         lines += ["", "Timing includes the FP32 dump. Use speed runs to select settings."]
     if rejected:
-        lines += ["", "Excluded from recommendations after a quality mismatch (including earlier attempts):"]
+        lines += ["", "Excluded after failed verification (including earlier attempts):"]
         lines += [f"{name}   {reason}" for name, reason in rejected.items()]
     if status not in ("COMPLETE", "FINISHED WITH EXCLUSIONS"):
         lines += ["", "Partial run. See progress.log for the current stage or exception."]
-    if version == "r28" and rows:
+    if version in ("r28", "r29") and rows:
         from bench_kimi_k31_r28 import draft_report
         lines += draft_report(folder, rows)
+    if version == "r29" and rows:
+        from bench_kimi_k31_r29 import cpu_report
+        lines += cpu_report(folder, rows)
     write(folder / "summary.log", "\n".join(lines) + "\n")
     if rows:
         with (folder / "results.tmp").open("w", encoding="utf-8", newline="") as out:
@@ -477,9 +495,12 @@ def write_recommendation(folder, plan, rows, rejected, checks):
                   SharedDecode=cfg.get("K3_SHARED_DECODE", "0"),
                   MxKernel=cfg.get("K3_MX_KERNEL", "A"), I4Rows=cfg.get("K3_I4_ROWS", "8"))
     version = plan.get("version", "r27.3")
-    if version == "r28":
+    if version in ("r28", "r29"):
         values.update(DraftCost=cfg["K3_DRAFT_COST"], DraftHead=cfg["K3_DRAFT_HEAD"],
                       DraftLookup=cfg["K3_DRAFT_LOOKUP"], DraftStats="1")
+    if version == "r29":
+        from bench_kimi_k31_r29 import PS_FLAGS
+        values.update({k:cfg[v] for k,v in PS_FLAGS.items()})
     flags = " ".join(f"-{k} {v}" for k, v in values.items())
     lines = [
         f"# Fastest eligible profile {winner} at {rate:.4f} tok/s. Output and FP32 hashes matched.",
@@ -634,7 +655,7 @@ def main(args):
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         folder = parent / (stamp + ("-quality" if args.check_logits else "-speed"))
         plan_path = folder / "plan.json"
-    version = "r28" if args.suite else "r27"
+    version = getattr(args.suite, "VERSION", "r28" if args.suite else "r27")
     print(f"{version}: {len(schedule)} runs, {', '.join(chosen)}, weights {args.splits}", flush=True)
     hashes = preflight(args)
     plan = dict(profiles=chosen, jobs=[list(j) for j in schedule], hashes=hashes, splits=args.splits,
@@ -707,6 +728,9 @@ def main(args):
             for i, job in enumerate(schedule, 1):
                 tag, _, task, limit, profile = job
                 tell(f"[{i}/{len(schedule)}] {tag}")
+                if version == "r29" and profile in rejected and not (folder / (tag + ".json")).exists():
+                    tell("SKIP excluded " + profile)
+                    continue
                 try:
                     row = checked_run(args, folder, job, chosen[profile], rows, tell)
                 except QualityError as exc:

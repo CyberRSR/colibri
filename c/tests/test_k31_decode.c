@@ -217,6 +217,24 @@ static int check(int lt, int mi, int ne, int rows, int bench){
     memset(out,0xff,bytes);
     k3_wave(m,wave,ne,sl,first,cnt,xq,xs,NULL,NULL,gq,gs,out);
     int bad=memcmp(ref,out,bytes)!=0;
+    if(!bench){
+        /* Reuse the unfused reference. Poison both intermediates so a
+         * missing producer cannot pass by reusing the last invocation. */
+        for(int mode=0;mode<=2;mode++) for(int br=32;br<=256;br*=2){
+            k31_cpu.mode=mode; k31_cpu.block=br;
+            for(int trial=0;trial<(ne>1&&mode==2?16:1);trial++){
+                memset(gq,0x55,(size_t)pairs*mi);
+                memset(gs,0xff,(size_t)pairs*mi/32*sizeof(float));
+                memset(out,0xff,bytes);
+                k3_wave(m,wave,ne,sl,first,cnt,xq,xs,NULL,NULL,gq,gs,out);
+                if(memcmp(ref,out,bytes)){
+                    fprintf(stderr,"K3.1 wave mode %d block %d mismatch\n",mode,br);
+                    bad=1; break;
+                }
+            }
+        }
+        k31_cpu.mode=k31_cpu.block=0;
+    }
 #ifdef K31_ZEN4_KERNELS
     for(char variant='A';variant<='G'&&!bad;variant++){
         k31_variant=variant;
@@ -255,13 +273,74 @@ static int check(int lt, int mi, int ne, int rows, int bench){
     free(xq); free(gq); free(xs); free(gs); free(g); free(ref); free(out); free(m);
     return bad;
 }
+
+/* A read-only working set larger than both L3 caches combined. Uses the
+ * engine's page allocator. Check every pass and release each slot. */
+static int stream_read(void){
+    enum { N=32, BYTES=16*1024*1024 };
+    Slot slots[N]={0};
+    k31_cpu_init();
+    k31_pages_init(BYTES);
+    k31_cpu_phase(1);
+    for(int i=0;i<N;i++){
+        slots[i].pin_ok=1;
+        if(!k31_large_slot(slots+i)&&posix_memalign((void**)&slots[i].base,4096,BYTES)) return 1;
+        memset(slots[i].base,i+1,BYTES);
+    }
+    double ms[9];
+    for(int trial=-1;trial<9;trial++){
+        double t=now_s();
+        uint64_t sums[N*16]={0},total=0;
+        #pragma omp parallel for schedule(static)
+        for(int b=0;b<N*16;b++){
+            const uint64_t *p=(const uint64_t*)(slots[b/16].base+(b%16)*(BYTES/16));
+            uint64_t sum=0;
+            for(int i=0;i<BYTES/16/8;i++) sum+=p[i];
+            sums[b]=sum;
+        }
+        for(int i=0;i<N*16;i++) total+=sums[i];
+        if(total!=0x0101010101010101ULL*(N*(N+1)/2)*(BYTES/8)) return 1;
+        if(trial>=0) ms[trial]=1e3*(now_s()-t);
+    }
+    double elapsed=median9(ms);
+    printf("[K31-STREAM] threads=%d mb=%d large=%llu error=%d gb_s=%.3f\n",
+           k31_cpu.dec,N*BYTES/1048576,(unsigned long long)atomic_load(&k31_lp.live),
+           atomic_load(&k31_lp.error),N*BYTES/1e6/elapsed);
+    /* Exercise the engine's KV lending path against the same live mappings.
+     * Lend eight slots, leave a busy slot alone, then revive the cache.
+     * The allocator must release exactly the large mappings it retired. */
+    static Model model;
+    Layer layer={.sparse=1};
+    int index[N];
+    LCache cache={.s=slots,.n=N,.cap=N,.slot_by_expert=index};
+    model.c.n_layers=1; model.c.n_experts=N; model.c.topk=2;
+    model.e_slot=BYTES-8192; model.ecache=&cache; model.L=&layer;
+    for(int i=0;i<N;i++){ index[i]=slots[i].eid=i; slots[i].used=i; }
+    slots[0].busy=1;
+    size_t before=atomic_load(&k31_lp.live), large=0;
+    for(int i=1;i<=8;i++) large+=slots[i].large;
+    g_k3_lend=1;
+    g_k3_kv_bytes=8.0*BYTES;
+    if(k3_cache_lent_sync(&model)!=8.0*BYTES||cache.gone!=8||!slots[0].base||
+       atomic_load(&k31_lp.live)!=before-large) return 1;
+    for(int i=1;i<=8;i++) if(slots[i].base||slots[i].large||index[i]!=-1) return 1;
+    g_k3_kv_bytes=0;
+    k3_cache_lent_sync(&model);
+    if(cache.gone||g_k3_gone) return 1;
+    fprintf(stderr,"[K31-LEND] 8 slots retired and revived, %llu large mappings released\n",
+            (unsigned long long)large);
+    for(int i=0;i<N;i++) k31_slot_free(slots+i);
+    return atomic_load(&k31_lp.live)!=0||atomic_load(&k31_lp.released)!=atomic_load(&k31_lp.peak);
+}
 #endif
 
 int main(int argc,char **argv){
     int code=check_draft_cost();
     if(code){ fprintf(stderr,"K3.1 draft cost failure %d\n",code); return 1; }
 #if defined(__AVX2__) && defined(__FMA__)
+    if(argc>1&&!strcmp(argv[1],"stream")) return stream_read();
     int bad=check(96,160,8,0,0)+check(32,32,1,1,0)+check(3584,3072,1,3,0);
+    bad+=check(384,320,12,0,0);
     if(check_best()||check_router()){ fprintf(stderr,"K3.1 router mismatch\n"); bad++; }
     bad+=check_i4(64,17,1,0)+check_i4(320,33,1,0);
 #ifdef K31_ZEN4_KERNELS

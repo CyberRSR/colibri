@@ -95,6 +95,13 @@ typedef struct {
 } SpinThread;
 
 static SpinTeam g_team = { .mx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+/* K3.1 can select a smaller team for one whole phase. A single team
+ * would still wake and join every worker it had ever started, including
+ * those outside the smaller region. Switch only on the caller between
+ * phases. Other engines never start workers on the second team. */
+static SpinTeam g_prompt = { .mx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+static _Thread_local int t_prompt;
+void coli_spin_prompt_team(int prompt) { t_prompt = prompt; }
 static atomic_flag g_busy = ATOMIC_FLAG_INIT;
 static int g_mode = -1;                       /* -1 not read yet, 0 libgomp's, 1 this file's */
 static long long g_spin_ns;
@@ -143,12 +150,12 @@ static unsigned spin_wait_region(SpinTeam *T, unsigned seen) {
     return g;
 }
 
-typedef struct { int id; unsigned seen; } SpinStart;
+typedef struct { int id; unsigned seen; SpinTeam *team; } SpinStart;
 
 static void *spin_worker(void *arg) {
     SpinStart start = *(SpinStart *)arg;
     free(arg);
-    SpinTeam *T = &g_team;
+    SpinTeam *T = start.team;
     for (unsigned seen = start.seen;;) {
         seen = spin_wait_region(T, seen);
         if (start.id < T->size) {
@@ -169,6 +176,7 @@ static int spin_grow(SpinTeam *T, int size) {
         pthread_t th;
         if (!s) break;
         s->id = T->threads + 1;
+        s->team = T;
         s->seen = atomic_load_explicit(&T->gen, memory_order_relaxed);
         if (pthread_create(&th, NULL, spin_worker, s)) { free(s); break; }
         pthread_detach(th);
@@ -206,7 +214,7 @@ void __wrap_GOMP_parallel(void (*fn)(void *), void *data, unsigned num_threads, 
         __real_GOMP_parallel(fn, data, num_threads, flags);
         return;
     }
-    SpinTeam *T = &g_team;
+    SpinTeam *T = t_prompt ? &g_prompt : &g_team;
     int size = omp_get_max_threads();
     if (num_threads > 0 && (int)num_threads < size) size = (int)num_threads;
     if (size < 1) size = 1;

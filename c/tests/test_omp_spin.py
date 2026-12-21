@@ -19,8 +19,8 @@ import unittest
 from pathlib import Path
 
 C_DIR = Path(__file__).resolve().parent.parent
-# libgomp's, safe from any thread: they read or set the thread count and the nesting level
-UNWRAPPED_OK = {"omp_get_max_threads", "omp_set_num_threads", "omp_get_level"}
+# Team-independent calls. k3_vision.h uses the wall clock for timing.
+UNWRAPPED_OK = {"omp_get_max_threads", "omp_set_num_threads", "omp_get_level", "omp_get_wtime"}
 
 
 def wrapped():
@@ -80,6 +80,9 @@ class OmpSpin(unittest.TestCase):
                    ("vk_tier.c", vk), ("backend_vulkan.c", vk), ("vk_chain.c", vk)]
         with tempfile.TemporaryDirectory() as tmp:
             obj = Path(tmp) / "object.o"
+            if os.name == "nt":
+                objects.insert(0, ("kimi_k3.c", ["-mavx2", "-mfma", "-DK31_SPIN_TEAM",
+                                               "-DCOLI_CUDA", "-DCOLI_K3_CUDA"]))
             for src, defs in objects:
                 with self.subTest(src=src, defs=defs):
                     build = subprocess.run([self.gcc, "-O1", "-fopenmp", "-D_FILE_OFFSET_BITS=64", *defs, "-c",

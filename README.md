@@ -20,6 +20,19 @@
 · [Setup and tuning](docs/kimi_k31_4090.md)
 · [r27.4 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r27.4)
 
+### r29 CPU and memory preview
+
+[Download the r29 test build](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r29)
+and extract it separately. The [test guide and measurements](docs/experiments/kimi-k31-coding-r29/README.md)
+cover CPU placement across the two L3 groups, expert scheduling and Windows large pages.
+The launcher keeps the r28.1 defaults.
+
+In one **32-token Python check with FP32 logging**, `fused128` reached 1.3123 tok/s
+against 1.2434 for `stock` on the same r29 executable (+5.54%). The combined
+`pipe64lp` profile reached 1.0739 tok/s. All three produced the same text and
+193 FP32 rows as r28.1. The full coding comparison is pending. Run
+`RUN-R29-TESTS.cmd` first, then `RUN-R29-MEMORY.cmd` separately.
+
 ### Latest Kimi K3.1 speed results
 
 **r28.1 speeds up replies after a saved chat reloads.** Start with

@@ -153,8 +153,29 @@ static void timing(void) {
     }
 }
 
+void coli_spin_prompt_team(int prompt);
+static void check_phase_switch(void) {
+    int saved = omp_get_max_threads();
+    for (int pass=0; pass<40; pass++) {
+        int n = (pass & 1) ? 8 : 3;
+        int hits[8] = {0};
+        coli_spin_prompt_team(!(pass & 1));
+        omp_set_num_threads(n);
+        #pragma omp parallel
+        {
+            int id = omp_get_thread_num();
+            if (id >= 0 && id < 8) hits[id] = omp_get_num_threads();
+            #pragma omp barrier
+        }
+        for (int i=0; i<8; i++) if (hits[i] != (i<n ? n : 0)) failed=1;
+    }
+    coli_spin_prompt_team(0);
+    omp_set_num_threads(saved);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--time")) { timing(); return 0; }
+    check_phase_switch();
     checks(300);
     printf("checks: %s\n", failed ? "FAILED" : "pass");
     if (argc > 1 && !strcmp(argv[1], "--two")) {

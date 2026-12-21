@@ -14,7 +14,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "start_kimi_k31_pro_409
 
 @unittest.skipUnless(SHELL, "requires PowerShell")
 class LauncherTests(unittest.TestCase):
-    def launch(self, flags="", **overrides):
+    def launch(self, flags="", cpu=False, **overrides):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tools").mkdir()
@@ -33,6 +33,12 @@ class LauncherTests(unittest.TestCase):
             probe = r"""
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
 function python {
+    if ($env:TEST_K31_CPU) {
+        @($env:OMP_NUM_THREADS,$env:K3_PREFILL_THREADS,$env:K3_CPU_PIN,$env:K3_IO_SEPARATE,
+          $env:K3_WAVE_ROWS,$env:K3_WAVE_MODE,$env:K3_CPU_STATS,$env:K3_LARGE_PAGES_GB) | ConvertTo-Json -Compress
+        $global:LASTEXITCODE = 0
+        return
+    }
     @($env:K3_DRAFT_P, $env:K3_DRAFT_MAX, $env:K3_IO_ADAPT, $env:K3_RA_CACHE,
       [bool]$env:K3_DRAFT, [bool]$env:K3_SHARED_DECODE, [string]$env:K3_DRAFT_ADAPT,
       [string]$env:K3_PREFETCH_ROWS, [string]$env:K3_PREFETCH_TOP, [string]$env:K3_PREFETCH_LIMIT,
@@ -46,6 +52,8 @@ function python {
 }
 & ./tools/start_kimi_k31_pro_4090.ps1 -ModelDir ./model -ShardDir '' -NoFill """ + flags
             env = {k: v for k, v in os.environ.items() if not k.startswith("K3_")}
+            if cpu:
+                env["TEST_K31_CPU"] = "1"
             out = subprocess.check_output(
                 [SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", probe],
                 cwd=root, env={**env, "COLI_CLIENT_BLOB_DIRS": "none", **overrides}, timeout=30)
@@ -72,6 +80,12 @@ function python {
         result = self.launch(opts)
         self.assertEqual(result[-5:], ["1"]*5)
         self.assertEqual(result[0], "0.7")
+
+    def test_r29(self):
+        self.assertEqual(self.launch(cpu=True), ["28"]+["0"]*7)
+        opts = ("-Threads 24 -PrefillThreads 16 -CpuPin 1 -IoSeparate 1 "
+                "-WaveRows 64 -WaveMode 2 -CpuStats 1 -LargePagesGB 16")
+        self.assertEqual(self.launch(opts,cpu=True), ["24","16","1","1","64","2","1","16"])
 
     def test_r27(self):
         self.assertEqual(self.launch("-MxKernel f -I4Rows 4 -IoPerDrive 3")[12:15], ["F", "4", "3"])
