@@ -1,7 +1,10 @@
-# Kimi K3.1 Pro r30 storage tests
+# Kimi K3.1 Pro r30 storage tests for C++ and Python
 
-Keep the [r29.1 results](../kimi-k31-coding-r29/README.md) as the current
-long-run reference. This preview keeps its launcher defaults, including
+The [r30-cpp preview](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30-cpp)
+uses the original r30 engine and combines the primary and extra tests.
+The [r29.1 results](../kimi-k31-coding-r29/README.md) used different prompts.
+Compare profiles within the new session, using `stock` as the baseline.
+This preview keeps the r29.1 launcher defaults, including
 the four E/F/C/D shares, 16 compute threads, 16 GiB large pages, D/8,
 adaptive prefetch and the DSpark cost policy at 0.70 with at most seven drafts.
 The experiments change which copy supplies a given range of expert bytes.
@@ -18,32 +21,58 @@ It verifies the engine, both CUDA DLLs and the expected 16-core topology.
 
 | Command | Work | Output location |
 |---|---|---|
-| `RUN-R30-TESTS.cmd` | 7 profiles × 3 full coding tasks, then 3 FP32 jobs for the finalist | `bench-r30` |
-| `RUN-R30-EXTRA.cmd` | 13 profiles × 3 full tasks, then 3 FP32 jobs for the finalist | `bench-r30-extra` |
-| `RESUME-R30.cmd` | Continue the latest primary speed session | Same folder |
-| `RESUME-R30-EXTRA.cmd` | Continue the latest extra speed session | Same folder |
-| `RUN-R30-SMOKE.cmd` | 32 Python tokens and 193 FP32 rows each on stock and hybrid24 | `bench-r30` |
-| `RUN-R30-ROUTES.cmd` | 32 tokens, fixed DSpark policy, matching routes and FP32 on three strategies | `bench-r30` |
+| `RUN-R30-TESTS.cmd` | 17 profiles × 2 tasks, then 2 FP32 jobs per finalist | `bench-r30-cpp` |
+| `RESUME-R30.cmd` | Continue the latest full speed session | Same folder |
+| `RUN-R30-SMOKE.cmd` | 32 C++ and 32 Python tokens per profile with FP32 on stock and hybrid24 | `bench-r30-cpp` |
+| `RUN-R30-ROUTES.cmd` | 32 tokens per language, fixed DSpark policy, matching routes and FP32 on three strategies | `bench-r30-cpp` |
 | `RUN-R30-DISKS.cmd` | Standalone unbuffered E/F reads of the same offsets, depth 1–4 | `bench-r30-disks` |
 
 Each model run creates files in a timestamped session. Check `progress.log`
-for progress and errors, `summary.log` for current comparisons and
-`results.csv` for per-job results. `drives.csv` contains device and phase
+for progress and errors, `summary.log` for current comparisons,
+`coding.csv` for C++, Python and combined rates, gains versus the first
+profile across matched passes and exclusions, and `results.csv` for
+per-job results. `drives.csv` contains device and phase
 statistics. `cpu.csv` and `depths.csv` give CPU and DSpark details.
 Use `--dry-run` for a preflight or append `--verify-only` to a resume command
 to check saved outputs and statistics without starting the model.
 To resume another session, pass its path to `RUN-R30-TESTS.cmd --resume`.
-On a repeat, `--repeat 2` reverses the second pass.
+Only full speed sessions end in `-speed`. Short checks and single-language
+runs use `-diagnostic` or `-quality`, so they never take over the resume command.
+On a repeat, `--repeat 2` reverses the second pass. Use the original
+[r30 package](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30)
+to finish any earlier three-task session.
 
-The ranking uses total generated tokens divided by total decode seconds
-on Python, TypeScript and MiniSQL. Startup and prefill are shown separately.
-The script checks every full output against [r25](../kimi-k31-coding-r25/results.csv).
-It requires at least two eligible profiles with the same full task set.
-Each finalist must match text and all 4,431 FP32 rows in three separate
-runs. Mismatches and unavailable settings exclude profiles even on resume.
+## What determines the recommendation
+
+The runner starts with [C++20](cpp.txt), a limit order book with price-time
+priority, partial fills, cancellation and replacement, then uses the existing
+[Python page-range task](../kimi-k31-coding-r25/py.txt). The 17 profiles
+include each of the original shared controls (`stock`, `fast`, `whole`) once.
+The C++ limit is 2,048 tokens. The r29.1 reference reaches the end of the
+message at 1,590 tokens with a 242-token prompt. Python stops at 836 tokens
+with a limit of 1,536. This gives 2,426 generated tokens per full profile.
+The test measures speed and output reproducibility. It never compiles or
+executes generated code. The reference C++ response has an empty main
+function and omits the requested tests, so matching it does not establish
+correctness of the generated program.
+
+C++ tokens divided by C++ decode seconds determine the ranking. Python
+speed resolves exact ties. The combined rate is total tokens divided by
+total decode seconds. Startup, prefill and FP32 diagnostics are excluded.
+Use `--tasks cpp` for a C++-only diagnostic or `--screen --profiles stock`
+for a 320-token C++ check. Only complete, matched speed runs on both
+languages with at least two eligible profiles can produce a recommendation.
+
+Every full output must match its reference. The [C++ reference](cpp-reference.json)
+uses the r29.1 Windows engine with lp16, DSpark cost mode, temperature zero,
+thinking off and the standard E/F/C/D mirrors. The 32- and 320-token checks
+use the corresponding prefixes. Python keeps the [r25 reference](../kimi-k31-coding-r25/results.csv)
+and the 32-token r28.1 smoke reference. The finalist must match text and
+all 1,831 C++ and 996 Python FP32 rows in separate runs. Mismatches
+and unavailable settings exclude profiles even on resume.
 The next eligible finalist is checked if there are enough profiles left.
 Only verified speed sessions produce `recommendation.txt` and
-`recommendation.ps1`. Each series has its own winner. Nothing automatically
+`recommendation.ps1`. There is one winner across the combined series. Nothing automatically
 edits the production installation. From PowerShell in the extracted folder,
 dot-source the chosen recommendation and pass its settings to the launcher.
 
@@ -51,6 +80,11 @@ dot-source the chosen recommendation and pass its settings to the launcher.
 . 'C:\path\to\session\recommendation.ps1'
 & .\tools\start_kimi_k31_pro_4090.ps1 @KimiSettings -NoFill
 ```
+
+The 242-token prompt can initialize the read-ahead pool before decode.
+If the engine skips the usual `K3_RA_CACHE` banner, validation requires a
+nonempty prefill pool and positive spare-cache hits during decode. The
+reference recorded 1,139 slots and 45,317 hits.
 
 ## What varies
 
@@ -119,7 +153,7 @@ zero. Whole and split jobs are counted separately.
   equal signatures across split, whole and hybrid in both phases. Every
   strategy still passes through the target model's own token verification.
 
-## Short checks on 22 December 2026
+## Original r30 short checks on 22 December 2026
 
 The [quality log extract](smoke.csv) contains 32 generated Python tokens per
 run with a 161-token prompt. Each output and each dump of 193 FP32 rows

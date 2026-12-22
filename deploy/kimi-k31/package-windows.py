@@ -57,8 +57,8 @@ def package(exe, output, k3_cuda):
                  "RUN-R28-TESTS.cmd", "RUN-R28-SMOKE.cmd", "RUN-R28-SESSIONS.cmd", "RESUME-R28.cmd",
                  "RUN-R29-TESTS.cmd", "RUN-R29-SMOKE.cmd", "RUN-R29-MEMORY.cmd",
                  "RUN-R29-RAM.cmd", "RESUME-R29.cmd", "RESUME-R29-MEMORY.cmd",
-                 "RUN-R30-TESTS.cmd", "RUN-R30-EXTRA.cmd", "RUN-R30-SMOKE.cmd", "RUN-R30-ROUTES.cmd",
-                 "RUN-R30-DISKS.cmd", "RESUME-R30.cmd", "RESUME-R30-EXTRA.cmd"):
+                 "RUN-R30-TESTS.cmd", "RUN-R30-SMOKE.cmd", "RUN-R30-ROUTES.cmd",
+                 "RUN-R30-DISKS.cmd", "RESUME-R30.cmd"):
         files[name] = Path(__file__).with_name(name)
     test = exe.parent / "tests" / "test_k31_decode.exe"
     if not test.is_file() or b"[K31-STREAM]" not in test.read_bytes():
@@ -97,7 +97,9 @@ def package(exe, output, k3_cuda):
     for name in ("kimi_k3.exe", "coli_cuda_k3.dll", "coli_cuda.dll", "tools/start_kimi_k31_pro_4090.ps1",
                  "tools/bench_kimi_k31_r27.py", "tools/bench_kimi_k31_r28.py",
                  "tools/bench_kimi_k31_r28_sessions.py", "tools/bench_kimi_k31_r29.py",
-                 "tools/bench_kimi_k31_r30.py", "tools/bench_kimi_k31_r30_disks.py", "test_k31_decode.exe"):
+                 "tools/bench_kimi_k31_r30.py", "tools/bench_kimi_k31_r30_disks.py", "test_k31_decode.exe",
+                 "docs/experiments/kimi-k31-coding-r30/cpp.txt",
+                 "docs/experiments/kimi-k31-coding-r30/cpp-reference.json"):
         info.append(f"{hashlib.sha256(data[name]).hexdigest()}  {name}")
     data["BUILD-INFO-K31.txt"] = ("\n".join(info) + "\n").encode()
     with ZipFile(output, "x", ZIP_DEFLATED) as z:

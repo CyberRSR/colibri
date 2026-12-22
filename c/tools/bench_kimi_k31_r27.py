@@ -26,6 +26,35 @@ SUITE = ROOT / "docs/experiments/kimi-k31-coding-r25"
 R25 = runpy.run_path(str(SUITE / "bench.py"))
 digest = R25["digest"]
 TASKS = {"py": 1536, "ts": 1024, "sql": 2048}
+CPP_VERSION = "r30-cpp"
+CPP_SUITE = SUITE.parent / "kimi-k31-coding-r30"
+CPP_TASKS = {"cpp": 2048, "py": TASKS["py"]}
+
+
+def task_limits(version):
+    return CPP_TASKS if version == CPP_VERSION else TASKS
+
+
+def prompt_bytes(task):
+    if task == "cpp":
+        return (CPP_SUITE / "cpp.txt").read_text(encoding="utf-8").rstrip("\r\n").encode("utf-8")
+    return R25["prompt_text"](task).encode("utf-8")
+
+
+def cpp_reference(limit):
+    refs = json.loads((CPP_SUITE / "cpp-reference.json").read_text(encoding="utf-8"))
+    if refs["prompt_sha256"] != hashlib.sha256(prompt_bytes("cpp")).hexdigest():
+        raise ValueError("C++ prompt differs from the r29.1 reference")
+    ref = refs["runs"][str(limit)]
+    if (ref["tokens"] <= 0 or ref["tokens"] > limit or ref["eos"] not in (0,1) or
+            (ref["tokens"] < limit and not ref["eos"]) or ref["prompt_tokens"] <= 0 or
+            ref["logit_rows"] != ref["tokens"] + ref["prompt_tokens"] - ref["eos"] or
+            ref["bytes"] <= 0 or len(ref["blocks"]) != (ref["bytes"]+255)//256 or
+            any(not re.fullmatch("[0-9a-f]{64}", ref[key]) for key in ("output_sha256", "logits_sha256"))):
+        raise ValueError("Incomplete C++ reference")
+    return ref
+
+
 BASE = dict(K3_PREFETCH="1", K3_PREFETCH_ROWS="8", K3_PREFETCH_TOP="8",
             K3_PREFETCH_LIMIT="64", K3_PREFETCH_ADAPT="1", K3_DRAFT_P="0.90",
             K3_DRAFT_MAX="7", K3_IO_ADAPT="1", K3_RA_CACHE="1",
@@ -65,6 +94,8 @@ MIRRORS = r"F:\AI\Kimi-K3.1-Pro;C:\AI\Kimi-K3.1-Pro;D:\AI\Models\Kimi-K3.1-Pro"
 def options(argv=None, *, suite=None):
     p = argparse.ArgumentParser(description=suite.__doc__ if suite else __doc__)
     presets = suite.PROFILES if suite else PROFILES
+    version = getattr(suite, "VERSION", "r28" if suite else "r27")
+    limits = task_limits(version)
     p.add_argument("--exe", type=Path, default=ENGINE / "kimi_k3.exe")
     p.add_argument("--model", type=Path, default=Path(r"E:\AI\Kimi-K3.1-Pro"))
     p.add_argument("--draft", type=Path, help="Defaults to <model>-DSpark")
@@ -77,18 +108,20 @@ def options(argv=None, *, suite=None):
     p.add_argument("--repeat", type=int, default=1, help="Reverse profile order on even passes")
     p.add_argument("--check-logits", action="store_true", help="Write, hash and discard one FP32 dump at a time")
     tasks = p.add_mutually_exclusive_group()
-    tasks.add_argument("--tasks", nargs="+", choices=TASKS, default=list(TASKS))
-    tasks.add_argument("--screen", action="store_true", help="320 MiniSQL tokens")
-    tasks.add_argument("--smoke", action="store_true", help="32 Python tokens")
+    tasks.add_argument("--tasks", nargs="+", choices=limits, default=list(limits))
+    tasks.add_argument("--screen", action="store_true",
+                       help="320 C++ tokens" if version == CPP_VERSION else "320 MiniSQL tokens")
+    tasks.add_argument("--smoke", action="store_true",
+                       help="32 tokens per language" if version == CPP_VERSION else "32 Python tokens")
     p.add_argument("--resume", type=Path, help="Restore the original schedule from this session's plan.json")
     p.add_argument("--verify-only", action="store_true", help="Recheck saved runs without launching the model")
-    version = getattr(suite, "VERSION", "r28" if suite else "r27")
     p.add_argument("--output", type=Path, default=ENGINE / ("bench-" + version),
                    help="Parent for timestamped sessions")
     p.add_argument("--dry-run", action="store_true", help="Check files and print plan without starting the model")
     argv = list(sys.argv[1:] if argv is None else argv)
     args = p.parse_args(argv)
     args.suite = suite
+    args.version = version
     flags = {s.split("=")[0] for s in argv if s.startswith("--")}
     if args.verify_only and not args.resume:
         p.error("--verify-only requires --resume")
@@ -96,6 +129,8 @@ def options(argv=None, *, suite=None):
         # Reconstruct only known CLI choices, never run a command from a saved plan.
         # main compares every generated setting, prompt and executable hash again.
         plan = json.loads((args.resume / "plan.json").read_text(encoding="utf-8"))
+        if version == CPP_VERSION and plan.get("version") != version:
+            p.error("Resume an r30-cpp session. Older sessions require their original release.")
         schedule = plan["jobs"]
         if not schedule:
             p.error("Empty saved schedule")
@@ -117,7 +152,7 @@ def options(argv=None, *, suite=None):
         for key in ("model", "draft", "cache", "mirrors", "splits"):
             if "--" + key not in flags:
                 setattr(args, key, Path(plan[key]) if key in ("model", "draft", "cache") else plan[key])
-        if any(task not in TASKS for task in args.tasks):
+        if any(task not in limits for task in args.tasks):
             p.error("Unknown task in saved schedule")
     if args.repeat < 1 or len(set(args.profiles)) != len(args.profiles) or len(set(args.tasks)) != len(args.tasks):
         p.error("Repeat must be positive. Specify each task and profile once.")
@@ -139,7 +174,7 @@ def profiles(args):
     extra = {} if args.legacy else dict(K3_I4_ROWS="8", K3_MX_KERNEL="A")
     presets = args.suite.PROFILES if args.suite else PROFILES
     chosen = {name: {**BASE, **extra, **presets[name]} for name in args.profiles}
-    if getattr(args.suite, "VERSION", "") == "r30":
+    if getattr(args.suite, "VERSION", "") == CPP_VERSION:
         args.suite.configure(args, chosen)
     if not args.sweep:
         return chosen
@@ -151,7 +186,14 @@ def profiles(args):
 
 
 def jobs(args):
-    tasks = {"py": 32} if args.smoke else {"sql": 320} if args.screen else {t: TASKS[t] for t in args.tasks}
+    limits = task_limits(args.version)
+    screen = "cpp" if args.version == CPP_VERSION else "sql"
+    if args.smoke:
+        tasks = dict.fromkeys(limits, 32) if args.version == CPP_VERSION else {"py": 32}
+    elif args.screen:
+        tasks = {screen: 320}
+    else:
+        tasks = {t: limits[t] for t in args.tasks}
     names = list(profiles(args))
     for rep in range(1, args.repeat + 1):
         for task, limit in tasks.items():
@@ -160,6 +202,8 @@ def jobs(args):
 
 
 def reference(task, limit):
+    if task == "cpp":
+        return cpp_reference(limit)
     if limit == 32:
         return None
     tag = "s0-sql" if limit == 320 else "fast-" + task
@@ -245,6 +289,17 @@ def check_idle(exe):
             raise ValueError(f"{exe.name} is already running. Stop the model server before benchmarking.")
 
 
+def check_spare_cache(log, spare_hits):
+    # k31_spare_step only prints K3_RA_CACHE when it allocates the pool.
+    # Large prompts initialize it in k3_ra_start. Require both the pool
+    # and direct evidence of decode reuse when the banner is absent.
+    if re.search(r"\[K3\] K3_RA_CACHE: up to [1-9]\d* idle read-ahead slots", log):
+        return
+    if int(spare_hits)>0 and re.search(r"\[K3\] read ahead: [1-9]\d* experts in a pool of [1-9]\d* slots", log):
+        return
+    raise ValueError("Missing K3_RA_CACHE initialization or active spare-cache hits")
+
+
 def parse(log, raw, cfg, task, limit, dump=None):
     """Reject incomplete runs, CPU fallbacks and unsupported settings."""
     def match(pattern):
@@ -282,7 +337,6 @@ def parse(log, raw, cfg, task, limit, dump=None):
                     if re.match(r"[1-9]\d* of the prompt's routed experts on the GPU", line)), None)
     if runtime is None:
         raise ValueError(f"Missing runtime K3 CUDA expert statistic, got: {expert_lines[0]}")
-    match(r"K3_RA_CACHE: up to [1-9]\d*")
     match(rf"expert readers: {readers} on {ways} device")
     if "K3_CPU_STATS" in cfg:
         match(r"spinning team: [1-9]\d* threads")
@@ -309,6 +363,7 @@ def parse(log, raw, cfg, task, limit, dump=None):
     ready, spare, joined, misses, used, unused, wasted, cancelled = match(
         r"decode lookups: (\d+) ready \((\d+) spare\), (\d+) in flight, (\d+) misses\. Prefetch: "
         r"(\d+) used, (\d+) unused reads \(([\d.]+) GB\), (\d+) cancelled unread").groups()
+    check_spare_cache(log, spare)
     pf = dict(pair.split("=") for pair in match(r"\[K31-PF\] (.+)")[1].split())
     for name in ("enabled", "rows", "top", "limit", "adapt"):
         key = "K3_PREFETCH" if name == "enabled" else "K3_PREFETCH_" + name.upper()
@@ -356,14 +411,14 @@ def reader_team(cfg):
 
 
 def validate(row, task, limit, earlier):
-    """Compare full and 320-token runs to published hashes, smoke to its local first run."""
+    """Compare against the task's published reference, including short C++ runs."""
     ref = reference(task, limit)
-    if limit == 32 and "K3_CPU_STATS" in row:
+    if task == "py" and limit == 32 and "K3_CPU_STATS" in row:
         from bench_kimi_k31_r29 import SMOKE
         ref = SMOKE
     if ref:
         if (row["tokens"], row["prompt"], row["eos"]) != tuple(int(ref[k]) for k in ("tokens", "prompt_tokens", "eos")):
-            raise QualityError(f"{task} sequence length differs from r25")
+            raise QualityError(f"{task} sequence length differs from the reference")
     else:
         ref = next((r for r in earlier if r["task"] == task), None)
     if row.get("cpu_ineligible"):
@@ -399,7 +454,7 @@ def saved_result(folder, job, cfg, check_logits, earlier):
             not re.fullmatch(re.escape(tag) + r"-[1-9]\d*\.log", row["engine_log"])):
         raise ValueError(f"Inconsistent saved result {tag}")
     log = folder / row["engine_log"]
-    if (folder / (task + ".txt")).read_bytes() != R25["prompt_text"](task).encode():
+    if (folder / (task + ".txt")).read_bytes() != prompt_bytes(task):
         raise ValueError(f"Different prompt for {tag}")
     parsed = parse(log.read_text(encoding="utf-8", errors="replace"),
                    log.with_suffix(".out").read_bytes(), cfg, task, limit)
@@ -421,9 +476,10 @@ def save_report(folder, plan, rows, status, rejected=None):
     lines = [f"Kimi K3.1 Pro {version}   {mode}   {status}   {len(rows)}/{len(plan['jobs'])}",
              f"Session {folder.name}   generated {datetime.now().astimezone().isoformat(timespec='seconds')}",
              "RAM bandwidth assumption 75 GB/s   base mirror weights " + plan["splits"],
-             "Reference hashes: r25 results.csv " + ("(32-token smoke uses r28.1)." if version in ("r29","r30")
+             "C++ reference r29.1, Python reference r25, Python smoke r28.1." if version == CPP_VERSION else
+             "Reference hashes: r25 results.csv " + ("(32-token smoke uses r28.1)." if version == "r29"
                                                        else "(32-token smoke uses first local run)."),
-             "First profile is the local baseline. " + ("stock uses r29.1 settings." if version == "r30"
+             "First profile is the local baseline. " + ("stock uses r29.1 settings." if version == CPP_VERSION
                                                         else "stock uses r28.1 settings." if version == "r29"
                                                         else "fixed uses r27.4 settings." if version == "r28"
                                                         else "base uses r25 prefetch, r27 uses r26.3 prefetch."),
@@ -457,13 +513,16 @@ def save_report(folder, plan, rows, status, rejected=None):
         lines += [f"{name}   {reason}" for name, reason in rejected.items()]
     if status not in ("COMPLETE", "FINISHED WITH EXCLUSIONS"):
         lines += ["", "Partial run. See progress.log for the current stage or exception."]
-    if version in ("r28", "r29", "r30") and rows:
+    if version == CPP_VERSION and (rows or rejected):
+        from bench_kimi_k31_r30 import coding_report
+        lines += coding_report(folder, plan, rows, rejected or {})
+    if version in ("r28", "r29", CPP_VERSION) and rows:
         from bench_kimi_k31_r28 import draft_report
         lines += draft_report(folder, rows)
-    if version in ("r29","r30") and rows:
+    if version in ("r29", CPP_VERSION) and rows:
         from bench_kimi_k31_r29 import cpu_report
         lines += cpu_report(folder, rows)
-    if version == "r30" and rows:
+    if version == CPP_VERSION and rows:
         from bench_kimi_k31_r30 import disk_report
         lines += disk_report(folder, rows)
     write(folder / "summary.log", "\n".join(lines) + "\n")
@@ -478,14 +537,16 @@ def save_report(folder, plan, rows, status, rejected=None):
 def rank_profiles(plan, rows, rejected):
     """Rank complete matched speed runs only. Diagnostics never contribute time."""
     rejected = rejected or {}
+    version = plan.get("version")
+    limits = task_limits(version)
     if plan["check_logits"] or not rows:
         return None
     expected = {tuple(j) for j in plan["jobs"] if j[-1] not in rejected}
     eligible = [r for r in rows if r["profile"] not in rejected]
     actual = {(r["tag"], r["rep"], r["task"], r["limit"], r["profile"]) for r in eligible}
     if (expected != actual or len(actual) != len(eligible) or
-            {t for _, _, t, _, _ in actual} != set(TASKS) or
-            any(n != TASKS[t] for _, _, t, n, _ in actual)):
+            {t for _, _, t, _, _ in actual} != set(limits) or
+            any(n != limits[t] for _, _, t, n, _ in actual)):
         return None
     base_keys = {(r["rep"], r["task"]) for r in eligible}
     candidates = []
@@ -499,12 +560,18 @@ def rank_profiles(plan, rows, rejected):
             validate(row, row["task"], row["limit"], [])
             if row["logits_sha256"] or any(row.get(k) != v for k, v in plan["profiles"][name].items()):
                 return None
-        seconds = sum(r["decode_s"] for r in sub)
-        tokens = sum(r["tokens"] for r in sub)
-        candidates.append((tokens / seconds, name, sub))
+        score = throughput(sub, "cpp" if version == CPP_VERSION else None)
+        candidates.append((score, name, sub))
     if len(candidates) < 2:
         return None
+    if version == CPP_VERSION:
+        return sorted(candidates, key=lambda x: (-x[0], -throughput(x[2], "py")))
     return sorted(candidates, key=lambda x: -x[0])
+
+
+def throughput(rows, task=None):
+    sub = [r for r in rows if task is None or r["task"] == task]
+    return sum(r["tokens"] for r in sub) / sum(r["decode_s"] for r in sub) if sub else 0.0
 
 
 def write_recommendation(folder, plan, rows, rejected, checks):
@@ -514,10 +581,12 @@ def write_recommendation(folder, plan, rows, rejected, checks):
         return None
     rate, winner, sub = ranked[0]
     cfg = plan["profiles"][winner]
-    if len(checks) != len(TASKS) or {r["task"] for r in checks} != set(TASKS):
+    version = plan.get("version", "r27.3")
+    limits = task_limits(version)
+    if len(checks) != len(limits) or {r["task"] for r in checks} != set(limits):
         return None
     for row in checks:
-        if (row["profile"] != winner or row["limit"] != TASKS[row["task"]] or not row["logits_sha256"]
+        if (row["profile"] != winner or row["limit"] != limits[row["task"]] or not row["logits_sha256"]
                 or any(row.get(k) != v for k, v in cfg.items())):
             return None
         validate(row, row["task"], row["limit"], [])
@@ -529,19 +598,19 @@ def write_recommendation(folder, plan, rows, rejected, checks):
                   DraftP=cfg["K3_DRAFT_P"], DraftMax=cfg["K3_DRAFT_MAX"], DraftAdapt=cfg.get("K3_DRAFT_ADAPT", "0"),
                   SharedDecode=cfg.get("K3_SHARED_DECODE", "0"),
                   MxKernel=cfg.get("K3_MX_KERNEL", "A"), I4Rows=cfg.get("K3_I4_ROWS", "8"))
-    version = plan.get("version", "r27.3")
-    if version in ("r28", "r29", "r30"):
+    if version in ("r28", "r29", CPP_VERSION):
         values.update(DraftCost=cfg["K3_DRAFT_COST"], DraftHead=cfg["K3_DRAFT_HEAD"],
                       DraftLookup=cfg["K3_DRAFT_LOOKUP"], DraftStats="1")
-    if version in ("r29","r30"):
+    if version in ("r29", CPP_VERSION):
         from bench_kimi_k31_r29 import PS_FLAGS
         values.update({k:cfg[v] for k,v in PS_FLAGS.items()})
-    if version == "r30":
+    if version == CPP_VERSION:
         from bench_kimi_k31_r30 import disk_flags
         values.update(disk_flags(cfg,plan))
     flags = " ".join(f"-{k} {v}" for k, v in values.items())
+    metric = "C++ " if version == CPP_VERSION else ""
     lines = [
-        f"# Fastest eligible profile {winner} at {rate:.4f} tok/s. Output and FP32 hashes matched.",
+        f"# Fastest eligible {metric}profile {winner} at {rate:.4f} tok/s. Output and FP32 hashes matched.",
         f"# From an extracted {version} or newer package, dot-source this file, then run",
         r"# & .\tools\start_kimi_k31_pro_4090.ps1 @KimiSettings -NoFill",
         "$KimiSettings = @{",
@@ -549,8 +618,21 @@ def write_recommendation(folder, plan, rows, rejected, checks):
         "}",
     ]
     (folder / "recommendation.ps1").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    result = (f"Fastest eligible profile {winner}   {rate:.4f} tok/s   {sum(r['tokens'] for r in sub)} tokens\n"
-              "Separate FP32 and output verification passed for Python, TypeScript and MiniSQL.\n"
+    if version == CPP_VERSION:
+        control = next(iter(plan["profiles"]))
+        base_rows = [r for r in rows if r["profile"] == control]
+        gain = ""
+        if control not in rejected:
+            gain = f"C++ throughput vs {control} {100*(rate/throughput(base_rows,'cpp')-1):+.2f}%\n"
+        scores = (f"Fastest eligible C++ profile {winner}   {rate:.4f} tok/s\n"
+                  f"{gain}"
+                  f"Python {throughput(sub, 'py'):.4f} tok/s   Combined {throughput(sub):.4f} tok/s"
+                  f"   {sum(r['tokens'] for r in sub)} tokens\n"
+                  "Separate FP32 and output verification passed for C++ and Python.\n")
+    else:
+        scores = (f"Fastest eligible profile {winner}   {rate:.4f} tok/s   {sum(r['tokens'] for r in sub)} tokens\n"
+                  "Separate FP32 and output verification passed for Python, TypeScript and MiniSQL.\n")
+    result = (scores +
               f"Excluded profiles {', '.join(rejected) or 'none'}\n"
               f"PowerShell from {version} or newer\n& .\\tools\\start_kimi_k31_pro_4090.ps1 {flags} -NoFill\n")
     (folder / "recommendation.txt").write_text(result, encoding="utf-8")
@@ -558,12 +640,15 @@ def write_recommendation(folder, plan, rows, rejected, checks):
 
 def mismatch_detail(task, limit, output):
     """Localize the mismatch without storing the original generated programs."""
-    path = SUITE.parent / "kimi-k31-coding-r27" / "output-blocks.json"
-    if limit != TASKS[task] or not path.is_file():
-        return ""
-    ref = json.loads(path.read_text(encoding="utf-8"))[task]
-    if ref["sha256"] != reference(task, limit)["output_sha256"]:
-        return ""
+    if task == "cpp":
+        ref = cpp_reference(limit)
+    else:
+        path = SUITE.parent / "kimi-k31-coding-r27" / "output-blocks.json"
+        if limit != TASKS[task] or not path.is_file():
+            return ""
+        ref = json.loads(path.read_text(encoding="utf-8"))[task]
+        if ref["sha256"] != reference(task, limit)["output_sha256"]:
+            return ""
     data = output.read_bytes().rpartition(b"TUNE decode: ")[0]
     for i, expected in enumerate(ref["blocks"]):
         begin = i * 256
@@ -612,8 +697,10 @@ def checked_run(args, folder, job, cfg, earlier, tell):
     return row
 
 
-def finalist_jobs(name):
-    return [(f"verify-{task}-{name}", 0, task, TASKS[task], name) for task in ("sql", "py", "ts")]
+def finalist_jobs(name, version=None):
+    limits = task_limits(version)
+    order = limits if version == CPP_VERSION else ("sql", "py", "ts")
+    return [(f"verify-{task}-{name}", 0, task, limits[task], name) for task in order]
 
 
 def verify_winner(args, folder, plan, rows, rejected, tell):
@@ -625,7 +712,7 @@ def verify_winner(args, folder, plan, rows, rejected, tell):
         tell(f"FP32 verification of {name}. Diagnostic times are excluded.")
         save_report(folder, plan, rows, "VERIFYING " + name, rejected)
         try:
-            for job in finalist_jobs(name):
+            for job in finalist_jobs(name, plan.get("version")):
                 checks.append(checked_run(quality, folder, job, plan["profiles"][name], checks, tell))
         except QualityError as exc:
             rejected[name] = str(exc)
@@ -644,7 +731,7 @@ def execute(args, folder, job, cfg, tell):
     out = folder / (prefix + ".out")
     dump = folder / (prefix + ".f32")
     prompt = folder / (task + ".txt")
-    raw = R25["prompt_text"](task).encode("utf-8")
+    raw = prompt_bytes(task)
     if not prompt.exists():
         prompt.write_bytes(raw)
     if prompt.read_bytes() != raw or dump.exists() or out.exists():
@@ -684,6 +771,10 @@ def main(args):
     chosen = profiles(args)
     schedule = list(jobs(args))
     parent = args.output.resolve()
+    version = args.version
+    limits = task_limits(version)
+    full_speed = (not args.check_logits and not args.smoke and not args.screen
+                  and len(chosen)>1 and set(args.tasks)==set(limits))
     if args.resume:
         folder = args.resume.resolve()
         plan_path = folder / "plan.json"
@@ -691,15 +782,24 @@ def main(args):
             raise ValueError("No plan.json in the selected session")
     else:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        folder = parent / (stamp + ("-quality" if args.check_logits else "-speed"))
+        suffix = "-quality" if args.check_logits else "-speed"
+        if version == CPP_VERSION and not full_speed and not args.check_logits:
+            suffix = "-diagnostic"
+        folder = parent / (stamp + suffix)
         plan_path = folder / "plan.json"
-    version = getattr(args.suite, "VERSION", "r28" if args.suite else "r27")
     print(f"{version}: {len(schedule)} runs, {', '.join(chosen)}, weights {args.splits}", flush=True)
     hashes = preflight(args)
     plan = dict(profiles=chosen, jobs=[list(j) for j in schedule], hashes=hashes, splits=args.splits,
                 model=str(args.model), mirrors=args.mirrors, draft=str(args.draft), cache=str(args.cache),
                 check_logits=args.check_logits, ram_bandwidth_gbs_assumed=75,
-                prompts={t: hashlib.sha256(R25["prompt_text"](t).encode()).hexdigest() for t in TASKS})
+                prompts={t: hashlib.sha256(prompt_bytes(t)).hexdigest() for t in limits})
+    if version == CPP_VERSION:
+        from bench_kimi_k31_r29 import SMOKE
+        plan["ranking"] = ["cpp", "py"]
+        plan["references"] = {}
+        for task, limit in dict.fromkeys((j[2], j[3]) for j in schedule):
+            ref = SMOKE if task == "py" and limit == 32 else reference(task, limit)
+            plan["references"][task] = {key: ref[key] for key in ("output_sha256","logits_sha256")}
     if args.suite:
         plan["version"] = version
     if args.resume and json.loads(plan_path.read_text(encoding="utf-8")) != plan:
@@ -713,26 +813,26 @@ def main(args):
             else:
                 rows.append(row)
         print(f"Verified {len(rows)}/{len(schedule)}. Next job {next(iter(pending), 'none')}. No model started.")
-        rejected = previous_failures(folder, schedule + [j for name in chosen for j in finalist_jobs(name)])
+        rejected = previous_failures(folder, schedule + [j for name in chosen for j in finalist_jobs(name, version)])
         if rejected:
             print("Profiles excluded after earlier mismatches: " + ", ".join(rejected))
         ranked = rank_profiles(plan, rows, rejected)
         if ranked:
             name = ranked[0][1]
             checks = []
-            for job in finalist_jobs(name):
+            for job in finalist_jobs(name, version):
                 row = saved_result(folder, job, chosen[name], True, checks)
                 if row is not None:
                     checks.append(row)
-            print(f"{name} verified {len(checks)}/{len(TASKS)} saved FP32 results.")
-            if len(checks) != len(TASKS) and (folder / "recommendation.ps1").exists():
+            print(f"{name} verified {len(checks)}/{len(limits)} saved FP32 results.")
+            if len(checks) != len(limits) and (folder / "recommendation.ps1").exists():
                 raise ValueError("Unverified recommendation. Resume to complete the FP32 checks.")
         return
     if args.dry_run:
         for tag, _, _, limit, _ in schedule:
             print(f"{tag}  {limit} tokens")
-        if not args.check_logits and not args.smoke and not args.screen and len(chosen)>1 and set(args.tasks)==set(TASKS):
-            print("Plus three separate FP32 runs per finalist before recommending settings.")
+        if full_speed:
+            print(f"Plus {len(limits)} separate FP32 runs per finalist before recommending settings.")
         print("Preflight passed. No model started.")
         return
     check_idle(args.exe)
@@ -753,7 +853,7 @@ def main(args):
             import msvcrt
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        verification = [job for name in chosen for job in finalist_jobs(name)]
+        verification = [job for name in chosen for job in finalist_jobs(name, version)]
         rejected = previous_failures(folder, schedule + verification)
         if args.suite:
             # Never present a stale recommendation while resuming or after a failure.
@@ -762,11 +862,13 @@ def main(args):
         if rejected:
             tell(f"Earlier quality failures {rejected}. Recheck pending jobs, exclude affected profiles from ranking.")
         try:
+            if version == CPP_VERSION and full_speed:
+                tell("C++ speed determines the ranking. Python breaks ties. Both tasks require exact output and FP32 checks.")
             save_report(folder, plan, rows, "RUNNING", rejected)
             for i, job in enumerate(schedule, 1):
                 tag, _, task, limit, profile = job
                 tell(f"[{i}/{len(schedule)}] {tag}")
-                if version in ("r29","r30") and profile in rejected and not (folder / (tag + ".json")).exists():
+                if version in ("r29", CPP_VERSION) and profile in rejected and not (folder / (tag + ".json")).exists():
                     tell("SKIP excluded " + profile)
                     continue
                 try:
@@ -788,7 +890,9 @@ def main(args):
                     f.write("\n" + recommendation)
             else:
                 tell("No speed recommendation. Requires full matched speed runs of at least two eligible profiles.")
-            tell(status + ". Share summary.log and results.csv from this session.")
+            outputs = ("summary.log, coding.csv, results.csv and drives.csv" if version == CPP_VERSION
+                       else "summary.log and results.csv")
+            tell(status + ". Share " + outputs + " from this session.")
             return 2 if rejected else 0
         except (KeyboardInterrupt, Exception) as e:
             tell(f"STOPPED {type(e).__name__} {e}")

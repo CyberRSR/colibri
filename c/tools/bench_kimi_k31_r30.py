@@ -1,6 +1,6 @@
-"""Kimi K3.1 Pro r30 storage comparisons. Use RUN-R30-TESTS.cmd for the
-primary matrix, RUN-R30-EXTRA.cmd for drives and limits, or RUN-R30-ROUTES.cmd
-for a short matched-routing diagnostic. Resume from the saved plan.json.
+"""Kimi K3.1 Pro r30 C++ and Python storage comparison.
+RUN-R30-TESTS.cmd runs all 17 distinct profiles and checks both tasks on
+the fastest eligible C++ profile. RESUME-R30.cmd continues a saved session.
 """
 import csv
 import json
@@ -14,7 +14,7 @@ import bench_kimi_k31_r27 as bench
 import bench_kimi_k31_r29 as cpu
 from bench_kimi_k31_r28 import fields
 
-VERSION = "r30"
+VERSION = bench.CPP_VERSION
 PS_FLAGS = dict(IoReaders="K3_IO_READERS", IoDepth="K3_IO_DEPTH", IoStats="K3_IO_STATS",
                 IoBalance="K3_IO_BALANCE", IoHybrid="K3_IO_HYBRID", ReadMiB="K3_READ_MIB",
                 IoAlign64="K3_IO_ALIGN64", MirrorRows="K3_MIRROR_ROWS",
@@ -38,9 +38,6 @@ PROFILES = {
     "hybrid12": storage(balance=1, hybrid=12),
     "hybrid24": storage(balance=1, hybrid=24),
     "hybrid32": storage(balance=1, hybrid=32),
-}
-DEFAULT_PROFILES = list(PROFILES)
-PROFILES.update({
     "equalEF": storage(balance=2),
     "swapEF": storage(balance=2),
     "swapRanges": storage(balance=2, swap=1),
@@ -51,6 +48,10 @@ PROFILES.update({
     "depth": storage(depth="4;4;3;2"),
     "cap16": storage(cap=16),
     "whole16": storage(rows=0, balance=1, cap=16),
+}
+# The route-only probes use a different draft policy and never enter the ranking.
+DEFAULT_PROFILES = list(PROFILES)
+PROFILES.update({
     "routeSplit": storage(rows=-1, balance=1, fixed=True),
     "routeWhole": storage(rows=0, balance=1, fixed=True),
     "routeHybrid": storage(balance=1, hybrid=12, fixed=True),
@@ -108,6 +109,52 @@ def disk_flags(cfg,plan):
         if v:
             values[k] = "'" + v.replace("'", "''") + "'"
     return values
+
+
+def coding_report(folder, plan, rows, rejected):
+    """Keep per-language scores distinct from the total and from FP32 runs."""
+    data = []
+    baseline = next(iter(plan["profiles"]))
+    control = {(r["rep"],r["task"]):r for r in rows if r["profile"] == baseline}
+    for name in plan["profiles"]:
+        sub = [r for r in rows if r["profile"] == name]
+        if not sub and name not in rejected:
+            continue
+        score = dict(profile=name, excluded=rejected.get(name, ""))
+        for task in ("cpp", "py", "combined"):
+            part = [r for r in sub if r["task"] == task or task == "combined"]
+            n = sum(r["tokens"] for r in part)
+            seconds = sum(r["decode_s"] for r in part)
+            score[task+"_runs"] = len(part)
+            score[task+"_tokens"] = n
+            score[task+"_seconds"] = round(seconds, 3)
+            score[task+"_tok_s"] = round(n/seconds, 6) if part else ""
+            matched = [control.get((r["rep"], r["task"])) for r in part]
+            score[task+"_gain_pct"] = (
+                round(100*(sum(x["decode_s"] for x in matched)/seconds-1), 3)
+                if part and all(matched) and baseline not in rejected and name not in rejected else "")
+        data.append(score)
+    ranked = bench.rank_profiles(plan, rows, rejected)
+    places = {name: i for i, (_, name, _) in enumerate(ranked or [], 1)}
+    for item in data:
+        item["rank"] = places.get(item["profile"], "")
+    unranked = len(data)+1
+    data.sort(key=lambda x: x["rank"] or unranked)
+    tmp = folder/"coding.tmp"
+    with tmp.open("w",encoding="utf-8",newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=data[0])
+        writer.writeheader()
+        writer.writerows(data)
+    tmp.replace(folder/"coding.csv")
+    lines = ["", "Decode tok/s by language. C++ ranks first, Python breaks exact ties.",
+             "Both tasks must pass. See recommendation.ps1 for the verified winner.",
+             f"Gain compares matching passes with {baseline}.",
+             "Rank  Profile                C++    C++ gain %     Python   Combined  Exclusion"]
+    for item in data:
+        lines.append(f"{item['rank']:>4}  {item['profile']:<16}"
+                     f"{item['cpp_tok_s']:>11}{item['cpp_gain_pct']:>13}"
+                     f"{item['py_tok_s']:>11}{item['combined_tok_s']:>11}  {item['excluded']}".rstrip())
+    return lines
 
 
 def disk_stats(log, cfg, result, drives):
