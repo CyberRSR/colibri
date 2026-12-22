@@ -14,7 +14,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "start_kimi_k31_pro_409
 
 @unittest.skipUnless(SHELL, "requires PowerShell")
 class LauncherTests(unittest.TestCase):
-    def launch(self, flags="", cpu=False, **overrides):
+    def launch(self, flags="", cpu=False, mirrors=0, **overrides):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tools").mkdir()
@@ -24,6 +24,9 @@ class LauncherTests(unittest.TestCase):
             (root / "coli_cuda.dll").touch()
             (root / "coli").touch()
             (root / "model").mkdir()
+            shards = [f"shard{i}" for i in range(mirrors)]
+            for shard in shards:
+                (root / shard).mkdir()
             (root / "model-DSpark").mkdir()
             for name in ("model/config.json", "model/tokenizer.json",
                          "model-DSpark/config.json", "model-DSpark/model.safetensors"):
@@ -56,7 +59,7 @@ function python {
         ConvertTo-Json -Compress
     $global:LASTEXITCODE = 0
 }
-& ./tools/start_kimi_k31_pro_4090.ps1 -ModelDir ./model -ShardDir '' -NoFill """ + flags
+& ./tools/start_kimi_k31_pro_4090.ps1 -ModelDir ./model -ShardDir '""" + ";".join(shards) + "' -NoFill " + flags
             env = {k: v for k, v in os.environ.items() if not k.startswith("K3_") and k != "COLI_OMP_SPIN"}
             if cpu:
                 env["TEST_K31_CPU"] = "1"
@@ -98,6 +101,23 @@ function python {
         self.assertEqual(self.launch(opts, TEST_K31_IO="1"),["5;5;4;2","4;4;3;2","1","2","24","4","16","-1"])
         self.assertEqual(self.launch(TEST_K31_IO="1",K3_IO_READERS="1",K3_IO_HYBRID="8"),
                          ["","","0","0","0","0","0","16"])
+
+    def test_r301_defaults(self):
+        def io(flags="", mirrors=3, **env):
+            return self.launch(flags, mirrors=mirrors, TEST_K31_IO="1", **env)
+        stock = ["","","0","0","0","0","0","16"]
+        hybrid = ["","","1","1","32","0","0","16"]
+        self.assertEqual(io(), hybrid)
+        self.assertEqual(io("-IoAdapt 1", K3_IO_ADAPT="0"), hybrid)
+        self.assertEqual(io("-IoBalance 0 -IoHybrid 0 -IoStats 0"), stock)
+        self.assertEqual(io("-IoBalance 0"), ["","","1","0","0","0","0","16"])
+        self.assertEqual(io("-IoHybrid 24 -IoStats 0"), ["","","0","1","24","0","0","16"])
+        self.assertEqual(io("-NoMirror"), stock)
+        self.assertEqual(io("-IoAdapt 0"), stock)
+        self.assertEqual(io(K3_IO_ADAPT="0"), stock)
+        self.assertEqual(io("-MirrorRows -1"), stock[:-1] + ["-1"])
+        self.assertEqual(io(mirrors=2), stock)
+        self.assertEqual(io("-IoBalance 1 -IoHybrid 32 -IoStats 1", mirrors=2), hybrid)
 
     def test_r291_defaults(self):
         # A restricted process or a smaller machine must still be able to launch.

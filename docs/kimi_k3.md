@@ -287,13 +287,14 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 
 ## Environment variables
 
-The table gives the native engine defaults. The [K3.1 r29.1 Windows launcher](kimi_k31_4090.md)
+The table gives the native engine defaults. The [K3.1 r30.1 Windows launcher](kimi_k31_4090.md)
 selects MXFP4 D, dense INT4 up to eight rows, four readers per drive and
 adaptive prefetch. On the tested 7950X3D it pins 16 workers, separates SSD
 readers and uses 128-row blocks with a 16 GiB large-page cap. It sets
 `K3_DRAFT_P=0.70`, `K3_DRAFT_MAX=7`,
 `K3_DRAFT_COST=1`, `K3_DRAFT_RESTORE=1`, `K3_DRAFT_STATS=1`,
-`K3_IO_ADAPT=1` and `K3_RA_CACHE=1` for long code generation.
+`K3_IO_ADAPT=1` and `K3_RA_CACHE=1` for long code generation. Its four-mirror
+profile adds `K3_IO_BALANCE=1`, `K3_IO_HYBRID=32` and `K3_IO_STATS=1`.
 
 | var | default | meaning |
 |---|---|---|
@@ -343,6 +344,10 @@ readers and uses 128-row blocks with a 16 GiB large-page cap. It sets
 | `K3_MIRROR_SPLITS` | equal | the drives' shares of such a read, ';'-separated weights (the model folder, then each copy in `K3_DIRS`'s order). With 4 drives: `1;1;1;1`; a slower drive gets a smaller weight |
 | `K3_MIRROR_SPLIT` | 0.6 | with one copy, the model folder's share (overruled by `K3_MIRROR_SPLITS`) |
 | `K3_IO_ADAPT` | 0 | K3.1 adjusts split reads from per-drive service time and limits speculative work when queues build up. See [measurements](kimi_k31_4090.md). |
+| `K3_IO_BALANCE` | 0 | K3.1 uses faster rate updates and separate whole-read estimates at 1. Mode 2 also averages the first two split rates. |
+| `K3_IO_HYBRID` | 0 | Minimum remaining demand misses before K3.1 can choose a whole copy over a split read on adaptive mirrors. Zero disables hybrid reads. |
+| `K3_IO_STATS` | 0 | K3.1 per-device read timing and phase totals in `[K31-DRIVE]`, `[K31-DISK]` and `[K31-FILE]`. |
+| `K3_IO_READERS`, `K3_IO_DEPTH` | per-drive defaults | K3.1 optional lists in detected drive order. Each queue depth must be between 1 and its reader count. |
 | `K3_MIRROR_ROWS` | 16 | a step of more rows (a prompt's) reads each expert whole instead, from the drive whose queue is shorter for its share; -1: every read cut, 0: none |
 | `K3_FILL` | 0 | at the start, every `*.safetensors` of the `K3_DIRS` folders that the model's folder lacks is copied there first (the launcher: 1) |
 | `K3_FILL_KEEP_GB` | 64 | ... as long as its drive keeps this much free (the launcher: the session files' `-SessionDiskGB` plus 64) |

@@ -37,15 +37,17 @@ param(
     # concurrent reads, including allocations. Empty lists follow IoPerDrive.
     [ValidatePattern('^([1-8](;[1-8]){0,7})?$')][string]$IoReaders = '',
     [ValidatePattern('^([1-8](;[1-8]){0,7})?$')][string]$IoDepth = '',
-    [ValidateSet(0,1)][int]$IoStats = 0,
-    [ValidateSet(0,1,2)][int]$IoBalance = 0,
-    [ValidateRange(0,1024)][int]$IoHybrid = 0,
+    # r30.1 hybrid32 on four adaptive mirrors. Keep uniform reader counts
+    # and depth tied to IoPerDrive so a missing replica cannot break startup.
+    [ValidateSet(0,1)][int]$IoStats = 1,
+    [ValidateSet(0,1,2)][int]$IoBalance = 1,
+    [ValidateRange(0,1024)][int]$IoHybrid = 32,
     [ValidateRange(0,8)][int]$IoAlign64 = 0,
     [ValidateSet(0,1)][int]$IoSwapRanges = 0,
     [ValidateSet(0,16)][int]$ReadMiB = 0,
     [ValidateRange(-1,1048576)][int]$MirrorRows = 16,
     # Every model file whole on every drive (the model folder and each -ShardDir folder holding all
-    # of them): a decode step's expert read is then cut into a piece per drive, in proportion to
+    # of them): decode can read a whole expert on a busy step or split it in proportion to
     # -MirrorSplits (the model folder, then each -ShardDir folder in order), and a prompt step's
     # goes whole to the drive whose queue, over its share, is shortest (K3_MIRROR). A copy is used
     # when its size and header are the model folder's file's; the bytes read are the same.
@@ -269,6 +271,18 @@ $env:K3_DRAFT_LOOKUP = [string]$DraftLookup
 $env:K3_DRAFT_STATS = [string]$DraftStats
 $env:K3_DRAFT_RESTORE = [string]$DraftRestore
 $env:K3_DIRS = $shardDirs -join ';'
+if ($PSBoundParameters.ContainsKey('IoAdapt') -or [string]::IsNullOrEmpty($env:K3_IO_ADAPT)) {
+    $env:K3_IO_ADAPT = [string]$IoAdapt
+}
+# Keep other layouts and explicit whole/split experiments on their old defaults.
+$useHybrid32 = !$NoMirror -and $shardDirs.Count -eq 3 -and $env:K3_IO_ADAPT -eq '1' -and $MirrorRows -eq 16
+if (!$useHybrid32) {
+    if (!$PSBoundParameters.ContainsKey('IoBalance')) { $IoBalance = 0 }
+    if (!$PSBoundParameters.ContainsKey('IoStats')) { $IoStats = 0 }
+}
+if ((!$useHybrid32 -or $IoBalance -ne 1) -and !$PSBoundParameters.ContainsKey('IoHybrid')) {
+    $IoHybrid = 0
+}
 $env:K3_MIRROR = $(if ($NoMirror) { '0' } else { '1' })
 $env:K3_MIRROR_SPLIT = [string]$MirrorSplit
 $env:K3_MIRROR_ROWS = [string]$MirrorRows
@@ -311,9 +325,6 @@ if ($PSBoundParameters.ContainsKey('ReadAheadCache') -or [string]::IsNullOrEmpty
     $env:K3_RA_CACHE = [string]$ReadAheadCache
 }
 if ($PSBoundParameters.ContainsKey('SharedDecode')) { $env:K3_SHARED_DECODE = [string]$SharedDecode }
-if ($PSBoundParameters.ContainsKey('IoAdapt') -or [string]::IsNullOrEmpty($env:K3_IO_ADAPT)) {
-    $env:K3_IO_ADAPT = [string]$IoAdapt
-}
 $env:COLI_K3_CKPT = [string]$Photos
 $sessionPath = $(if ($SessionDir) { $SessionDir } else { Join-Path $ModelDir 'k3_sessions' })
 $env:K3_SESSIONS = [string]$Sessions

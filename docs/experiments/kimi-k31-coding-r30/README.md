@@ -1,15 +1,49 @@
 # Kimi K3.1 Pro r30 storage tests for C++ and Python
 
-The [r30-cpp preview](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30-cpp)
-uses the original r30 engine and combines the primary and extra tests.
-The [r29.1 results](../kimi-k31-coding-r29/README.md) used different prompts.
-Compare profiles within the new session, using `stock` as the baseline.
-This preview keeps the r29.1 launcher defaults, including
-the four E/F/C/D shares, 16 compute threads, 16 GiB large pages, D/8,
-adaptive prefetch and the DSpark cost policy at 0.70 with at most seven drafts.
-The experiments change which copy supplies a given range of expert bytes.
-They preserve the model, router, selected experts, precision, parallel math
-and final summation order. The long tests will determine which profile to use.
+[r30.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30.1)
+selects `hybrid32` in the four-mirror launcher. It uses the same engine and
+CUDA binaries as the [r30-cpp test package](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30-cpp).
+The [r29.1 suite](../kimi-k31-coding-r29/README.md) used different tasks.
+Use `stock` in this session for the r29.1 storage policy on the same engine.
+
+## Full series on 22–23 December 2026
+
+The Ryzen 9 7950X3D host had 192 GiB DDR5, one RTX 4090 and four mirrored
+NVMe drives. All 17 profiles completed one C++ run and one Python run.
+The [ranking](r30-coding.csv) uses C++ speed first. The [job records](r30-results.csv)
+include both separate verification runs. The [drive records](r30-drives.csv)
+cover prefill and decode for the 34 timed jobs.
+
+| Profile | C++ tok/s | Python tok/s | Combined tok/s | Decode s | Read wait s |
+|---|---:|---:|---:|---:|---:|
+| stock | 1.405464 | 1.494060 | 1.434783 | 1,690.848 | 92.646 |
+| hybrid12 | 1.490187 | 1.535038 | 1.505344 | 1,611.592 | 32.093 |
+| hybrid24 | 1.507848 | **1.537813** | **1.518041** | 1,598.112 | 43.132 |
+| **hybrid32** | **1.507945** | 1.533635 | 1.516700 | 1,599.525 | 57.819 |
+
+On C++ `hybrid32` cut decode from 1,131.299 to 1,054.415 seconds (+7.29%
+throughput). Python took 545.110 seconds versus 559.549 (+2.65%). The two
+responses saved 91.323 seconds of decode (+5.71% throughput). `hybrid24`
+finished C++ only 0.068 seconds later and both tasks 1.413 seconds sooner.
+One pass cannot establish a repeatable advantage between these two profiles.
+Only `hybrid32` received the additional full FP32 checks. All 34 timed
+responses matched the text references and the two checks matched both
+text and logits over 1,831 C++ and 996 Python rows.
+
+Compared with `stock`, `hybrid32` chose 200,825 whole reads during decode.
+ReadFile calls fell from 7,065,473 to 6,489,013 and exposed read wait fell
+37.6%. Bytes read rose slightly from 30.97 to 31.09 TB. The remaining
+speed difference also reflects CPU time and timing-dependent DSpark
+decisions. Target steps fell from 620 to 598. CPU expert waves still took
+1,143.8 seconds, about 71.5% of decode. A lower read wait alone did not
+predict the fastest profile.
+
+The new defaults keep the E/F/C/D starting shares of 30%, 30%, 27.5% and
+12.5%, four readers per drive, 16 compute threads, 16 GiB large pages, D/8,
+adaptive prefetch and the DSpark cost policy at 0.70 with up to seven drafts.
+Use `-IoHybrid 24` to try the other finalist or `-IoHybrid 0 -IoBalance 0`
+to run `stock` with disk statistics. The engine digest for all runs was
+`f2704879b8e9bda9661699651b2819cf3bc38417d903185533ed44549bce71d9`.
 
 ## Running on the Windows 4090 host
 
@@ -23,7 +57,7 @@ It verifies the engine, both CUDA DLLs and the expected 16-core topology.
 |---|---|---|
 | `RUN-R30-TESTS.cmd` | 17 profiles × 2 tasks, then 2 FP32 jobs per finalist | `bench-r30-cpp` |
 | `RESUME-R30.cmd` | Continue the latest full speed session | Same folder |
-| `RUN-R30-SMOKE.cmd` | 32 C++ and 32 Python tokens per profile with FP32 on stock and hybrid24 | `bench-r30-cpp` |
+| `RUN-R30-SMOKE.cmd` | 32 C++ and 32 Python tokens per profile with FP32 on stock and hybrid32 in r30.1 | `bench-r30-cpp` |
 | `RUN-R30-ROUTES.cmd` | 32 tokens per language, fixed DSpark policy, matching routes and FP32 on three strategies | `bench-r30-cpp` |
 | `RUN-R30-DISKS.cmd` | Standalone unbuffered E/F reads of the same offsets, depth 1–4 | `bench-r30-disks` |
 
@@ -125,7 +159,7 @@ still read whole experts by default. `-IoHybrid` needs `-IoAdapt 1`.
 
 ## Reading the diagnostics
 
-Use `-IoStats 1` for these counters in the launcher. Each per-drive
+The r30.1 four-mirror launcher enables `-IoStats 1` by default. Each per-drive
 histogram reports P50, P95 and P99 in milliseconds. Values are bucket
 upper bounds with 32 subdivisions per power of two. Empty samples report
 zero. Whole and split jobs are counted separately.
@@ -173,8 +207,8 @@ all three runs. The different storage strategies still affect cache timing.
 | Hybrid 12 | 38.3 | 27.33 | 31.48 |
 
 The hybrid reduced exposed wait relative to split but took longer overall
-to decode this short sample. Use the full coding comparison before changing
-defaults. The D alignment test aligned all 23,968 submitted fourth pieces.
+to decode this short sample. The full coding comparison above determined
+the release defaults. The D alignment test aligned all 23,968 submitted fourth pieces.
 In the whole16 run the cap shortened 278 startup calls, 45,258 prefill
 calls and 24,162 decode calls.
 

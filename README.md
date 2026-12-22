@@ -15,20 +15,42 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r29.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r29.1)**
-· [Full results and test guide](docs/experiments/kimi-k31-coding-r29/README.md)
+**[Download r30.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30.1)**
+· [Full results and test guide](docs/experiments/kimi-k31-coding-r30/README.md)
 · [Setup and tuning](docs/kimi_k31_4090.md)
-· [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r28.1)
-
-**[r30 C++ benchmark](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30-cpp)**
-combines the two storage series in `RUN-R30-TESTS.cmd`. The runner compares
-17 distinct profiles on C++20 and Python, ranks by C++ decode speed and
-checks the finalist against both FP32 references. See the
-[test guide](docs/experiments/kimi-k31-coding-r30/README.md) for results
-files and resume instructions. The r29.1 rates below use the earlier
-three-task suite and are not directly comparable.
+· [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r29.1)
 
 ### Latest Kimi K3.1 speed results
+
+**r30.1 gained 7.29% on C++20 and saved 91.3 seconds across both tasks.**
+Run `START-KIMI-K31-PRO.cmd`. On the tested Ryzen 9 7950X3D with 192 GiB
+DDR5, one RTX 4090 and four mirrored NVMe drives, `hybrid32` keeps the
+16-core CPU profile and adjusts SSD shares more quickly. When at least
+32 required expert reads remain, the engine can read a whole expert from
+one drive if that helps the batch finish sooner.
+
+| Decode throughput | Stock settings on r30 | hybrid32 | Change |
+|---|---:|---:|---:|
+| C++20 order book, 1,590 tokens | 1.4055 | 1.5079 | **+7.29%** |
+| Python page ranges, 836 tokens | 1.4941 | 1.5336 | +2.65% |
+| **Total, 2,426 tokens** | **1.4348 tok/s** | **1.5167 tok/s** | **+5.71%** |
+
+`RUN-R30-TESTS.cmd` compared [17 profiles](docs/experiments/kimi-k31-coding-r30/r30-coding.csv)
+on the same engine, once per task. The baseline uses r29.1 settings with
+the same diagnostics. Decode took 1,599.525 s versus 1,690.848 s, excluding
+startup, prefill and verification. C++ speed determines the winner.
+`hybrid24` trailed by just 0.068 s on C++ and finished 1.413 s sooner
+across both tasks. That margin can vary on repeat.
+
+All [34 timed outputs](docs/experiments/kimi-k31-coding-r30/r30-results.csv)
+matched their references. Separate `hybrid32` runs also matched both
+FP32 hashes covering 2,827 rows. This checks reproducibility on these
+prompts. The benchmark does not compile or grade the generated code.
+
+### r29.1 CPU and memory results
+
+The [earlier suite](docs/experiments/kimi-k31-coding-r29/README.md)
+used three tasks. Compare rates within each suite.
 
 **r29.1 generated 3,908 coding tokens in 42 min 50 s, saving 2 min 1 s.**
 Run `START-KIMI-K31-PRO.cmd`. On the Ryzen 9 7950X3D with 192 GiB DDR5,
