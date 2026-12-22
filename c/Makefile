@@ -2044,7 +2044,7 @@ endif
 endif
 backend_cuda_k3_loader.o: backend_cuda_k3_loader.c backend_cuda_k3.h .build-config
 	$(CC) $(CFLAGS) -c $< -o $@
-kimi_k3$(EXE): kimi_k3.c k31_cpu.h k31_pages.h k31_wave.h k3_draft.h k31_draft_cost.h k3_sessions.h k31_draft_session.h spec_draft.h k31_decode.h k31_zen4.h backend_cuda_k3.h $(CUDA_OBJ) $(K3_CUDA_OBJ) $(MIMO_OMP_OBJ) $(VK_OBJ) $(VK_SPV) $(METAL_OBJ) .build-config
+kimi_k3$(EXE): kimi_k3.c k31_io.h compat.h k31_cpu.h k31_pages.h k31_wave.h k3_draft.h k31_draft_cost.h k3_sessions.h k31_draft_session.h spec_draft.h k31_decode.h k31_zen4.h backend_cuda_k3.h $(CUDA_OBJ) $(K3_CUDA_OBJ) $(MIMO_OMP_OBJ) $(VK_OBJ) $(VK_SPV) $(METAL_OBJ) .build-config
 	$(CC) $(CFLAGS) $(K3_CUDA_FLAGS) $(K31_TEAM_FLAGS) kimi_k3.c $(CUDA_OBJ) $(K3_CUDA_OBJ) $(MIMO_OMP_OBJ) $(VK_OBJ) $(METAL_OBJ) -o kimi_k3$(EXE) $(LDFLAGS) $(MIMO_OMP_LDFLAGS)
 # k3_exact_tables.h: the floats whose exp_f or tanhf k3_exact.h's double arithmetic leaves
 # undecided, with MinGW's bits, every other float checked (MinGW only; about 7 s)
@@ -2179,7 +2179,7 @@ tests/test_k3_mla_scores$(EXE): tests/test_k3_mla_scores.c kimi_k3.c $(VK_OBJ)
 tests/test_k3_dsa$(EXE): tests/test_k3_dsa.c kimi_k3.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
-tests/test_k31_decode$(EXE): tests/test_k31_decode.c kimi_k3.c k31_cpu.h k31_pages.h k31_wave.h k31_decode.h $(VK_OBJ) $(MIMO_OMP_OBJ)
+tests/test_k31_decode$(EXE): tests/test_k31_decode.c kimi_k3.c k31_io.h compat.h k31_cpu.h k31_pages.h k31_wave.h k31_decode.h $(VK_OBJ) $(MIMO_OMP_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $(K31_TEAM_FLAGS) $< $(VK_OBJ) $(MIMO_OMP_OBJ) -o $@ $(NOCUDA_LDFLAGS) $(MIMO_OMP_LDFLAGS)
 
 # a decode row's MLA core at Kimi K3.1 Pro's widths: its time, phase by phase, and its bytes
@@ -2471,7 +2471,7 @@ tests/test_inkling_cache_index$(EXE): tests/test_inkling_cache_index.c inkling.c
 tests/test_kimi_serve_framing$(EXE): tests/test_kimi_serve_framing.c kimi_k3.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
-tests/test_kimi_cache_index$(EXE): tests/test_kimi_cache_index.c kimi_k3.c $(VK_OBJ)
+tests/test_kimi_cache_index$(EXE): tests/test_kimi_cache_index.c kimi_k3.c k31_io.h compat.h $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_k3_chat_tools$(EXE): tests/test_k3_chat_tools.c kimi_k3.c $(VK_OBJ)

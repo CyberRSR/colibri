@@ -139,6 +139,8 @@ def profiles(args):
     extra = {} if args.legacy else dict(K3_I4_ROWS="8", K3_MX_KERNEL="A")
     presets = args.suite.PROFILES if args.suite else PROFILES
     chosen = {name: {**BASE, **extra, **presets[name]} for name in args.profiles}
+    if getattr(args.suite, "VERSION", "") == "r30":
+        args.suite.configure(args, chosen)
     if not args.sweep:
         return chosen
     name = args.profiles[0]
@@ -171,7 +173,9 @@ def environment(args, profile, folder, dump):
            and k not in ("SERVE", "SNAP", "KV_SLOTS", "LOGITS")}
     env.update(R25["DEFAULTS"])
     env.update(profile)
-    env.update(K3_DRAFT=str(args.draft), K3_DIRS=args.mirrors, K3_MIRROR_SPLITS=args.splits,
+    env.pop("model_dir",None)
+    env.update(K3_DRAFT=str(args.draft), K3_DIRS=profile.get("K3_DIRS", args.mirrors),
+               K3_MIRROR_SPLITS=profile.get("K3_MIRROR_SPLITS", args.splits),
                K3_DENSE_CACHE=str(args.cache), K3_DENSE_CACHE_RO="1", K3_PREFETCH_STATS="1",
                K3_WAIT_LAYERS="1", K3_DRAFT_LOG="0", K3_STAT_EVERY="64",
                COLI_USAGE=str(folder / "empty.usage"), K3_FILL="0", USAGE_SAVE="0")
@@ -198,15 +202,22 @@ def preflight(args):
     if any("K3_MX_KERNEL" in cfg for cfg in profiles(args).values()) and (
             b"K3_MX_KERNEL" not in exe_bytes or b"K3_I4_ROWS" not in exe_bytes):
         raise ValueError("The kernel matrix needs r27.3 or later. Resume r27.2 with its original host.")
-    dirs = [args.model] + [Path(d).resolve() for d in args.mirrors.split(";") if d]
-    if len(set(dirs)) != 4 or len(dirs) != 4:
-        raise ValueError("Provide four different model folders")
+    ways = max(reader_team(cfg)[0] for cfg in profiles(args).values())
+    dirs = [args.model] + [Path(d).resolve() for d in args.mirrors.split(";") if d][:ways-1]
+    if len(set(dirs)) != ways or (ways==4 and args.mirrors.count(";") != 2):
+        raise ValueError(f"Provide {ways} different model folders")
     shards = {p.name: p.stat().st_size for p in args.model.glob("*.safetensors")}
     if len(shards) != 188:
         raise ValueError(f"Expected 188 shards in {args.model}, got {len(shards)}")
     for mirror in dirs[1:]:
         if any(not (mirror / n).is_file() or (mirror / n).stat().st_size != sz for n, sz in shards.items()):
             raise ValueError(f"Missing or different size shard in {mirror}")
+    if "swapEF" in args.profiles:
+        for name in ("config.json", "tokenizer.json", "model.safetensors.index.json"):
+            if digest(dirs[0]/name) != digest(dirs[1]/name):
+                raise ValueError("Different E/F model metadata for swapEF: " + name)
+        if any(int((dirs[0]/n).stat().st_mtime) != int((dirs[1]/n).stat().st_mtime) for n in shards):
+            raise ValueError("swapEF needs matching shard timestamps for the E dense cache")
     return {p.name: digest(p) for p in binaries}
 
 
@@ -250,7 +261,8 @@ def parse(log, raw, cfg, task, limit, dump=None):
     eos = "[K3] eos" in log
     if not 0 < tokens <= limit or (tokens < limit and not eos) or elapsed <= 0:
         raise ValueError("Incomplete generation")
-    match(r"188 of 188 shard files.*cut into 4 piece\(s\)")
+    ways, readers = reader_team(cfg)
+    match(rf"188 of 188 shard files.*cut into {ways} piece\(s\)")
     match(r"\[K3\] dense cache: \d+ matrices, [\d.]+ GB read from")
     match(r"\[K3-CUDA\] dense \(run\): [1-9]\d* matmuls")
     if "K3_MX_KERNEL" in cfg:
@@ -271,7 +283,7 @@ def parse(log, raw, cfg, task, limit, dump=None):
     if runtime is None:
         raise ValueError(f"Missing runtime K3 CUDA expert statistic, got: {expert_lines[0]}")
     match(r"K3_RA_CACHE: up to [1-9]\d*")
-    match(rf"expert readers: {4*int(cfg['K3_IO_PER_DRIVE'])} on 4 device")
+    match(rf"expert readers: {readers} on {ways} device")
     if "K3_CPU_STATS" in cfg:
         match(r"spinning team: [1-9]\d* threads")
     else:
@@ -289,9 +301,11 @@ def parse(log, raw, cfg, task, limit, dump=None):
     rss = float(match(r"\[K3\] time: .*RSS ([\d.]+) GB")[1])
     reads = match(r"\[K3\] reads \(the decode\): (.+)")[1]
     drives = {name: float(v) for name, v in re.findall(r"([A-Z]): ([\d.]+) GB in \d+ reads", reads)}
-    if len(drives) != 4 or not all(drives.values()):
-        raise ValueError("Expected read counters for four drives")
-    adjusted = int(match(r"\[K31-IO\] cumulative: ([1-9]\d*) adjusted reads")[1])
+    if len(drives) != ways or not all(drives.values()):
+        raise ValueError(f"Expected read counters for {ways} drives")
+    adjusted = int(match(r"\[K31-IO\] cumulative: (\d+) adjusted reads")[1])
+    if not adjusted and cfg.get("K3_MIRROR_ROWS") != "0":
+        raise ValueError("Split controller did not warm up")
     ready, spare, joined, misses, used, unused, wasted, cancelled = match(
         r"decode lookups: (\d+) ready \((\d+) spare\), (\d+) in flight, (\d+) misses\. Prefetch: "
         r"(\d+) used, (\d+) unused reads \(([\d.]+) GB\), (\d+) cancelled unread").groups()
@@ -328,7 +342,18 @@ def parse(log, raw, cfg, task, limit, dump=None):
     if "K3_CPU_STATS" in cfg:
         from bench_kimi_k31_r29 import cpu_stats
         result.update(cpu_stats(log, cfg, result))
+    if "K3_IO_STATS" in cfg:
+        from bench_kimi_k31_r30 import disk_stats
+        result.update(disk_stats(log, cfg, result, drives))
     return result
+
+
+def reader_team(cfg):
+    if "K3_IO_READERS" in cfg:
+        sizes = list(map(int, cfg["K3_IO_READERS"].split(";")))
+        return len(sizes), sum(sizes)
+    return 4, 4*int(cfg["K3_IO_PER_DRIVE"])
+
 
 def validate(row, task, limit, earlier):
     """Compare full and 320-token runs to published hashes, smoke to its local first run."""
@@ -343,6 +368,12 @@ def validate(row, task, limit, earlier):
         ref = next((r for r in earlier if r["task"] == task), None)
     if row.get("cpu_ineligible"):
         raise QualityError(row["cpu_ineligible"])
+    if row.get("disk_ineligible"):
+        raise QualityError(row["disk_ineligible"])
+    if "K3_IO_STATS" in row and row.get("K3_DRAFT_COST") == "0":
+        for prev in earlier:
+            if prev["task"] == task and any(prev[k] != row[k] for k in ("disk_prefill_route","disk_decode_route")):
+                raise QualityError("Different expert routes in the fixed DSpark comparison")
     if not row["output_sha256"]:
         raise ValueError(f"{task} has no output digest")
     if ref:
@@ -389,10 +420,11 @@ def save_report(folder, plan, rows, status, rejected=None):
     version = plan.get("version", "r27")
     lines = [f"Kimi K3.1 Pro {version}   {mode}   {status}   {len(rows)}/{len(plan['jobs'])}",
              f"Session {folder.name}   generated {datetime.now().astimezone().isoformat(timespec='seconds')}",
-             "RAM bandwidth assumption 75 GB/s   mirror weights " + plan["splits"],
-             "Reference hashes: r25 results.csv " + ("(32-token smoke uses r28.1)." if version == "r29"
+             "RAM bandwidth assumption 75 GB/s   base mirror weights " + plan["splits"],
+             "Reference hashes: r25 results.csv " + ("(32-token smoke uses r28.1)." if version in ("r29","r30")
                                                        else "(32-token smoke uses first local run)."),
-             "First profile is the local baseline. " + ("stock uses r28.1 settings." if version == "r29"
+             "First profile is the local baseline. " + ("stock uses r29.1 settings." if version == "r30"
+                                                        else "stock uses r28.1 settings." if version == "r29"
                                                         else "fixed uses r27.4 settings." if version == "r28"
                                                         else "base uses r25 prefetch, r27 uses r26.3 prefetch."),
              "Decode times exclude startup and prefill.",
@@ -425,12 +457,15 @@ def save_report(folder, plan, rows, status, rejected=None):
         lines += [f"{name}   {reason}" for name, reason in rejected.items()]
     if status not in ("COMPLETE", "FINISHED WITH EXCLUSIONS"):
         lines += ["", "Partial run. See progress.log for the current stage or exception."]
-    if version in ("r28", "r29") and rows:
+    if version in ("r28", "r29", "r30") and rows:
         from bench_kimi_k31_r28 import draft_report
         lines += draft_report(folder, rows)
-    if version == "r29" and rows:
+    if version in ("r29","r30") and rows:
         from bench_kimi_k31_r29 import cpu_report
         lines += cpu_report(folder, rows)
+    if version == "r30" and rows:
+        from bench_kimi_k31_r30 import disk_report
+        lines += disk_report(folder, rows)
     write(folder / "summary.log", "\n".join(lines) + "\n")
     if rows:
         with (folder / "results.tmp").open("w", encoding="utf-8", newline="") as out:
@@ -495,12 +530,15 @@ def write_recommendation(folder, plan, rows, rejected, checks):
                   SharedDecode=cfg.get("K3_SHARED_DECODE", "0"),
                   MxKernel=cfg.get("K3_MX_KERNEL", "A"), I4Rows=cfg.get("K3_I4_ROWS", "8"))
     version = plan.get("version", "r27.3")
-    if version in ("r28", "r29"):
+    if version in ("r28", "r29", "r30"):
         values.update(DraftCost=cfg["K3_DRAFT_COST"], DraftHead=cfg["K3_DRAFT_HEAD"],
                       DraftLookup=cfg["K3_DRAFT_LOOKUP"], DraftStats="1")
-    if version == "r29":
+    if version in ("r29","r30"):
         from bench_kimi_k31_r29 import PS_FLAGS
         values.update({k:cfg[v] for k,v in PS_FLAGS.items()})
+    if version == "r30":
+        from bench_kimi_k31_r30 import disk_flags
+        values.update(disk_flags(cfg,plan))
     flags = " ".join(f"-{k} {v}" for k, v in values.items())
     lines = [
         f"# Fastest eligible profile {winner} at {rate:.4f} tok/s. Output and FP32 hashes matched.",
@@ -617,7 +655,7 @@ def execute(args, folder, job, cfg, tell):
     info = machine()
     tell(f"START {tag} {info}   engine log {log.name}")
     env = environment(args, cfg, folder, dump)
-    cmd = [str(args.exe), str(args.model), "--chat", "--prompt-file", str(prompt), "--ngen", str(limit)]
+    cmd = [str(args.exe), cfg.get("model_dir",str(args.model)), "--chat", "--prompt-file", str(prompt), "--ngen", str(limit)]
     start = time.monotonic()
     with log.open("xb") as err, out.open("xb") as output:
         with subprocess.Popen(cmd, cwd=args.exe.parent, env=env, stdin=subprocess.DEVNULL,
@@ -728,7 +766,7 @@ def main(args):
             for i, job in enumerate(schedule, 1):
                 tag, _, task, limit, profile = job
                 tell(f"[{i}/{len(schedule)}] {tag}")
-                if version == "r29" and profile in rejected and not (folder / (tag + ".json")).exists():
+                if version in ("r29","r30") and profile in rejected and not (folder / (tag + ".json")).exists():
                     tell("SKIP excluded " + profile)
                     continue
                 try:

@@ -39,7 +39,9 @@ ENV = {"COLI_TEMP": "0", "AUTOPIN": "0", "USAGE_SAVE": "0", "K3_MAXT": "4096", "
        "K3_LOGITS_DECODE": "1", "K3_CHUNK": "16", "K3_PIPE": "1", "K3_IO_PER_DRIVE": "2", "K3_PREFETCH": "1"}
 CLEAR = ("K3_DIRS", "K3_MIRROR", "K3_MIRROR_SPLIT", "K3_MIRROR_SPLITS", "K3_MIRROR_ANY", "K3_FILL", "K3_FILL_KEEP_GB", "K3_DIRECT",
          "K3_IO_DELAY_US", "K3_IO_THREADS", "K3_LOAD_THREADS", "K3_DRAFT", "K3_DRAFT_ORACLE", "K3_IO_ADAPT",
-         "K3_PREFETCH_ADAPT", "K3_PREFETCH_ROWS", "K3_PREFETCH_LIMIT", "K3_PREFETCH_TOP", "K3_PREFETCH_STATS")
+         "K3_PREFETCH_ADAPT", "K3_PREFETCH_ROWS", "K3_PREFETCH_LIMIT", "K3_PREFETCH_TOP", "K3_PREFETCH_STATS",
+         "K3_IO_STATS", "K3_IO_DEPTH", "K3_IO_READERS", "K3_IO_HYBRID", "K3_IO_BALANCE", "K3_IO_ALIGN64",
+         "K3_READ_MIB", "K3_MIRROR_ROWS", "K3_IO_SWAP_RANGES")
 DTYPE_ORDER = ["BOOL", "U8", "I8", "F8_E5M2", "F8_E4M3", "I16", "U16", "F16", "BF16",
                "I32", "U32", "F32", "F64", "I64", "U64"]
 
@@ -312,6 +314,23 @@ def check_adaptive(binary, root):
         if not re.search(r"[1-9]\d* adjusted reads", got[2]) or re.search(r"\[K3-CHECK\] [0-9.]+s ", got[2]):
             raise AssertionError(f"adaptive reader failed:\n{got[2][-1500:]}")
         print(f"ok adaptive four drives, {mode} replicas: identical bytes")
+        # Unequal readers, fewer active requests, delayed completions,
+        # non-uniform replica sets and a short final buffered tail.
+        route = None
+        for rows, hybrid in ((-1,0),(0,0),(16,1)):
+            opts = dict(cfg,K3_IO_READERS="3;2;2;1",K3_IO_DEPTH="1;2;1;1",K3_IO_STATS="1",
+                        K3_IO_BALANCE="1",K3_IO_HYBRID=str(hybrid),K3_IO_ALIGN64="4",
+                        K3_IO_DELAY_US="150",K3_READ_MIB="16",K3_MIRROR_ROWS=str(rows),K3_IO_SWAP_RANGES="1")
+            io = run(binary,a,ids,72,opts)
+            same(f"storage {mode} rows {rows}",io,ref)
+            routes = re.findall(r"\[K31-DISK\] .*?route=([a-f0-9]+)",io[2])
+            if route is None:
+                route = routes
+            limits = re.findall(r"\[K31-DRIVE\] .*?depth=(\d+) peak=(\d+)",io[2])
+            if (len(routes)!=2 or route!=routes or len(limits)!=16
+                    or any(int(peak)>int(cap) for cap,peak in limits) or "8 on 4 device" not in io[2]):
+                raise AssertionError(f"storage limits or routing changed:\n{io[2][-3000:]}")
+        print(f"ok per-drive limits, delayed split/whole/hybrid {mode}: identical routes, tokens and logits")
         # A step with seven guesses must not change accepted logits, even
         # with just a few cache slots and predictions waiting for a retry.
         from kimi_k3_draft_harness import go

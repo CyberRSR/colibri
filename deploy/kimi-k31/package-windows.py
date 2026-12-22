@@ -39,7 +39,8 @@ def package(exe, output, k3_cuda):
     for name in ("tools/start_kimi_k31_pro_4090.ps1", "tools/download_kimi_k31_pro_4090.ps1",
                  "tools/k3_download.py", "tools/bench_kimi_k31_r26.py",
                  "tools/bench_kimi_k31_r27.py", "tools/bench_kimi_k31_r28.py",
-                 "tools/bench_kimi_k31_r28_sessions.py", "tools/bench_kimi_k31_r29.py", "openai_server.py"):
+                 "tools/bench_kimi_k31_r28_sessions.py", "tools/bench_kimi_k31_r29.py",
+                 "tools/bench_kimi_k31_r30.py", "tools/bench_kimi_k31_r30_disks.py", "openai_server.py"):
         files[name] = ROOT / "c" / name
     for name in ("docs/kimi_k3.md", "docs/kimi_k31_4090.md"):
         files[name] = ROOT / name
@@ -48,13 +49,16 @@ def package(exe, output, k3_cuda):
                     "docs/experiments/kimi-k31-coding-r27",
                     "docs/experiments/kimi-k31-coding-r28",
                     "docs/experiments/kimi-k31-coding-r29",
+                    "docs/experiments/kimi-k31-coding-r30",
                     "docs/experiments/kimi-k31-4090-2026-11-10/long/make_requests.py").splitlines():
         files[name] = ROOT / name
     for name in ("build-windows.ps1", "build-windows.cmd", "RUN-R27-TESTS.cmd",
                  "RUN-R27-SMOKE.cmd", "RUN-R27-A-G.cmd", "RESUME-R27.cmd",
                  "RUN-R28-TESTS.cmd", "RUN-R28-SMOKE.cmd", "RUN-R28-SESSIONS.cmd", "RESUME-R28.cmd",
                  "RUN-R29-TESTS.cmd", "RUN-R29-SMOKE.cmd", "RUN-R29-MEMORY.cmd",
-                 "RUN-R29-RAM.cmd", "RESUME-R29.cmd", "RESUME-R29-MEMORY.cmd"):
+                 "RUN-R29-RAM.cmd", "RESUME-R29.cmd", "RESUME-R29-MEMORY.cmd",
+                 "RUN-R30-TESTS.cmd", "RUN-R30-EXTRA.cmd", "RUN-R30-SMOKE.cmd", "RUN-R30-ROUTES.cmd",
+                 "RUN-R30-DISKS.cmd", "RESUME-R30.cmd", "RESUME-R30-EXTRA.cmd"):
         files[name] = Path(__file__).with_name(name)
     test = exe.parent / "tests" / "test_k31_decode.exe"
     if not test.is_file() or b"[K31-STREAM]" not in test.read_bytes():
@@ -67,7 +71,8 @@ def package(exe, output, k3_cuda):
                b"K3_CPU_DECODE", b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT", b"K3_IO_ADAPT",
                b"K3_R27_DENSE_ROWS_8", b"K3_MX_KERNEL", b"K3_I4_ROWS", b"[K31-CPU]",
                b"K3_DRAFT_COST", b"K3_DRAFT_HEAD", b"K3_DRAFT_LOOKUP", b"K3_DRAFT_RESTORE", b"[K31-DEPTH]",
-               b"[K31-TOPO]", b"[K31-WAVE]", b"[K31-MEM]", b"K3_LARGE_PAGES_GB", b"K3_CPU_PIN")
+               b"[K31-TOPO]", b"[K31-WAVE]", b"[K31-MEM]", b"K3_LARGE_PAGES_GB", b"K3_CPU_PIN",
+               b"[K31-DISK]", b"[K31-DRIVE]", b"[K31-FILE]", b"K3_IO_HYBRID", b"K3_IO_DEPTH", b"K3_IO_SWAP_RANGES")
     if any(key not in data["kimi_k3.exe"] for key in markers):
         raise SystemExit("The executable lacks current Kimi K3.1 features")
     if any(key not in data["coli_cuda_k3.dll"] for key in
@@ -79,7 +84,9 @@ def package(exe, output, k3_cuda):
                                             b"K3_SHARED_DECODE", b"K3_DRAFT_ADAPT", b"K3_IO_ADAPT",
                                             b"K3_MX_KERNEL", b"K3_I4_ROWS", b"K3_DRAFT_COST",
                                             b"K3_DRAFT_HEAD", b"K3_DRAFT_LOOKUP", b"K3_DRAFT_RESTORE",
-                                            b"K3_WAVE_MODE", b"K3_CPU_PIN", b"K3_LARGE_PAGES_GB")):
+                                            b"K3_WAVE_MODE", b"K3_CPU_PIN", b"K3_LARGE_PAGES_GB",
+                                            b"K3_IO_READERS", b"K3_IO_DEPTH", b"K3_IO_STATS",
+                                            b"K3_IO_HYBRID", b"K3_READ_MIB", b"K3_IO_ALIGN64")):
         raise SystemExit("Wrong launcher")
     guide = data["docs/kimi_k31_4090.md"].replace(b"](kimi_k3.md)", b"](docs/kimi_k3.md)")
     guide = guide.replace(b"](../c/tools/bench_kimi_k31_r26.py)", b"](tools/bench_kimi_k31_r26.py)")
@@ -89,7 +96,8 @@ def package(exe, output, k3_cuda):
             "Checks in docs/kimi_k31_4090.md", ""]
     for name in ("kimi_k3.exe", "coli_cuda_k3.dll", "coli_cuda.dll", "tools/start_kimi_k31_pro_4090.ps1",
                  "tools/bench_kimi_k31_r27.py", "tools/bench_kimi_k31_r28.py",
-                 "tools/bench_kimi_k31_r28_sessions.py", "tools/bench_kimi_k31_r29.py", "test_k31_decode.exe"):
+                 "tools/bench_kimi_k31_r28_sessions.py", "tools/bench_kimi_k31_r29.py",
+                 "tools/bench_kimi_k31_r30.py", "tools/bench_kimi_k31_r30_disks.py", "test_k31_decode.exe"):
         info.append(f"{hashlib.sha256(data[name]).hexdigest()}  {name}")
     data["BUILD-INFO-K31.txt"] = ("\n".join(info) + "\n").encode()
     with ZipFile(output, "x", ZIP_DEFLATED) as z:

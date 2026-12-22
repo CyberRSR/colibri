@@ -161,6 +161,57 @@ static void check_prefetch_queues(void){
     free(lc->slot_by_expert); free(lc->s); free(m.ecache);
 }
 
+static void check_storage(void){
+    int a[4];
+    CHECK(k31_io_list("4;5;4;2",a,4)&&a[1]==5&&a[3]==2,"invalid device order");
+    CHECK(!k31_io_list("0;4;4;4",a,4)&&!k31_io_list("8;9;4;4",a,4)
+          &&!k31_io_list("2;2",a,4)&&!k31_io_list("2;2;3",a,2),"bad device list accepted");
+    K31Hist h={0};
+    for(int i=1;i<=100;i++) k31_hist_add(&h,0.001*i);
+    CHECK(k31_pct(&h,50)>=50&&k31_pct(&h,50)<52&&k31_pct(&h,95)>=95&&k31_pct(&h,95)<98
+          &&k31_pct(&h,99)>=99&&k31_pct(&h,99)<103,"disk latency percentiles");
+    k31_hist_add(&h,5000);
+    CHECK(k31_pct(&h,100)>4200000,"large latency overflow");
+    K31Drive v={0};
+    for(int j=0;j<32;j++) k31_rate_sample(&v,1000000,0.001,2,1);
+    CHECK(fabs(v.rate/2e9-1)<1e-6,"service rate ignored depth");
+    for(int j=0;j<32;j++) k31_rate_sample(&v,1000000,0.004,2,1);
+    CHECK(v.rate<1.1e9,"no response to slowdown");
+    for(int j=0;j<32;j++) k31_rate_sample(&v,1000000,0.001,2,1);
+    CHECK(v.rate>1.1e9&&v.rate<1.4e9,"recovery did not smooth");
+    const int drv[]={0,1,2,3};
+    int64_t cut[5];
+    for(int d=0;d<4;d++){
+        g_io.speed[d].rate=(d+1)*1e9; g_io.whole[d].rate=4e9;
+        g_io.depth[d]=4;
+    }
+    g_io.balance=2; g_io.hybrid=12;
+    CHECK(k31_drive_cuts(0,drv,4,16777216,cut)&&llabs(cut[2]-2*cut[1])<=4096,"E/F unequal");
+    g_io.swap_ranges=1;
+    int64_t unequal[]={0,4096,16384,32768,65536};
+    CHECK(k31_piece_offset(unequal,4,0,0)==12288&&k31_piece_offset(unequal,4,1,4096)==0
+          &&k31_piece_offset(unequal,4,2,16384)==16384&&k31_piece_offset(unequal,2,1,4096)==4096,
+          "swapped range gap or EOF moved");
+    g_io.swap_ranges=0;
+    for(int64_t start=0;start<65536;start+=4096){
+        k31_align_start(start,cut,4,3);
+        CHECK(((start+cut[3])&65535)==0&&cut[3]>cut[2]&&cut[3]<cut[4],"64 KiB start");
+    }
+    CHECK(k31_hybrid_choice(drv,4,cut,11,16777216)<0,"whole read below threshold");
+    g_io.qbytes[0]=100e6;
+    CHECK(k31_hybrid_choice(drv,4,cut,32,16777216)>0,"hybrid ignored backlog");
+    g_io.qbytes[0]=0;
+    for(int d=0;d<4;d++) g_io.whole[d].rate=1e6;
+    CHECK(k31_hybrid_choice(drv,4,cut,32,16777216)<0,"accepted slow whole read");
+    g_io.balance=g_io.hybrid=0;
+#ifdef _WIN32
+    k31_read_mib=16;
+    CHECK(k31_read_chunk(17<<20)==(16<<20)&&k31_read_chunk(4096)==4096,"ReadFile cap");
+    k31_read_mib=0;
+    CHECK(k31_read_chunk(17<<20)==(17<<20),"unexpected default cap");
+#endif
+}
+
 static void check_spare_slots(void){
     Model m; init_cache(&m);
     m.c.topk=1; m.c.index_hd=16; m.e_slot=8192; m.spare_cap=2;
@@ -232,6 +283,7 @@ int main(void){
     check_lookup_scaling(44);
     check_lookup_scaling(219);
     check_prefetch_queues();
+    check_storage();
     check_spare_slots();
     if(failures){ fprintf(stderr,"kimi cache index: %d failure(s)\n",failures); return 1; }
     puts("kimi cache index: ok");

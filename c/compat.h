@@ -158,6 +158,9 @@ static inline ssize_t compat_pread(int fd, void *buf, size_t n, off_t off){
     while(total < n){
         size_t chunk = n - total;
         DWORD chunk32 = (chunk > 0x7FFFFFFF) ? 0x7FFFFFFF : (DWORD)chunk;
+#ifdef COLI_PREAD_CHUNK
+        chunk32 = COLI_PREAD_CHUNK(chunk32);
+#endif
         OVERLAPPED ov = {0};
         ov.Offset     = (DWORD)( (off + (off_t)total)        & 0xFFFFFFFFULL);
         ov.OffsetHigh = (DWORD)(((off + (off_t)total) >> 32) & 0xFFFFFFFFULL);

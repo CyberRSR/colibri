@@ -94,7 +94,7 @@ def cpu_stats(log, cfg, result):
         waves, tasks = int(wave["waves"]), int(wave["tasks"])
         if (min(waves, tasks) < 1 or int(wave["samples"]) != (waves+63)//64
                 or int(wave["min_team"]) != n or int(wave["max_team"]) != n
-                or int(wave["errors"]) or int(wave["io_bound"]) != split*4*int(cfg["K3_IO_PER_DRIVE"])):
+                or int(wave["errors"]) or int(wave["io_bound"]) != split*bench.reader_team(cfg)[1]):
             raise ValueError(f"Incomplete team, reader binding or wave stats during {phase}")
         if phase == "decode":
             if (int(wave["fast"]) != waves or

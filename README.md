@@ -20,6 +20,12 @@
 · [Setup and tuning](docs/kimi_k31_4090.md)
 · [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r28.1)
 
+**[r30 storage preview](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30)**
+compares split, whole and hybrid expert reads. Use a separate directory and
+start `RUN-R30-TESTS.cmd`. The [test guide](docs/experiments/kimi-k31-coding-r30/README.md)
+explains the per-drive timing and quality checks. The latest full coding
+results below still use the stable r29.1 settings.
+
 ### Latest Kimi K3.1 speed results
 
 **r29.1 generated 3,908 coding tokens in 42 min 50 s, saving 2 min 1 s.**

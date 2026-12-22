@@ -33,6 +33,12 @@ class LauncherTests(unittest.TestCase):
             probe = r"""
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
 function python {
+    if ($env:TEST_K31_IO) {
+        @([string]$env:K3_IO_READERS,[string]$env:K3_IO_DEPTH,$env:K3_IO_STATS,$env:K3_IO_BALANCE,
+          $env:K3_IO_HYBRID,$env:K3_IO_ALIGN64,$env:K3_READ_MIB,$env:K3_MIRROR_ROWS) | ConvertTo-Json -Compress
+        $global:LASTEXITCODE = 0
+        return
+    }
     if ($env:TEST_K31_CPU) {
         @($env:OMP_NUM_THREADS,$env:K3_PREFILL_THREADS,$env:K3_CPU_PIN,$env:K3_IO_SEPARATE,
           $env:K3_WAVE_ROWS,$env:K3_WAVE_MODE,$env:K3_CPU_STATS,$env:K3_LARGE_PAGES_GB) | ConvertTo-Json -Compress
@@ -85,6 +91,13 @@ function python {
         opts = ("-Threads 24 -PrefillThreads 16 -CpuPin 1 -IoSeparate 1 "
                 "-WaveRows 64 -WaveMode 2 -CpuStats 1 -LargePagesGB 16")
         self.assertEqual(self.launch(opts,cpu=True), ["24","16","1","1","64","2","1","16"])
+
+    def test_r30(self):
+        opts = ("-IoReaders '5;5;4;2' -IoDepth '4;4;3;2' -IoStats 1 -IoBalance 2 "
+                "-IoHybrid 24 -IoAlign64 4 -ReadMiB 16 -MirrorRows -1")
+        self.assertEqual(self.launch(opts, TEST_K31_IO="1"),["5;5;4;2","4;4;3;2","1","2","24","4","16","-1"])
+        self.assertEqual(self.launch(TEST_K31_IO="1",K3_IO_READERS="1",K3_IO_HYBRID="8"),
+                         ["","","0","0","0","0","0","16"])
 
     def test_r291_defaults(self):
         # A restricted process or a smaller machine must still be able to launch.

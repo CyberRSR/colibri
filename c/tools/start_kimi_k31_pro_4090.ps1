@@ -33,6 +33,17 @@ param(
     # Readers per drive; 0: the engine's choice -- 2, or 3 when the files are on both drives (a third
     # reader slowed the cut layout's decode and sped up the copies')
     [ValidateRange(0,8)][int]$IoPerDrive = 4,
+    # r30. Detected device order (E,F,C,D on this host). Depth caps
+    # concurrent reads, including allocations. Empty lists follow IoPerDrive.
+    [ValidatePattern('^([1-8](;[1-8]){0,7})?$')][string]$IoReaders = '',
+    [ValidatePattern('^([1-8](;[1-8]){0,7})?$')][string]$IoDepth = '',
+    [ValidateSet(0,1)][int]$IoStats = 0,
+    [ValidateSet(0,1,2)][int]$IoBalance = 0,
+    [ValidateRange(0,1024)][int]$IoHybrid = 0,
+    [ValidateRange(0,8)][int]$IoAlign64 = 0,
+    [ValidateSet(0,1)][int]$IoSwapRanges = 0,
+    [ValidateSet(0,16)][int]$ReadMiB = 0,
+    [ValidateRange(-1,1048576)][int]$MirrorRows = 16,
     # Every model file whole on every drive (the model folder and each -ShardDir folder holding all
     # of them): a decode step's expert read is then cut into a piece per drive, in proportion to
     # -MirrorSplits (the model folder, then each -ShardDir folder in order), and a prompt step's
@@ -260,6 +271,15 @@ $env:K3_DRAFT_RESTORE = [string]$DraftRestore
 $env:K3_DIRS = $shardDirs -join ';'
 $env:K3_MIRROR = $(if ($NoMirror) { '0' } else { '1' })
 $env:K3_MIRROR_SPLIT = [string]$MirrorSplit
+$env:K3_MIRROR_ROWS = [string]$MirrorRows
+$env:K3_IO_READERS = $IoReaders
+$env:K3_IO_DEPTH = $IoDepth
+$env:K3_IO_STATS = [string]$IoStats
+$env:K3_IO_BALANCE = [string]$IoBalance
+$env:K3_IO_HYBRID = [string]$IoHybrid
+$env:K3_IO_ALIGN64 = [string]$IoAlign64
+$env:K3_IO_SWAP_RANGES = [string]$IoSwapRanges
+$env:K3_READ_MIB = [string]$ReadMiB
 if ($MirrorSplits) { $env:K3_MIRROR_SPLITS = $MirrorSplits } else { Remove-Item -LiteralPath Env:K3_MIRROR_SPLITS -ErrorAction SilentlyContinue }
 $env:K3_FILL = $(if ($NoFill -or !$shardDirs.Count) { '0' } else { '1' })
 $fillKeep = $(if ($FillKeepGB -gt 0) { $FillKeepGB } elseif ($Sessions -gt 0) { $SessionDiskGB + 64 } else { 64 })
@@ -330,6 +350,8 @@ if ($shardDirs.Count) {
     Write-Host "Files on the drives: $(if ($NoMirror) { 'each read from one drive (-NoMirror)' } elseif ($MirrorSplits) { "an expert read cut across the drives at initial weights $MirrorSplits" } else { "an expert read $([math]::Round(100 * $MirrorSplit))% from the model folder, the rest from the copy" }); $(if ($NoFill) { 'nothing copied at the start (-NoFill)' } else { "what $ModelDir lacks of them copied there at the start (keeping $fillKeep GB free)" })"
 }
 Write-Host "Requested adaptive mirror reads (K3_IO_ADAPT) $env:K3_IO_ADAPT, idle read-ahead cache (K3_RA_CACHE) $env:K3_RA_CACHE"
+Write-Host "Mirror rows $MirrorRows, hybrid threshold $IoHybrid, balance $IoBalance, 64 KiB start on piece $IoAlign64, ReadFile cap MiB $ReadMiB, stats $IoStats"
+if ($IoReaders -or $IoDepth) { Write-Host "Device overrides, readers [$IoReaders], in-flight limits [$IoDepth]" }
 Write-Host "Kimi K3.1 requested MXFP4 kernel $env:K3_MX_KERNEL, dense INT4 up to $env:K3_I4_ROWS rows"
 Write-Host "CPU prefill $(if ($PrefillThreads) { $PrefillThreads } else { $Threads }), decode $Threads, pin $CpuPin, separate readers $IoSeparate, wave rows $WaveRows, mode $WaveMode, Large Pages limit $LargePagesGB GiB"
 Write-Host "Prefetch rows $(if ($env:K3_PREFETCH_ROWS) { $env:K3_PREFETCH_ROWS } else { 4 }), candidates $(if ($env:K3_PREFETCH_TOP) { $env:K3_PREFETCH_TOP } else { 'auto' }), queue limit $(if ($env:K3_PREFETCH_LIMIT) { $env:K3_PREFETCH_LIMIT } else { 64 }), adaptive window $(if ($env:K3_PREFETCH_ADAPT -eq '1') { 'requested' } else { 'off' })"
