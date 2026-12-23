@@ -151,6 +151,17 @@ def check(binary, fixture, vocab):
 
     opts = {"K3_DRAFT_MAX": "7", "K3_DRAFT_LOG": "1", "K3_DRAFT_ADAPT": "1"}
     if "dsa_config" in json.loads((fixture / "config.json").read_text()).get("text_config", {}):
+        # A compact block keeps row zero and the last row as full states.
+        # Make the first mismatch follow each possible accepted prefix.
+        if os.environ.get("K3_KDA_COMPACT") == "1":
+            for prefix in range(1,7):
+                mixed = [(p, other(t) if p == np_ + prefix + 1 else t) for p,t in right]
+                got = go(binary, fixture, ids, ngen, {"K3_DRAFT_MAX":"7","K3_DRAFT_LOG":"1"}, mixed)
+                same(f"compact prefix {prefix}", got, ref)
+                if ((prefix,7) not in ends(got[2]) or
+                        f"[K32-STATE] compact=1 partial=1 replayed={prefix} " not in got[2]):
+                    raise AssertionError(f"Missing compact KDA replay for prefix {prefix}")
+            print("ok compact: partial acceptance 1..6 of 7, identical tokens and logits")
         for label, guesses, expected, temp in (("all accepted", right, ref, {}),
                                                 ("all rejected", wrong, ref, {}),
                                                 ("sampled", sguess, sref, hot)):

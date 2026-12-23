@@ -36,6 +36,12 @@ class LauncherTests(unittest.TestCase):
             probe = r"""
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
 function python {
+    if ($env:TEST_K32) {
+        @([string]$env:K3_SHARED_DECODE,$env:K3_SHARED_LAYERS,$env:K3_VRAM_AUTO,$env:K3_VRAM_STATS,
+          $env:K3_KDA_COMPACT,$env:K3_ROUTER_BATCH,$env:K3_MX_KERNEL,$env:K3_VRAM_PACK) | ConvertTo-Json -Compress
+        $global:LASTEXITCODE = 0
+        return
+    }
     if ($env:TEST_K31_CACHE) {
         @($env:K3_CACHE_BALANCE,$env:K3_CACHE_POLICY,$env:K3_CACHE_STATS,$env:K3_READAHEAD_GB,$env:K3_RA_CACHE) | ConvertTo-Json -Compress
         $global:LASTEXITCODE = 0
@@ -104,6 +110,13 @@ function python {
         self.assertEqual(self.launch(TEST_K31_CACHE="1",K3_CACHE_POLICY="1"),["0","0","0","20","1"])
         opts = "-CacheBalance 2 -CachePolicy 1 -CacheStats 1 -ReadAheadGB 8.5 -ReadAheadCache 0"
         self.assertEqual(self.launch(opts,TEST_K31_CACHE="1"),["2","1","1","8.5","0"])
+
+    def test_r32(self):
+        self.assertEqual(self.launch(TEST_K32="1", mirrors=3), ["","0","0","0","0","0","D","0"])
+        flags = "-MxKernel I -SharedLayers 32 -VramPack 1 -VramAuto 1 -VramStats 1 -KdaCompact 1 -RouterBatch 1"
+        self.assertEqual(self.launch(flags, TEST_K32="1"), ["1","32","1","1","1","1","I","1"])
+        self.assertEqual(self.launch("-SharedDecode 0 -VramAuto 1 -MxKernel H", TEST_K32="1"),
+                         ["0","0","1","0","0","0","H","0"])
 
     def test_r311_cache_defaults(self):
         def cache(flags="", mirrors=3, **env):

@@ -47,13 +47,13 @@ DEFAULT_PROFILES = list(PROFILES)
 configure = io.configure
 
 
-def options(argv=None):
-    args = bench.options(argv, suite=sys.modules[__name__])
+def options(argv=None, suite=None):
+    args = bench.options(argv, suite=suite or sys.modules[__name__])
     if args.sweep:
-        raise ValueError("Use named r31 profiles")
+        raise ValueError(f"Use named {args.version} profiles")
     if (not args.smoke and not args.screen and not args.check_logits and len(args.tasks)==2
             and len(args.profiles)>1 and args.profiles[0]!="stock"):
-        raise ValueError("Start a ranked r31 comparison with --profiles stock ...")
+        raise ValueError(f"Start a ranked {args.version} comparison with --profiles stock ...")
     paths = [str(args.model), *args.mirrors.split(";")]
     if len(paths) != 4 or (sys.platform == "win32" and
             [PureWindowsPath(p).drive.upper() for p in paths] != ["E:", "F:", "C:", "D:"]):
@@ -192,6 +192,10 @@ def finish(args, folder, plan, rows, rejected, tell):
             "cache_borrowed","prefill_kv_cap","decode_kv_cap","prefill_lent","decode_lent",
             "output_sha256","logits_sha256")
 
+    if plan["version"]=="r32":
+        keys+=("vram_used_gib","vram_free_gib","decode_end_free_gib","shared_layers",
+               "overlap_calls","cpu_dense_gb","gpu_dense_gb","partial","replayed","router_wide")
+
     def run(opts,job,cfg,earlier):
         if not verify:
             return bench.checked_run(opts,folder,job,cfg,earlier,tell)
@@ -241,10 +245,12 @@ def finish(args, folder, plan, rows, rejected, tell):
                 if not verify:
                     export(folder,"context",contexts,keys)
             key, note = select(pairs,name,contexts)
+            if plan["version"]=="r32":
+                note += args.suite.paired_note(pairs, name)
             tell(note.strip())
             checks = []
             tell(f"FP32 verification and route replay for {key}.")
-            for job in bench.finalist_jobs(key,VERSION):
+            for job in bench.finalist_jobs(key,plan["version"]):
                 checks.append(run(quality,job,profiles[key],checks))
             paired = dict(plan, profiles=profiles,
                           jobs=[[r[k] for k in ("tag","rep","task","limit","profile")] for r in pairs])

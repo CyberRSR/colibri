@@ -16,7 +16,8 @@
  *   - the KDA layers' recurrent state. A block's first row -- the token already chosen --
  *     updates it in place as any step does; row t >= 1 writes its state beside it
  *     (k3_kda_head: g_k3d_chain[t-1]), and the row the block ends on becomes the live state by
- *     a swap of pointers. No state is copied and none is recomputed.
+ *     a swap of pointers. Optional K3_KDA_COMPACT reuses one scratch state
+ *     and replays the accepted rank-one updates only after a partial block.
  *   - the conv windows, rebuilt from their copy before the block and the block's raw
  *     projections (k3d_kda_save): the last K of the two in order.
  *   - the MLA caches and K3.1's index keys are rows by position: the rows past the block's end
@@ -107,7 +108,9 @@ static double k3d_plan_gb(const Cfg *c){
     if(!k3d_wanted()) return 0.0;
     int nk=0; for(int i=0;i<c->n_layers;i++) nk+=c->is_kda[i]!=0;
     double keep=g_k3d.tail?(double)(K31_KEEP+K31_TAIL)*g_k3d.T*g_k3d.D*sizeof(float):0;
-    return ((double)k3d_max_env()*nk*c->kda_heads*c->kda_hd*c->kda_hd*4.0+0.6e9+keep)/1e9;
+    const int n=k3d_max_env();
+    double rows=k32_compact?c->kda_hd+3*(n-1):n*c->kda_hd;
+    return (rows*nk*c->kda_heads*c->kda_hd*4.0+0.6e9+keep)/1e9;
 }
 
 /* Keep enough slack to discard a whole rejected block without losing any
@@ -464,12 +467,16 @@ static void k3d_oracle_read(const char *path, int vocab){
  * room a block's rows need beside the live state. */
 static void k3d_ready(Model *m){
     K3Draft *g=&g_k3d; Cfg *c=&m->c;
+    k32_compact=0;
     if(!k3d_wanted()||g_k3_mux_slots>1||!m->has_head) return;
     k3d_model_ready(m);
     { const char *op=getenv("K3_DRAFT_ORACLE"); if(op&&*op) k3d_oracle_read(op,c->vocab); }
     if(!g->on&&!g->orc) return;
     g->max_n=k3d_max_env();
     if(g->on&&g->max_n>g->B) g->max_n=g->B;
+#if defined(__AVX2__) && defined(__FMA__)
+    k32_compact=c->index_hd&&g->max_n>1&&c->kda_hd%8==0&&k31_option("K3_KDA_COMPACT",1);
+#endif
     g->adapt=c->index_hd&&getenv("K3_DRAFT_ADAPT")&&atoi(getenv("K3_DRAFT_ADAPT"));
     g->cost=c->index_hd&&getenv("K3_DRAFT_COST")&&atoi(getenv("K3_DRAFT_COST"));
     g->lookup=g->cost&&getenv("K3_DRAFT_LOOKUP")&&atoi(getenv("K3_DRAFT_LOOKUP"));
@@ -493,11 +500,13 @@ static void k3d_ready(Model *m){
     g->mix=falloc((int64_t)(1+K3D_MAXN)*c->hidden);
     g->win0=calloc((size_t)c->n_layers,sizeof(float*)); g->raw=calloc((size_t)c->n_layers,sizeof(float*));
     int ok=g->win0&&g->raw;
+    if(k32_compact) ok=ok&&(k32_updates=calloc((size_t)c->n_layers,sizeof *k32_updates))!=NULL;
     for(int t=0;t<K3D_MAXN&&ok;t++) ok=(g->chain[t]=calloc((size_t)c->n_layers,sizeof(float*)))!=NULL;
     for(int i=0;i<c->n_layers&&ok;i++) if(m->L[i].kda){
         g->win0[i]=falloc((int64_t)3*c->kda_proj*c->conv_k);
         g->raw[i]=falloc((int64_t)3*(1+K3D_MAXN)*c->kda_proj);
-        for(int t=0;t<g->max_n;t++) g->chain[t][i]=afcalloc((int64_t)ks);
+        for(int t=0;t<(k32_compact?1:g->max_n);t++) g->chain[t][i]=afcalloc((int64_t)ks);
+        if(k32_compact) k32_updates[i]=falloc((int64_t)(g->max_n-1)*3*c->kda_heads*c->kda_hd);
     }
     if(!ok){ fprintf(stderr,"[K3-DRAFT] off: out of memory\n"); g->on=0; return; }
     g->blocks=1;
@@ -535,6 +544,35 @@ static void k31_draft_feedback(K3Draft *g,int n,int accepted){
     if(g->depth>old) g->grows++;
     if(g->depth<old) g->shrinks++;
 }
+/* Row zero is always committed. For a partial acceptance, reconstruct the
+ * accepted prefix in place. Preserve each rounded multiply and following
+ * FMA from k3_kda_head, including when a reply stops inside a block. */
+static void k32_restore_prefix(Model *m,int j){
+#if defined(__AVX2__) && defined(__FMA__)
+    const Cfg *c=&m->c;
+    const int H=c->kda_heads,hd=c->kda_hd;
+    #pragma omp parallel for schedule(static)
+    for(int id=0;id<c->n_layers*H;id++){
+        int li=id/H, h=id%H;
+        if(!m->L[li].kda) continue;
+        float *s=m->kstate[li]+(size_t)h*hd*hd;
+        for(int t=1;t<=j;t++){
+            const float *u=k32_update(c,li,t,h);
+            for(int k=0;k<hd;k++){
+                __m256 a=_mm256_set1_ps(u[k]), b=_mm256_set1_ps(u[hd+k]);
+                float *row=s+(size_t)k*hd;
+                for(int v=0;v<hd;v+=8){
+                    __m256 decayed=_mm256_mul_ps(_mm256_loadu_ps(row+v),a);
+                    _mm256_storeu_ps(row+v,_mm256_fmadd_ps(b,_mm256_loadu_ps(u+2*hd+v),decayed));
+                }
+            }
+        }
+    }
+    k32_partial++; k32_replayed+=j;
+#else
+    (void)m; (void)j;
+#endif
+}
 /* The block ends on its row j: the state after that row is the live one, the rows past it gone. */
 static void k3d_settle(Model *m,int mismatch){
     K3Draft *g=&g_k3d; Cfg *c=&m->c;
@@ -542,8 +580,12 @@ static void k3d_settle(Model *m,int mismatch){
     const int j=g->j, n=g->n;
     const double start=g->stats&&j<n?now_s():0;
     const size_t P=(size_t)c->kda_proj, K=(size_t)c->conv_k;
+    if(k32_compact&&j>0&&j<n) k32_restore_prefix(m,j);
     for(int li=0;li<c->n_layers;li++) if(m->L[li].kda){
-        if(j>=1){ float *t=m->kstate[li]; m->kstate[li]=g->chain[j-1][li]; g->chain[j-1][li]=t; }
+        if(j>=1&&(!k32_compact||j==n)){
+            int slot=k32_compact?0:j-1;
+            float *t=m->kstate[li]; m->kstate[li]=g->chain[slot][li]; g->chain[slot][li]=t;
+        }
         if(j<n){   /* the windows after row j: the last K of the windows before the block and the raw rows 0..j */
             float *wins[3]={m->cwq[li],m->cwk[li],m->cwv[li]};
             for(int w=0;w<3;w++){
@@ -699,6 +741,7 @@ static float *k3d_step(Model *m, int tk, int pos, int room){
 }
 static void k3d_stats_reset(void){
     K3Draft *g=&g_k3d;
+    k32_partial=k32_replayed=k32_router_calls=k32_router_wide=0;
     if(g->stats) k31_cost_init(&g->timing);
     g->depth=g->adapt&&g->max_n>3?3:g->max_n;
     g->rejected=g->cooldown=0;
@@ -709,6 +752,9 @@ static void k3d_stats_reset(void){
 static void k3d_report(const char *scope, int tokens){
     K3Draft *g=&g_k3d;
     if(!g->blocks||!g->s_steps) return;
+    if(k32_compact||k32_router_batch||(g_k3_dsa_on&&getenv("K3_VRAM_STATS")&&atoi(getenv("K3_VRAM_STATS"))))
+        fprintf(stderr,"[K32-STATE] compact=%d partial=%llu replayed=%llu router=%d calls=%llu wide=%llu\n",
+                k32_compact,k32_partial,k32_replayed,k32_router_batch,k32_router_calls,k32_router_wide);
     if(g->stats){
         const K31Cost *a=&g->timing;
         fprintf(stderr,"[K31-COST] cost=%d head=%d lookup=%d adapt=%d probes=%d searches=%d matches=%d selected=%d "

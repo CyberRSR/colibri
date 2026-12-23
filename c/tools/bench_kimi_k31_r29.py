@@ -146,7 +146,8 @@ def cpu_report(folder, rows):
             entry.update({k[len(phase)+1:]:v for k,v in r.items() if k.startswith(phase+"_") and k != phase+"_s"})
             table.append(entry)
     with (folder/"cpu.tmp").open("w",encoding="utf-8",newline="") as out:
-        writer=csv.DictWriter(out,fieldnames=table[0])
+        # A phase can have extra counters, e.g. free VRAM at the end of decode.
+        writer=csv.DictWriter(out,fieldnames=list(dict.fromkeys(k for row in table for k in row)))
         writer.writeheader()
         writer.writerows(table)
     (folder/"cpu.tmp").replace(folder/"cpu.csv")

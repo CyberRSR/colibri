@@ -20,6 +20,14 @@
 · [Setup and tuning](docs/kimi_k31_4090.md)
 · [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30.1)
 
+**[r32 test build](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r32)**
+compares measured VRAM placement, partial CUDA shared experts, compact
+DSpark rollback, batched routing and two MXFP4 kernels. Extract separately
+and run `RUN-R32-TESTS.cmd` for the combined C++20 and Python suite.
+The [r32 guide](docs/experiments/kimi-k31-coding-r32/README.md) covers
+the 16 profiles, paired checks and logs. The stable defaults and the
+measured speed results below remain those of r31.1.
+
 ### Latest Kimi K3.1 speed results
 
 **r31.1 improved C++ decode by 1.98% and Python by 1.79%.** Run

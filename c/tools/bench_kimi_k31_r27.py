@@ -27,7 +27,8 @@ R25 = runpy.run_path(str(SUITE / "bench.py"))
 digest = R25["digest"]
 TASKS = {"py": 1536, "ts": 1024, "sql": 2048}
 CPP_VERSION = "r30-cpp"
-CPP_VERSIONS = (CPP_VERSION, "r31")
+PAIRED_VERSIONS = ("r31", "r32")
+CPP_VERSIONS = (CPP_VERSION, *PAIRED_VERSIONS)
 CPP_SUITE = SUITE.parent / "kimi-k31-coding-r30"
 CPP_TASKS = {"cpp": 2048, "py": TASKS["py"]}
 
@@ -326,7 +327,7 @@ def parse(log, raw, cfg, task, limit, dump=None):
     match(r"\[K3-CUDA\] dense \(run\): [1-9]\d* matmuls")
     if "K3_MX_KERNEL" in cfg:
         match(rf"\[K31-CPU\] mx={cfg['K3_MX_KERNEL']} i4_rows={cfg['K3_I4_ROWS']}\b")
-    if cfg.get("K3_SHARED_DECODE") == "1":
+    if cfg.get("K3_SHARED_DECODE") == "1" and "K3_VRAM_STATS" not in cfg:
         match(r"\[K31-SHARED\] run: [1-9]\d* overlapped layer calls")
     if "failed on the GPU" in log or "the device failed" in log:
         raise ValueError("CUDA fallback during generation")
@@ -412,6 +413,9 @@ def parse(log, raw, cfg, task, limit, dump=None):
         result.update(cache_stats(log, cfg, result))
         if task == "context":
             result["cache_borrowed"] = sum(map(int,re.findall(r"cache lends (\d+) slots until it ends",log)))
+    if "K3_VRAM_STATS" in cfg:
+        from bench_kimi_k31_r32 import placement_stats
+        result.update(placement_stats(log, cfg, result))
     return result
 
 
@@ -424,8 +428,13 @@ def reader_team(cfg):
 
 def validate(row, task, limit, earlier):
     """Compare against the task's published reference, including short C++ runs."""
+    if row.get("vram_ineligible"):
+        raise QualityError(row["vram_ineligible"])
     if task == "context":
         from bench_kimi_k31_r31 import validate_context
+        if "K3_VRAM_STATS" in row:
+            from bench_kimi_k31_r32 import check_context
+            check_context(row)
         return validate_context(row, earlier)
     ref = reference(task, limit)
     if task == "py" and limit == 32 and "K3_CPU_STATS" in row:
@@ -498,7 +507,8 @@ def save_report(folder, plan, rows, status, rejected=None):
              "C++ reference r29.1, Python reference r25, Python smoke r28.1." if version in CPP_VERSIONS else
              "Reference hashes: r25 results.csv " + ("(32-token smoke uses r28.1)." if version == "r29"
                                                        else "(32-token smoke uses first local run)."),
-             "First profile is the local baseline. " + ("stock uses r30.1 settings." if version == "r31"
+             "First profile is the local baseline. " + ("stock uses r31.1 settings." if version == "r32"
+                                                        else "stock uses r30.1 settings." if version == "r31"
                                                         else "stock uses r29.1 settings." if version == CPP_VERSION
                                                         else "stock uses r28.1 settings." if version == "r29"
                                                         else "fixed uses r27.4 settings." if version == "r28"
@@ -545,9 +555,12 @@ def save_report(folder, plan, rows, status, rejected=None):
     if version in CPP_VERSIONS and rows:
         from bench_kimi_k31_r30 import disk_report
         lines += disk_report(folder, rows)
-    if version == "r31" and rows:
+    if version in PAIRED_VERSIONS and rows:
         from bench_kimi_k31_r31 import cache_report
         lines += cache_report(folder, rows)
+    if version == "r32" and rows:
+        from bench_kimi_k31_r32 import placement_report
+        lines += placement_report(folder, rows)
     write(folder / "summary.log", "\n".join(lines) + "\n")
     if rows:
         with (folder / "results.tmp").open("w", encoding="utf-8", newline="") as out:
@@ -634,9 +647,12 @@ def write_recommendation(folder, plan, rows, rejected, checks, *, selected=None,
     if version in CPP_VERSIONS:
         from bench_kimi_k31_r30 import disk_flags
         values.update(disk_flags(cfg,plan))
-    if version == "r31":
+    if version in PAIRED_VERSIONS:
         values.update(ReadAheadGB=cfg["K3_READAHEAD_GB"], CacheBalance=cfg["K3_CACHE_BALANCE"],
                       CachePolicy=cfg["K3_CACHE_POLICY"], CacheStats=cfg["K3_CACHE_STATS"])
+    if version == "r32":
+        from bench_kimi_k31_r32 import PS_FLAGS as VRAM_FLAGS
+        values.update({k:cfg[v] for k,v in VRAM_FLAGS.items()})
     flags = " ".join(f"-{k} {v}" for k, v in values.items())
     metric = "C++ " if version in CPP_VERSIONS else ""
     lines = [
@@ -840,7 +856,7 @@ def main(args):
             plan["references"][task] = {key: ref[key] for key in ("output_sha256","logits_sha256")}
     if args.suite:
         plan["version"] = version
-    if version == "r31" and full_speed:
+    if version in PAIRED_VERSIONS and full_speed:
         plan["context_sha256"] = hashlib.sha256(prompt_bytes("context")).hexdigest()
         plan["paired_passes"] = max(3, args.repeat)
     if args.resume and json.loads(plan_path.read_text(encoding="utf-8")) != plan:
@@ -858,7 +874,7 @@ def main(args):
         if rejected:
             print("Profiles excluded after earlier mismatches: " + ", ".join(rejected))
         ranked = rank_profiles(plan, rows, rejected)
-        if version == "r31" and full_speed:
+        if version in PAIRED_VERSIONS and full_speed:
             return args.suite.finish(args, folder, plan, rows, rejected, print)
         if ranked:
             name = ranked[0][1]
@@ -876,7 +892,7 @@ def main(args):
             print(f"{tag}  {limit} tokens")
         if full_speed:
             print(f"Plus {len(limits)} separate FP32 runs per finalist before recommending settings.")
-            if version == "r31":
+            if version in PAIRED_VERSIONS:
                 print("Confirm the leader against stock with at least three paired passes including the first.")
                 print("Compare a long C++ prompt, KV growth and FP32 hashes before exporting settings.")
         print("Preflight passed. No model started.")
@@ -927,7 +943,7 @@ def main(args):
                     continue
                 rows.append(row)
                 save_report(folder, plan, rows, "RUNNING", rejected)
-            if version == "r31" and full_speed:
+            if version in PAIRED_VERSIONS and full_speed:
                 recommendation = args.suite.finish(args, folder, plan, rows, rejected, tell)
             else:
                 recommendation = verify_winner(args, folder, plan, rows, rejected, tell)
@@ -941,8 +957,10 @@ def main(args):
                 tell("No speed recommendation. Requires full matched speed runs of at least two eligible profiles.")
             outputs = ("summary.log, coding.csv, results.csv and drives.csv" if version in CPP_VERSIONS
                        else "summary.log and results.csv")
-            if version == "r31" and full_speed:
+            if version in PAIRED_VERSIONS and full_speed:
                 outputs = "summary.log, coding.csv, results.csv, layers.csv, pairs.csv and context.csv"
+            if version == "r32":
+                outputs += ", vram.csv and projections.csv"
             tell(status + ". Share " + outputs + " from this session.")
             return 2 if rejected else 0
         except (KeyboardInterrupt, Exception) as e:

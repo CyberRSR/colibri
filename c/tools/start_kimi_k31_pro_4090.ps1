@@ -156,6 +156,14 @@ param(
     [ValidateRange(0,1)][int]$CacheStats = 1,
     # Prioritize the shared experts in VRAM and run them beside CPU decode waves.
     [ValidateRange(0,1)][int]$SharedDecode,
+    # r32 opt-in. A positive cap enables whole shared triples. Auto ranks
+    # measured shapes once at startup. Zero layers with auto alone tests dense only.
+    [ValidateRange(0,92)][int]$SharedLayers = 0,
+    [ValidateSet(0,1)][int]$VramPack = 0,
+    [ValidateSet(0,1)][int]$VramAuto = 0,
+    [ValidateSet(0,1)][int]$VramStats = 0,
+    [ValidateSet(0,1)][int]$KdaCompact = 0,
+    [ValidateSet(0,1)][int]$RouterBatch = 0,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
     [ValidateRange(0,1)][int]$DraftAdapt,
     # r28.1 defaults. -DraftCost 0 returns to the fixed 0.90 floor unless -DraftP is explicit.
@@ -168,7 +176,7 @@ param(
     # Tune mirror shares from actual read times and cap queued speculative reads.
     [ValidateRange(0,1)][int]$IoAdapt = 1,
     # D/8 won the r27.3 coding comparison with four readers and passed all three FP32 checks.
-    [ValidateSet('A','B','C','D','E','F','G')][string]$MxKernel = 'D',
+    [ValidateSet('A','B','C','D','E','F','G','H','I')][string]$MxKernel = 'D',
     [ValidateSet(4,8)][int]$I4Rows = 8
 )
 $ErrorActionPreference = 'Stop'
@@ -342,6 +350,16 @@ if ($PSBoundParameters.ContainsKey('ReadAheadCache') -or [string]::IsNullOrEmpty
     $env:K3_RA_CACHE = [string]$ReadAheadCache
 }
 if ($PSBoundParameters.ContainsKey('SharedDecode')) { $env:K3_SHARED_DECODE = [string]$SharedDecode }
+if ($SharedLayers -gt 0) {
+    if ($PSBoundParameters.ContainsKey('SharedDecode') -and !$SharedDecode) { throw 'SharedLayers needs SharedDecode enabled.' }
+    $env:K3_SHARED_DECODE = '1'
+}
+$env:K3_SHARED_LAYERS = [string]$SharedLayers
+$env:K3_VRAM_PACK = [string]$VramPack
+$env:K3_VRAM_AUTO = [string]$VramAuto
+$env:K3_VRAM_STATS = [string]$VramStats
+$env:K3_KDA_COMPACT = [string]$KdaCompact
+$env:K3_ROUTER_BATCH = [string]$RouterBatch
 $env:COLI_K3_CKPT = [string]$Photos
 $sessionPath = $(if ($SessionDir) { $SessionDir } else { Join-Path $ModelDir 'k3_sessions' })
 $env:K3_SESSIONS = [string]$Sessions
@@ -379,6 +397,7 @@ if ($shardDirs.Count) {
 }
 Write-Host "Requested adaptive mirror reads (K3_IO_ADAPT) $env:K3_IO_ADAPT, idle read-ahead cache (K3_RA_CACHE) $env:K3_RA_CACHE"
 Write-Host "Expert cache balance $CacheBalance, frequency policy $CachePolicy, stats $CacheStats"
+Write-Host "VRAM auto $VramAuto, packed $VramPack, shared layer cap $SharedLayers (0 follows SharedDecode), stats $VramStats, compact KDA $KdaCompact, batched router $RouterBatch"
 Write-Host "Mirror rows $MirrorRows, hybrid threshold $IoHybrid, balance $IoBalance, 64 KiB start on piece $IoAlign64, ReadFile cap MiB $ReadMiB, stats $IoStats"
 if ($IoReaders -or $IoDepth) { Write-Host "Device overrides, readers [$IoReaders], in-flight limits [$IoDepth]" }
 Write-Host "Kimi K3.1 requested MXFP4 kernel $env:K3_MX_KERNEL, dense INT4 up to $env:K3_I4_ROWS rows"

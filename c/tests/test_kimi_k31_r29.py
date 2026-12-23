@@ -58,11 +58,12 @@ class Bench29(unittest.TestCase):
             self.assertTrue(r.cpu_stats(text,settings,sample)["cpu_ineligible"])
         row = dict(tag="x",task="py",profile="pipe64lp",rep=1,tok_s=1.,decode_s=32.,wait_ms=2,read_gb_tok=10.,
                    cpu_experts_ms=500,startup_s=8,prefill_s=40,tokens=32,**data)
-        r.cpu_report(self.root,[row])
+        r.cpu_report(self.root,[dict(row,decode_end_free_gib=1.5)])
         with (self.root/"cpu.csv").open(newline="") as f:
             table = list(csv.DictReader(f))
         self.assertEqual([x["phase"] for x in table],["prefill","decode"])
         self.assertEqual(table[1]["weight_gbs"],"30.0")
+        self.assertEqual([x["end_free_gib"] for x in table],["","1.5"])
         for key in ("min_team=16","bound=28","readers=a000a000","io_bound=16","experts=200","mode=2","block=64"):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 r.cpu_stats(log.replace(key,key.split("=")[0]+"=1"),cfg,base)

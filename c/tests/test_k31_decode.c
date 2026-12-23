@@ -236,7 +236,7 @@ static int check(int lt, int mi, int ne, int rows, int bench){
         k31_cpu.mode=k31_cpu.block=0;
     }
 #ifdef K31_ZEN4_KERNELS
-    for(char variant='A';variant<='G'&&!bad;variant++){
+    for(char variant='A';variant<='I'&&!bad;variant++){
         k31_variant=variant;
         double ms[9];
         for(int trial=0;trial<(bench?10:1);trial++){
@@ -344,7 +344,22 @@ int main(int argc,char **argv){
     if(check_best()||check_router()){ fprintf(stderr,"K3.1 router mismatch\n"); bad++; }
     bad+=check_i4(64,17,1,0)+check_i4(320,33,1,0);
 #ifdef K31_ZEN4_KERNELS
-    for(k31_variant='A';k31_variant<='G';k31_variant++) bad+=check_group_bytes();
+    for(k31_variant='A';k31_variant<='I';k31_variant++) bad+=check_group_bytes();
+    {
+        enum { D=7168,E=19 };
+        uint16_t *w=malloc((E*D+1)*sizeof *w);
+        float *x=falloc(8*D+1),ref[8*E],out[8*E];
+        for(int i=0;i<=E*D;i++) w[i]=(next_bits()&0x807f)|((115+next_bits()%18)<<7);
+        for(int i=0;i<=8*D;i++) x[i]=((int)(next_bits()%65535)-32767)*1e-4f;
+        for(int n=1;n<=8;n++){
+            for(int r=0;r<n;r++) for(int e=0;e<E;e++)
+                ref[r*E+e]=k3_dot_bf16w(x+1+r*D,w+1+e*D,D);
+            memset(out,0xff,sizeof out);
+            k32_route(out,x+1,w+1,D,E,n);
+            if(memcmp(ref,out,n*E*sizeof(float))){ fprintf(stderr,"Router mismatch n=%d\n",n); bad++; }
+        }
+        free(x); free(w);
+    }
     k31_variant='A';
     bad+=check(3584,3072,1,1,0)+check(3584,3072,1,2,0);
 #endif

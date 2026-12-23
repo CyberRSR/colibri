@@ -64,7 +64,13 @@
  *   K3_MX_DECODE=0|1     K3.1 small CPU expert waves on AVX2/FMA (default 1)
  *   K3_CPU_DECODE=0|1    K3.1 small int4 CPU batches and SIMD router picks (default 1)
  *   K3_I4_ROWS=4|8       K3.1 specialized dense INT4 row cap (default 4)
- *   K3_MX_KERNEL=A..G    K3.1 small MXFP4 kernel experiment (default A)
+ *   K3_MX_KERNEL=A..I    K3.1 small MXFP4 kernel experiment (default A)
+ *   K3_KDA_COMPACT=1     one working state and exact rank-one updates for draft rollback
+ *   K3_ROUTER_BATCH=1    widen each BF16 router weight once for 1..8 decode rows
+ *   K3_SHARED_LAYERS=N   cap prioritised resident triples (0 = all if shared enabled)
+ *   K3_VRAM_PACK=1       pack exact INT4/INT8 projections into one allocation
+ *   K3_VRAM_AUTO=1       rank eligible dense projections and triples by measured benefit
+ *   K3_VRAM_STATS=1      report measured placement and decode weight work by family
  *   K3_SHARED_DECODE=1   prioritize resident shared experts and overlap them with CPU waves
  *   K3_PIPE=0|1          expert reads on reader threads, beside the compute (default 1)
  *   K3_IO_PER_DRIVE=N    readers per storage device the shards are on (default 2; 3 when
@@ -274,7 +280,10 @@ typedef struct { int fmt; float *f; int8_t *q8; uint8_t *q4; float *s; uint8_t *
                  /* COLI_VULKAN / COLI_CUDA: how to read it back from disk (k3_w_reload,
                   * k3_cuda_restore), and 1 while a device holds it alone (COLI_VK_DENSE_HOST,
                   * K3_CUDA_RELEASE_HOST: the host copy dropped) */
-                 char *vk_name; int vk_bits, vk_gone, cuda_gone; } W;
+                 char *vk_name; int vk_bits, vk_gone, cuda_gone;
+                 void *packed_w; const float *packed_s;  /* slices owned by the model */
+                 int family; /* r32 decode counters for selected dense weights */
+} W;
 
 typedef struct {                          /* KDA layer */
     W q, k, v, o, g;
@@ -380,6 +389,8 @@ typedef struct {
     Layer *L;
     float *final_norm, *out_sw;
     W lm_head;
+    void *dense_pool;
+    size_t dense_pool_bytes;
     int has_head;
     Slot ws[64];                          /* working set: parallel loads land here,
                                            * then swap into the layer LRU */
@@ -445,6 +456,12 @@ static double now_s(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
  * block the running step computes, 0 in every other step. */
 static int g_k3d_blk;
 static float **g_k3d_chain[8];   /* [t-1][layer]: where a KDA layer's state after the block's row t >= 1 goes */
+static int k32_compact, k32_router_batch;
+static float **k32_updates; /* [layer][draft except last][head][alpha, kn, vt][hd] */
+static unsigned long long k32_partial, k32_replayed, k32_router_calls, k32_router_wide;
+static inline float *k32_update(const Cfg *c,int li,int t,int h){
+    return k32_updates[li]+((size_t)(t-1)*c->kda_heads+h)*3*c->kda_hd;
+}
 static float *g_k3d_mix;         /* [rows][hidden]: the block's rows as the head reads them */
 static int g_k3d_tap_on;         /* the running step's rows after the tapped layers are kept for the draft model */
 static void k3d_tap(Model *m, int li, const float *hidden, int C);
@@ -1137,6 +1154,10 @@ static int kimima_forward_metal(Model *m, Layer *l, int li, const float *x, int 
     return 0; /* 0 = NOT IMPLEMENTED — fall through to CPU */
 }
 #endif
+#ifndef COLI_K3_CUDA
+#define k32_start() ((void)0)
+#define k32_stop() ((void)0)
+#endif
 #ifdef COLI_CUDA
 /* K3_CUDA_DENSE (k3_cuda_dense_place, after w_load): the placed matrices' state; g_k3_cuda_exact:
  * coli_cuda_k3.dll computes them (the CPU's arithmetic), else coli_cuda.dll's own kernels */
@@ -1145,6 +1166,13 @@ static uint64_t g_k3_cuda_calls;
 static double g_k3_cuda_ms;
 static void k3_cuda_restore(W *w);
 static int k3_cuda_fmt(const W *w){ return w->fmt==1?1 : w->fmt==4?4 : w->fmt==0?0 : -1; }
+static int k32_on_card(const W *w){ return w->cuda||w->packed_w; }
+#ifdef COLI_K3_CUDA
+static int k32_ptrs(const W *w,const void **q,const float **s,int *gs){
+    if(w->packed_w){ *q=w->packed_w; *s=w->packed_s; *gs=w->gs; return w->fmt; }
+    return coli_cuda_tensor_dev_ptrs((ColiCudaTensor*)w->cuda,q,s,gs);
+}
+#endif
 static int k3_omp_in_par(void){
 #ifdef _OPENMP
     return omp_in_parallel();
@@ -1158,6 +1186,16 @@ static void k3g_init(Model *m);          /* K3_GPU_EXPERTS: a prompt step's expe
 static int g_k31_shared;
 static uint64_t g_k31_shared_steps;
 static double g_k31_shared_host;
+enum { K32_OTHER,K32_KDA,K32_MLA,K32_LATENT,K32_SHARED,K32_DSA,K32_HEAD,K32_TYPES };
+static const char *const k32_names[]={"dense","kda","mla","latent","shared","dsa","head"};
+typedef struct { double time[2],bytes[2]; uint64_t calls[2]; } K32Time;
+static K32Time k32_times[K32_TYPES];
+static int k32_stats, k32_record;
+static size_t k3_w_nbytes(const W *w);
+static inline void k32_note(const W *w,int gpu,double elapsed){
+    K32Time *a=&k32_times[w->family];
+    a->time[gpu]+=elapsed; a->calls[gpu]++; a->bytes[gpu]+=k3_w_nbytes(w);
+}
 static int g_k3g_on;                     /* the device took the experts' and dense kernels (k3g_init) */
 static int g_k3g_min_rows=32, g_k3g_cpu_wave=4;
 /* The slots' bytes from pinned memory: the device copies an expert from there at about 26
@@ -1209,13 +1247,13 @@ static double k3_ra_gb(void){
 }
 static void w_matmul(float *y, const float *x, const W *w, int S){
 #ifdef COLI_CUDA
-    if(w->cuda&&g_k3_cuda_dense&&!k3_omp_in_par()){
+    if(k32_on_card(w)&&g_k3_cuda_dense&&!k3_omp_in_par()){
         double t0=now_s();
         int ok=1;
 #ifdef COLI_K3_CUDA
         if(g_k3_cuda_exact){   /* the CPU's arithmetic on the card's copy: the CPU's bytes */
             const void *dw=NULL; const float *dsc=NULL; int gs=0;
-            ok=coli_cuda_tensor_dev_ptrs((ColiCudaTensor*)w->cuda,&dw,&dsc,&gs)==w->fmt&&
+            ok=k32_ptrs(w,&dw,&dsc,&gs)==w->fmt&&
                k3cu_matmul_dev(w->fmt,y,x,dw,dsc,S,w->I,w->O,gs);
         } else
 #endif
@@ -1230,7 +1268,11 @@ static void w_matmul(float *y, const float *x, const W *w, int S){
             }
         }
         if(ok){
-            g_k3_cuda_calls++; g_k3_cuda_ms+=(now_s()-t0)*1e3;
+            double elapsed=now_s()-t0;
+            g_k3_cuda_calls++; g_k3_cuda_ms+=elapsed*1e3;
+#ifdef COLI_K3_CUDA
+            if(k32_record) k32_note(w,1,elapsed);
+#endif
             return;
         }
         fprintf(stderr,"[K3-CUDA] a dense matmul failed on the GPU; the CPU computes every one from here\n");
@@ -1274,6 +1316,9 @@ static void w_matmul(float *y, const float *x, const W *w, int S){
     if(g_k3g_on&&S>=g_k3g_min_rows&&(w->fmt==4||w->fmt==1)&&!k3_omp_in_par()&&
        k3cu_matmul(w->fmt,y,x,w->fmt==4?(const void*)w->q4:(const void*)w->q8,w->s,S,w->I,w->O,w->gs)) return;
 #endif
+#ifdef COLI_K3_CUDA
+    double cpu_start=k32_record?now_s():0;
+#endif
     if(w->fmt==0)      matmul(y,x,w->f,S,w->I,w->O);
     else if(w->fmt>=100){   /* a GGUF's blocks */
         ColiTensorView v={0}; v.format=COLI_TENSOR_GGML; v.data=w->gg; v.rows=w->O; v.columns=w->I;
@@ -1287,6 +1332,9 @@ static void w_matmul(float *y, const float *x, const W *w, int S){
 #endif
     else if(w->fmt==4) matmul_i4_grouped(y,x,w->q4,w->s,S,w->I,w->O,w->gs);
     else { fprintf(stderr,"w_matmul: bad fmt %d\n",w->fmt); exit(1); }
+#ifdef COLI_K3_CUDA
+    if(k32_record) k32_note(w,0,now_s()-cpu_start);
+#endif
 }
 /* f32 GEMM with Metal dispatch: y[S,O] = x[S,I] @ W[O,I]^T */
 static void k3_matmul_f32(void *tens, float *y, const float *x, const float *W, int S, int I, int O){
@@ -2004,45 +2052,12 @@ static int k3_cuda_bigger(const void *a, const void *b){
     return x<y?1:x>y?-1:0;
 }
 #ifdef COLI_K3_CUDA
-/* Keep the head first for DSpark. Place complete gate/up/down triples
- * before spending the rest of the same VRAM budget on the largest W's. */
-static int k31_shared_first(Model *m,W **list,int n,double budget){
-    W **ordered=malloc((size_t)n*sizeof *ordered);
-    if(!ordered) return 0;
-    int k=0;
-    double used=0;
-    if(m->has_head){
-        ordered[k++]=&m->lm_head;
-        used=(double)k3_w_nbytes(&m->lm_head);
-    }
-    const int first=k;
-    for(int i=0;i<m->c.n_layers;i++){
-        if(!m->L[i].sparse) continue;
-        Moe *o=&m->L[i].moe;
-        W *triple[]={&o->sh_gate,&o->sh_up,&o->sh_down};
-        size_t bytes=0;
-        int ok=1;
-        for(int p=0;p<3;p++){
-            W *w=triple[p];
-            if(w->fmt!=4||w->mapped||!w->q4||!w->s||w->gs!=64||w->I%64){ ok=0; break; }
-            bytes+=k3_w_nbytes(w);
-        }
-        if(!ok||used+bytes>budget) continue;
-        used+=bytes;
-        for(int p=0;p<3;p++) ordered[k++]=triple[p];
-    }
-    const int fixed=k;
-    for(int i=0;i<n;i++){
-        int j=0;
-        for(;j<fixed;j++) if(list[i]==ordered[j]) break;
-        if(j==fixed) ordered[k++]=list[i];
-    }
-    if(k==n&&fixed>first) memcpy(list,ordered,(size_t)n*sizeof *list);
-    free(ordered);
-    return k==n?(fixed-first)/3:0;
-}
+#include "k32_vram.h"
 #endif
 static void k3_cuda_dense_place(Model *m){
+#ifdef COLI_K3_CUDA
+    k32_stats=k32_record=0;
+#endif
     const char *e=getenv("K3_CUDA_DENSE");
     if(!e||!atoi(e)||g_k3_mmap) return;
     g_k3_cuda_dev=getenv("COLI_GPU")?atoi(getenv("COLI_GPU")):0;
@@ -2067,19 +2082,33 @@ static void k3_cuda_dense_place(Model *m){
     qsort(list,(size_t)n,sizeof(W*),k3_cuda_bigger);
 #ifdef COLI_K3_CUDA
     const char *shared=getenv("K3_SHARED_DECODE");
+    int native=m->c.index_hd&&!m->gx&&g_k3_mux_slots==1&&!g_k3_cuda;
+    int pack=native&&k31_option("K3_VRAM_PACK",1);
+    int automatic=native&&k31_option("K3_VRAM_AUTO",1);
+    int limit=native?k31_option("K3_SHARED_LAYERS",92):0;
+    k32_stats=native&&k31_option("K3_VRAM_STATS",1);
+    if(k32_stats||pack||automatic||limit||(shared&&atoi(shared))) k32_families(m);
     g_k31_shared=0;
-    if(shared&&atoi(shared)&&m->c.index_hd&&!m->gx&&g_k3_cuda_exact&&k3cu_shared_available()&&!g_k3_cuda)
-        g_k31_shared=k31_shared_first(m,list,n,budget);
 #endif
     double used=0, freed=0, all=0;
+    int planned=0;
+#ifdef COLI_K3_CUDA
+    if(native&&g_k3_cuda_exact&&(pack||automatic||limit||(shared&&atoi(shared)))){
+        if(!limit&&shared&&atoi(shared)) limit=92;
+        if(!k3cu_shared_available()) limit=0;
+        planned=1;
+        g_k31_shared=k32_place(m,list,n,limit,automatic,pack,budget,reserve*1073741824.0,
+                               release,&placed,&used,&freed);
+    }
+#endif
     for(int i=0;i<n;i++){
         W *w=list[i];
         size_t b=k3_w_nbytes(w);
         int fmt=k3_cuda_fmt(w);
-        if(!b||fmt<0||w->mapped||(!w->f&&!w->q8&&!w->q4)) continue;
+        if(!b||fmt<0||w->mapped||(!k32_on_card(w)&&!w->f&&!w->q8&&!w->q4)) continue;
         if(g_k3_cuda_exact&&(fmt==4?w->gs<16||w->gs%16||w->I%w->gs||512%w->gs:fmt!=1||w->I%8)) continue;   /* k3cu_matmul_dev's shapes */
         tried++; all+=b;
-        if(used+b>budget) continue;              /* a smaller one may still fit */
+        if(planned||used+b>budget) continue;              /* a smaller one may still fit */
         const void *src=fmt==1?(const void*)w->q8 : fmt==4?(const void*)w->q4 : (const void*)w->f;
         if(!coli_cuda_tensor_upload_g((ColiCudaTensor**)&w->cuda,src,w->s,fmt,w->I,w->O,g_k3_cuda_dev,fmt==4?w->gs:0)){
             w->cuda=NULL;
@@ -2092,6 +2121,9 @@ static void k3_cuda_dense_place(Model *m){
             w->cuda_gone=1; freed+=b;
         }
     }
+#ifdef COLI_K3_CUDA
+    if(k32_stats) k32_layout(m,list,n,budget,reserve*1073741824.0,used);
+#endif
     free(list);
     if(!placed){
         fprintf(stderr,"[K3-CUDA] no dense matrix fit on the GPU (%.2f GiB free): they stay on the CPU\n",fr/1073741824.0);
@@ -2099,11 +2131,11 @@ static void k3_cuda_dense_place(Model *m){
     }
     g_k3_cuda_dense=1; g_k3_cuda_model=m; g_k3_cuda_released=freed;
 #ifdef COLI_K3_CUDA
-    if(shared&&atoi(shared)&&m->c.index_hd){
+    if(planned){
         int ready=0;
         if(g_k31_shared) for(int i=0;i<m->c.n_layers;i++) if(m->L[i].sparse){
             Moe *o=&m->L[i].moe;
-            ready+=o->sh_gate.cuda&&o->sh_up.cuda&&o->sh_down.cuda;
+            ready+=k32_on_card(&o->sh_gate)&&k32_on_card(&o->sh_up)&&k32_on_card(&o->sh_down);
         }
         fprintf(stderr,"[K31-SHARED] %d layers ready for asynchronous shared experts\n",ready);
     }
@@ -2695,6 +2727,7 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
     g_k3_direct = getenv("K3_DIRECT")?atoi(getenv("K3_DIRECT")):1;
     g_k3_idot  = getenv("K3_IDOT")?atoi(getenv("K3_IDOT")):1;
     g_k31_mx_decode=!getenv("K3_MX_DECODE")||atoi(getenv("K3_MX_DECODE"))!=0;
+    k32_router_batch=0;
     g_k31_i4_rows=4;
 #ifdef K31_ZEN4_KERNELS
     k31_variant='A';
@@ -2704,11 +2737,12 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
         if(rows&&*rows&&strcmp(rows,"4")&&strcmp(rows,"8")){
             fprintf(stderr,"K3_I4_ROWS must be 4 or 8\n"); exit(1);
         }
-        if(kernel&&*kernel&&(kernel[1]||*kernel<'A'||*kernel>'G')){
-            fprintf(stderr,"K3_MX_KERNEL must be A through G\n"); exit(1);
+        if(kernel&&*kernel&&(kernel[1]||*kernel<'A'||*kernel>'I')){
+            fprintf(stderr,"K3_MX_KERNEL must be A through I\n"); exit(1);
         }
         char selected='A';
 #ifdef K31_ZEN4_KERNELS
+        k32_router_batch=g_k31_cpu_decode&&g_k3_mux_slots==1&&k31_option("K3_ROUTER_BATCH",1);
         if(kernel&&*kernel&&g_k31_mx_decode&&g_k3_idot&&!m->gx) selected=k31_variant=*kernel;
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
@@ -2812,6 +2846,13 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
     if(g_k3_mmap)
         fprintf(stderr,"[K3-MMAP] %llu views, %.1f GB prepared weights/scales file-backed\n",
                 (unsigned long long)g_k3_mmap_views,g_k3_mmap_bytes/1e9);
+    int cpu_prepared=0;
+#ifdef COLI_K3_CUDA
+    /* Time CPU projections on the same workers used for decode. */
+    if(!segment_mode&&load_boundaries&&c->index_hd&&!m->gx&&g_k3_mux_slots==1&&k31_option("K3_VRAM_AUTO",1)){
+        k31_cpu_init(); cpu_prepared=1;
+    }
+#endif
 #ifdef COLI_CUDA
     /* K3_DRAFT: the draft model's matrices first, so the dense ones take what it leaves */
     if(!segment_mode&&load_boundaries&&m->has_head) k3d_load(m);
@@ -2867,7 +2908,7 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
     const int requested_cap=cap;
     double page_overhead=0;
     if(!segment_mode&&c->index_hd&&!m->gx&&g_k3_mux_slots==1){
-        k31_cpu_init();
+        if(!cpu_prepared) k31_cpu_init();
         page_overhead=k31_pages_init((size_t)m->e_slot+8192);
     }
 
@@ -3156,8 +3197,8 @@ static __attribute__((noinline)) void k3_kda_head(Model *m, const Kda *a, int li
      * (k3d_settle). The sweeps below are the same sums: the first reads Sin and writes S. */
     const float *Sin=S;
     if(g_k3d_blk&&t>0){
-        if(t>1) Sin=g_k3d_chain[t-2][li]+(int64_t)h*hd*hd;
-        S=g_k3d_chain[t-1][li]+(int64_t)h*hd*hd;
+        if(t>1) Sin=g_k3d_chain[k32_compact?0:t-2][li]+(int64_t)h*hd*hd;
+        S=g_k3d_chain[k32_compact?0:t-1][li]+(int64_t)h*hd*hd;
     }
     memset(kS,0,sizeof(kS));
 #ifdef __AVX2__
@@ -3197,6 +3238,12 @@ static __attribute__((noinline)) void k3_kda_head(Model *m, const Kda *a, int li
 #ifdef __AVX2__
     }
 #endif
+    if(k32_compact&&t>0&&t+1<g_k3d_blk){
+        float *u=k32_update(c,li,t,h);
+        memcpy(u,alpha,hd*sizeof(float));
+        memcpy(u+hd,kn,hd*sizeof(float));
+        memcpy(u+2*hd,vt,hd*sizeof(float));
+    }
     if(g_k3_dfp && li==0 && t==0 && h==0){
       fprintf(g_k3_dfp,"[CPU_DIMS] P=%d H=%d hd=%d K=%d\n",P,H,hd,K);
       fprintf(g_k3_dfp,"[CPU_QTRAW] h0 d0-%d (conv_silu out):\n",hd-1);
@@ -3258,9 +3305,9 @@ static int k3_kda_gpu(Model *m, Kda *a, int li, const float *x, int C, float *ou
     for(int i=0;i<5;i++){
         W *w=ws[i]; K3cuProj *p=ps[i];
 #ifdef COLI_CUDA
-        if(w->cuda&&g_k3_cuda_dense&&g_k3_cuda_exact){   /* the card's copy */
+        if(k32_on_card(w)&&g_k3_cuda_dense&&g_k3_cuda_exact){   /* the card's copy */
             const void *dw=NULL; const float *dsc=NULL; int gs=0;
-            const int f=coli_cuda_tensor_dev_ptrs((ColiCudaTensor*)w->cuda,&dw,&dsc,&gs), I=i<4?c->hidden:P, O=i<4?P:c->hidden;
+            const int f=k32_ptrs(w,&dw,&dsc,&gs), I=i<4?c->hidden:P, O=i<4?P:c->hidden;
             if(f==w->fmt&&w->I==I&&w->O==O){ p->w=dw; p->s=dsc; p->fmt=f; p->gs=gs; continue; }
         }
 #endif
@@ -3282,7 +3329,7 @@ static void kda_forward_rows(Model *m, Layer *l, int li, const float *x, int C, 
         fprintf(stderr,"[KDA] L%d metal=%d P=%d H=%d hd=%d K=%d\n", li, g_k3_metal, P, H, hd, K); } }
 #ifdef COLI_K3_CUDA
     /* a prompt step of one sequence (the by-step path's case below) on the GPU */
-    if(C>1&&!m->mux_rows&&K<=7&&g_k3g_on&&C>=g_k3g_min_rows&&!g_k3_dfp&&k3_kda_gpu(m,a,li,x,C,out)) return;
+    if(C>1&&!(g_k3d_blk&&c->index_hd)&&!m->mux_rows&&K<=7&&g_k3g_on&&C>=g_k3g_min_rows&&!g_k3_dfp&&k3_kda_gpu(m,a,li,x,C,out)) return;
 #endif
     float *q=k3_balloc((int64_t)C*P), *k=k3_balloc((int64_t)C*P), *v=k3_balloc((int64_t)C*P);
     float *gp=k3_balloc((int64_t)C*P), *on=k3_balloc((int64_t)C*P);
@@ -3673,9 +3720,9 @@ static int k3_mla_gpu(Model *m, Mla *a, int li, const float *x, int pos0, int C,
     for(int i=0;i<5;i++){
         W *w=ws[i]; K3cuMat *p=ps[i];
 #ifdef COLI_CUDA
-        if(w->cuda&&g_k3_cuda_dense){   /* the card's copy */
+        if(k32_on_card(w)&&g_k3_cuda_dense){   /* the card's copy */
             const void *dw=NULL; const float *dsc=NULL; int gs=0;
-            const int f=coli_cuda_tensor_dev_ptrs((ColiCudaTensor*)w->cuda,&dw,&dsc,&gs);
+            const int f=k32_ptrs(w,&dw,&dsc,&gs);
             if(!g_k3_cuda_exact||f!=w->fmt) return 0;
             p->w=dw; p->s=dsc; p->fmt=f; p->gs=gs;
             continue;
@@ -4890,6 +4937,13 @@ static inline float k3_dot_bf16w(const float *x, const uint16_t *w, int I){
 }
 /* sco[C][E] = x[C][hidden] the router's rows, bf16 or f32 */
 static void k3_router_scores(Moe *o, float *sco, const float *x, int C, int D, int E){
+#ifdef K31_ZEN4_KERNELS
+    if(k32_router_batch&&o->router16&&C>=1&&C<=8&&D%32==0&&MATMUL_F32_LANES==32){
+        k32_route(sco,x,o->router16,D,E,C);
+        k32_router_calls++; k32_router_wide+=C>4;
+        return;
+    }
+#endif
 #ifdef COLI_K3_CUDA
     /* a prompt step's: on the GPU, the same lanes and tree (k3cu_router) */
     if(o->router16&&g_k3g_on&&C>=g_k3g_min_rows&&MATMUL_F32_LANES==32&&D%32==0){
@@ -6478,8 +6532,8 @@ static int k31_shared_submit(Model *m, Moe *o, const float *x, int C){
     W *ws[]={&o->sh_gate,&o->sh_up,&o->sh_down};
     for(int i=0;i<3;i++){
         W *w=ws[i];
-        if(!w->cuda||w->fmt!=4||w->I!=(i==2?job.I:job.D)||w->O!=(i==2?job.D:job.I)||
-           coli_cuda_tensor_dev_ptrs((ColiCudaTensor*)w->cuda,&job.w[i],&job.s[i],&job.gs[i])!=4) return 0;
+        if(!k32_on_card(w)||w->fmt!=4||w->I!=(i==2?job.I:job.D)||w->O!=(i==2?job.D:job.I)||
+           k32_ptrs(w,&job.w[i],&job.s[i],&job.gs[i])!=4) return 0;
     }
     return k3cu_shared_submit(&job,x);
 }
@@ -6487,7 +6541,7 @@ static int k31_shared_submit(Model *m, Moe *o, const float *x, int C){
 static int k3_shared_card_ok(const Model *m, const Moe *o, int C){
     const W *g=&o->sh_gate, *u=&o->sh_up, *d=&o->sh_down;
     (void)m;
-    return g_k3g_on&&C>=g_k3g_min_rows&&g->fmt==4&&u->fmt==4&&d->fmt==4&&!g->cuda&&!u->cuda&&!d->cuda&&
+    return g_k3g_on&&C>=g_k3g_min_rows&&g->fmt==4&&u->fmt==4&&d->fmt==4&&!k32_on_card(g)&&!k32_on_card(u)&&!k32_on_card(d)&&
            g->q4&&u->q4&&d->q4&&g->gs==u->gs;
 }
 static float *k3_shared_card(Model *m, Moe *o, const float *x, int C){
@@ -6881,6 +6935,7 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
         int async_shared=g_k3_shared_par&&k31_shared_submit(m,o,x,C);
         if(async_shared){
             double elapsed=now_s()-t1;
+            if(k32_record) k32_times[K32_SHARED].time[1]+=elapsed;
             g_k31_shared_host+=elapsed; m->t_shared+=elapsed; t1+=elapsed;
         }
 #endif
@@ -6906,6 +6961,10 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
                 sj.sd=result; sd_pool=1; g_k31_shared_steps++;
             } else k3_bfree(result);  /* ordinary k3_shared below */
             double elapsed=now_s()-start;
+            if(k32_record&&sj.sd){
+                k32_note(&o->sh_gate,1,elapsed);
+                k32_note(&o->sh_up,1,0); k32_note(&o->sh_down,1,0);
+            }
             g_k31_shared_host+=elapsed; m->t_shared+=elapsed;
         }
         if(side){   /* NULL: the card failed, the CPU below */
@@ -9024,6 +9083,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     k31_prefetch_stats_reset(m);
     K31Reads reply_reads; k31_reads(m,&reply_reads);
     k31_cache_begin(m,NULL);
+    k32_start();
     k3d_stats_reset();
     for(int s=0;s<q->max_tok&&!cancelled;s++){
         int tk=sample_tok(lo,m->c.vocab,q->temp,q->top_p);
@@ -9102,6 +9162,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     fflush(stdout);
     k3_io_report(m,"turn");
     k31_reads_report(m,&reply_reads);
+    k32_stop();
     k31_cache_end(m,g_k3ra_n);
     k3_io_drives_report("the turn's prompt",&clk.io0,&io_reply);
     k3_io_drives_report("the turn's reply",&io_reply,NULL);
@@ -9593,6 +9654,7 @@ int main(int argc, char **argv){
     k31_prefetch_stats_reset(&m);
     K31Reads decode_reads; k31_reads(&m,&decode_reads);
     k31_cache_begin(&m,getenv("K3_CACHE_TRACE"));
+    k32_start();
     k3d_stats_reset();
     char buf[512];
     /* chat print filter: hide the XTML structure, label the channels.
@@ -9665,6 +9727,7 @@ int main(int argc, char **argv){
     }
     k3_io_report(&m,"run");
     k31_reads_report(&m,&decode_reads);
+    k32_stop();
     k31_cache_end(&m,g_k3ra_n);
     if(m.pf_stats) fprintf(stderr,"[K31-TIME] startup_s=%.4f tokenize_s=%.4f first_token_s=%.4f\n",
                            encode_start-cli_start,encode_end-encode_start,first_token);
@@ -9771,6 +9834,9 @@ static void kimi_segment_model_destroy(KimiSegmentEngine *engine) {
         k31_slot_free(&model->ws[slot]);
     free(model->final_norm); free(model->out_sw);
     w_release_host(&model->lm_head);
+#ifdef COLI_K3_CUDA
+    if(model->dense_pool) coli_cuda_pipe_free(g_k3_cuda_dev,model->dense_pool);
+#endif
     free(model->kstate); free(model->cwq); free(model->cwk); free(model->cwv);
     if (model->Lc || model->Rc) {
         for (int layer = 0; layer < model->c.n_layers; layer++) {

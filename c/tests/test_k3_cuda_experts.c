@@ -393,6 +393,47 @@ static int check_dense_dev(int fmt, int S, int I, int O, int gs){
     free(w); free(sc); free(x); free(yc); free(yg);
     return !ok || diff;
 }
+static int check_pool(void){
+    int dev=0;
+    if(!coli_cuda_init(&dev,1)) return 1;
+    Model *m=calloc(1,sizeof *m);
+    enum { D=256,H=128,E=17 };
+    Moe o={0};
+    W b={.fmt=1,.I=D,.O=E};
+    b.q8=malloc(D*E); b.s=falloc(E);
+    for(int i=0;i<D*E;i++) b.q8[i]=(int8_t)rnd32();
+    for(int i=0;i<E;i++) b.s[i]=rndf()*.01f;
+    rand_i4(&o.sh_gate,H,D,64); rand_i4(&o.sh_up,H,D,64); rand_i4(&o.sh_down,D,H,64);
+    m->c.hidden=D; m->c.moe_inter=H; m->c.n_shared=1; m->c.situ_b1=4; m->c.situ_b2=25;
+    K32Group g[2];
+    if(!k32_group(g,0,&o.sh_gate,&o.sh_up,&o.sh_down)||!k32_group(g+1,1,&b,NULL,NULL)) return 1;
+    size_t cursor=0,size=k32_group_size(g)+k32_group_size(g+1);
+    if(k32_pool(m,g,0,2,1,0,1,0)||k32_pool(m,g,0,2,1,0,64u<<20,0)!=size) return 1;
+    uint8_t tmp[1031];
+    m->dense_pool_bytes=k32_group_size(g)-1;
+    if(k32_pack_group(m,g,&cursor,tmp,sizeof tmp)||cursor||o.sh_gate.packed_w) return 1;
+    m->dense_pool_bytes=size;
+    for(int i=0;i<2;i++) if(!k32_pack_group(m,g+i,&cursor,tmp,sizeof tmp)) return 1;
+    if(cursor!=size) return 1;
+    float x[8*D],out[8*D],ref[8*E];
+    for(int i=0;i<8*D;i++) x[i]=rndf();
+    for(int n=1;n<=8;n++){
+        g_k3_cuda_dense=0;
+        float *sd=k3_shared(m,&o,x,n);
+        matmul_q(ref,x,b.q8,b.s,n,D,E);
+        g_k3_cuda_dense=g_k3_cuda_exact=g_k31_shared=1;
+        if(!k31_shared_submit(m,&o,x,n)||!k3cu_shared_finish(out)||memcmp(sd,out,n*D*sizeof(float))) return 1;
+        free(sd);
+        w_matmul(out,x,&b,n);
+        if(!g_k3_cuda_dense||memcmp(ref,out,n*E*sizeof(float))) return 1;
+    }
+    g_k3_cuda_dense=g_k3_cuda_exact=g_k31_shared=0;
+    for(int i=0;i<2;i++) for(int k=0;k<g[i].n;k++) w_release_host(g[i].w[k]);
+    coli_cuda_pipe_free(dev,m->dense_pool);
+    free(m);
+    puts("K3.1 packed INT4 triples and INT8 projections, rows 1..8: identical");
+    return 0;
+}
 static void kda_rand(float *p, size_t n, float s){ for(size_t i = 0; i < n; i++) p[i] = rndf() * s; }
 static int check_kda(int C, int D, int H, int hd, int K, int card){
     const int P = H * hd;
@@ -645,6 +686,7 @@ int main(int argc, char **argv){
     int all = argc > 1 && !strcmp(argv[1], "--all-floats");
     if(!k3cu_init(0)){ printf("no CUDA device or coli_cuda_k3.dll: skipped\n"); return 0; }
     if(argc>1&&!strcmp(argv[1],"--shared-decode")) return check_shared_decode();
+    if(argc>1&&!strcmp(argv[1],"--pool")) return check_pool();
     if(argc > 1 && !strcmp(argv[1], "--kda")){   /* the KDA layer's cases alone */
         int bad = check_kda(40, 128, 2, 16, 4, 0) + check_kda(1100, 7168, 96, 128, 4, 0x1f) + check_kda(600, 7168, 96, 128, 4, 0x12);
         k3cu_report();
@@ -699,6 +741,7 @@ int main(int argc, char **argv){
     bad += check_dense(1, 4, 1536, 70, 0);
     bad += dense_dev();
     bad += check_shared_decode();
+    bad += check_pool();
     bad += check_mla(96, 128, 64, 128, 512, 100, 40);
     bad += check_mla(96, 128, 64, 128, 512, 1000, 300);   /* two chunks of rows, the scores' blocks past nt skipped */
     bad += check_mla(96, 128, 64, 128, 512, 3000, 200);   /* chunks cut to their scores' 128 MB */
