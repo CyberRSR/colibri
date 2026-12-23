@@ -36,6 +36,11 @@ class LauncherTests(unittest.TestCase):
             probe = r"""
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
 function python {
+    if ($env:TEST_K31_CACHE) {
+        @($env:K3_CACHE_BALANCE,$env:K3_CACHE_POLICY,$env:K3_CACHE_STATS,$env:K3_READAHEAD_GB,$env:K3_RA_CACHE) | ConvertTo-Json -Compress
+        $global:LASTEXITCODE = 0
+        return
+    }
     if ($env:TEST_K31_IO) {
         @([string]$env:K3_IO_READERS,[string]$env:K3_IO_DEPTH,$env:K3_IO_STATS,$env:K3_IO_BALANCE,
           $env:K3_IO_HYBRID,$env:K3_IO_ALIGN64,$env:K3_READ_MIB,$env:K3_MIRROR_ROWS) | ConvertTo-Json -Compress
@@ -94,6 +99,11 @@ function python {
         opts = ("-Threads 24 -PrefillThreads 16 -CpuPin 1 -IoSeparate 1 "
                 "-WaveRows 64 -WaveMode 2 -CpuStats 1 -LargePagesGB 16")
         self.assertEqual(self.launch(opts,cpu=True), ["24","16","1","1","64","2","1","16"])
+
+    def test_r31(self):
+        self.assertEqual(self.launch(TEST_K31_CACHE="1",K3_CACHE_POLICY="1"),["0","0","0","20","1"])
+        opts = "-CacheBalance 2 -CachePolicy 1 -CacheStats 1 -ReadAheadGB 8.5 -ReadAheadCache 0"
+        self.assertEqual(self.launch(opts,TEST_K31_CACHE="1"),["2","1","1","8.5","0"])
 
     def test_r30(self):
         opts = ("-IoReaders '5;5;4;2' -IoDepth '4;4;3;2' -IoStats 1 -IoBalance 2 "

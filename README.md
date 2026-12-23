@@ -20,6 +20,13 @@
 · [Setup and tuning](docs/kimi_k31_4090.md)
 · [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r29.1)
 
+**[r31 test build](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r31)**
+compares dynamic expert cache budgets on the same four SSDs. Extract it
+separately and run `RUN-R31-TESTS.cmd` once for C++20 and Python.
+The [r31 guide](docs/experiments/kimi-k31-coding-r31/README.md) explains
+paired timings, the long C++ check, FP32 verification and resume.
+The stable defaults and speed results below remain those of r30.1.
+
 ### Latest Kimi K3.1 speed results
 
 **r30.1 gained 7.29% on C++20 and saved 91.3 seconds across both tasks.**

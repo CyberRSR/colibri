@@ -104,6 +104,10 @@
  *   K3_PREFETCH_STATS=1  report per-reply prefetch counters and CLI timing for K3.1
  *   K3_DENSE_CACHE_RO=1  require an existing compatible dense cache and never replace it
  *   K3_RA_CACHE=0|1      use idle prompt read-ahead slots for evicted K3.1 experts (opt in)
+ *   K3_CACHE_BALANCE=0..2  K3.1 decode: fixed, reuse, or wait-weighted reuse
+ *   K3_CACHE_POLICY=0|1    oldest step or bounded frequency/recency
+ *   K3_CACHE_STATS=1       per-layer decode cache measurements
+ *   K3_CACHE_TRACE=path    CLI decode unions including rejected draft rows
  *   K3_IO_ADAPT=1        K3.1 split reads by measured drive service time and bound prefetch queues
  *   K3_PREFETCH_MIX=0|1  predict from the next layer's own mix of the blocks (default 1)
  *   K3_WAVES=0|1         a MoE step's experts computed in waves as they arrive (default 1)
@@ -395,6 +399,7 @@ typedef struct {
     /* experts */
     ERef *eref;                           /* [n_layers][n_experts] (dense rows zeroed) */
     LCache *ecache;
+    struct K31Cache *cache_ctl;
     uint8_t **ehit;                       /* experts routed this turn, for HITS (dashboard Brain) */
     int64_t e_w1p, e_w1s, e_w2p, e_w2s, e_slot;
     int *elex;                            /* [n_experts] an expert's place among the ids sorted as text */
@@ -429,6 +434,7 @@ typedef struct {
      * mux_rows[t].pos of mux_rows[t].seq; NULL in every other forward. */
     const K3Row *mux_rows;
 } Model;
+static int k31_cache_init(Model *m,int cap);
 
 static double now_s(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec+t.tv_nsec*1e-9; }
 #include "k3_mirror.h"   /* the weights whole on two drives: an expert read from both at once (K3_MIRROR, K3_FILL) */
@@ -3012,12 +3018,15 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
                 g_k3_kv_row_bytes/1024.0,k3_kv_gen_rows());
     { int ncl=c->n_layers>0?c->n_layers:1;
       m->ecache=calloc((size_t)ncl,sizeof(LCache)); }
+    int descriptors=cap;
+    if(!segment_mode&&c->index_hd&&!m->gx&&g_k3_pipe&&g_k3_mux_slots==1)
+        descriptors=k31_cache_init(m,cap);
     for(int i=0;i<c->n_layers;i++) if(m->L[i].sparse){
-        m->ecache[i].cap=cap; m->ecache[i].s=calloc(cap,sizeof(Slot));
+        m->ecache[i].cap=cap; m->ecache[i].s=calloc(descriptors,sizeof(Slot));
         m->ecache[i].slot_by_expert=malloc((size_t)c->n_experts*sizeof(int));
         if(!m->ecache[i].s||!m->ecache[i].slot_by_expert){
             fprintf(stderr,"OOM expert cache/index\n"); exit(1); }
-        for(int j2=0;j2<cap;j2++){ m->ecache[i].s[j2].eid=-1; m->ecache[i].s[j2].pin_ok=1; }
+        for(int j2=0;j2<descriptors;j2++){ m->ecache[i].s[j2].eid=-1; m->ecache[i].s[j2].pin_ok=1; }
         for(int e=0;e<c->n_experts;e++) m->ecache[i].slot_by_expert[e]=-1;
     }
     for(size_t j2=0;j2<sizeof(m->ws)/sizeof(m->ws[0]);j2++) m->ws[j2].pin_ok=1;
@@ -4041,6 +4050,7 @@ static void cache_promote(Model *m,int li,Slot *dst,Slot *loaded){
     dst->used=++m->clock;
     cache_index(m,li,dst);
 }
+#include "k31_cache.h"
 /* A reader's own handles (Windows): opened on first use, each file's unbuffered and buffered one
  * and its copy's (k3_mirror.h) -- reads through one synchronous Windows handle are serialized by
  * its file object's lock, so readers sharing the engine's descriptors read one expert of a shard at
@@ -4966,6 +4976,7 @@ static int k3_prefetch_on(void){
 static Slot *k3_prefetch_slot(Model *m, int li){
     LCache *lc=&m->ecache[li];
     if(lc->n<lc->cap) return &lc->s[lc->n++];
+    if(m->cache_ctl&&m->cache_ctl->use_heat) return k31_heat_victim(m,li);
     int lru=-1;
     for(int i=0;i<lc->n;i++){
         Slot *s=&lc->s[i];
@@ -5410,6 +5421,7 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
 static Slot *k3_step_slot(Model *m, int li){
     LCache *lc=&m->ecache[li];
     if(lc->n<lc->cap) return &lc->s[lc->n++];
+    if(m->cache_ctl&&m->cache_ctl->use_heat) return k31_heat_victim(m,li);
     int lru=-1, dev=-1;   /* an expert the Vulkan tier holds goes first (vkt_ram_first) */
     for(int i=0;i<lc->n;i++){
         Slot *s=&lc->s[i];
@@ -6860,6 +6872,8 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
         /* the routed experts' reads first; the latent projection and the shared experts,
          * which need none of them, while they arrive */
         K3Union un; k3_union_build(m,C,keff,idxs,wsels,&un);
+        const double wait0=m->t_eload;
+        const uint64_t miss0=m->miss, spare0=m->spare_hits;
         K3Waves wv; k3_waves_issue(m,li,un.nu,un.uid,un.pfirst,un.pcnt,un.poslist,un.wlist,&wv);
         double t1=now_s(); m->t_route+=t1-t0;
 #ifdef COLI_K3_CUDA
@@ -6902,6 +6916,9 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
         k3_waves_run(m,li,&wv,z,LT,u,k3_shared_job,&sj);
 #endif
         sd=sj.sd;
+        if(m->cache_ctl&&m->cache_ctl->decode)
+            k31_cache_note(m,li,un.nu,un.uid,un.pcnt,un.pfirst,un.poslist,
+                           (int)(m->miss-miss0),(int)(m->spare_hits-spare0),m->t_eload-wait0);
         k3_union_free(&un);
     } else {
         double t1=now_s(); m->t_route+=t1-t0;
@@ -7539,6 +7556,7 @@ static float *step_chunk_ex(Model *m, const int *ids, int pos0, int C,
     if(cancelled) *cancelled=0;
     if(!m->mux_rows&&k3_kv_grow_on()) k3_kv_need(m,pos0+C);   /* the rows this step is about to write */
     k31_spare_step(m,C);
+    if(m->cache_ctl&&m->cache_ctl->decode&&k3_waves_on()) k31_cache_block(m,pos0,C);
 #ifdef COLI_K3_CUDA
     {   /* a prompt step on the card: its big buffers registered with it while it runs (K3_PIN_STEP) */
         static int pin_on=-1;
@@ -9005,6 +9023,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     K3IoStat io_reply; k3_io_stat(&io_reply);
     k31_prefetch_stats_reset(m);
     K31Reads reply_reads; k31_reads(m,&reply_reads);
+    k31_cache_begin(m,NULL);
     k3d_stats_reset();
     for(int s=0;s<q->max_tok&&!cancelled;s++){
         int tk=sample_tok(lo,m->c.vocab,q->temp,q->top_p);
@@ -9083,6 +9102,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     fflush(stdout);
     k3_io_report(m,"turn");
     k31_reads_report(m,&reply_reads);
+    k31_cache_end(m,g_k3ra_n);
     k3_io_drives_report("the turn's prompt",&clk.io0,&io_reply);
     k3_io_drives_report("the turn's reply",&io_reply,NULL);
     k31_io_report();
@@ -9572,6 +9592,7 @@ int main(int argc, char **argv){
     K3IoStat io_decode; k3_io_stat(&io_decode);
     k31_prefetch_stats_reset(&m);
     K31Reads decode_reads; k31_reads(&m,&decode_reads);
+    k31_cache_begin(&m,getenv("K3_CACHE_TRACE"));
     k3d_stats_reset();
     char buf[512];
     /* chat print filter: hide the XTML structure, label the channels.
@@ -9644,6 +9665,7 @@ int main(int argc, char **argv){
     }
     k3_io_report(&m,"run");
     k31_reads_report(&m,&decode_reads);
+    k31_cache_end(&m,g_k3ra_n);
     if(m.pf_stats) fprintf(stderr,"[K31-TIME] startup_s=%.4f tokenize_s=%.4f first_token_s=%.4f\n",
                            encode_start-cli_start,encode_end-encode_start,first_token);
     k3_io_drives_report("the decode",&io_decode,NULL);

@@ -151,6 +151,10 @@ param(
     [ValidateRange(0,1)][int]$PrefetchStats = 1,
     # Reuse idle prompt slots for evicted experts. Short sessions can use more of RamGB.
     [ValidateRange(0,1)][int]$ReadAheadCache = 1,
+    # r31. Fixed budgets (0), reuse (1), or reuse weighted by SSD waits (2).
+    [ValidateRange(0,2)][int]$CacheBalance = 0,
+    [ValidateRange(0,1)][int]$CachePolicy = 0,
+    [ValidateRange(0,1)][int]$CacheStats = 0,
     # Prioritize the shared experts in VRAM and run them beside CPU decode waves.
     [ValidateRange(0,1)][int]$SharedDecode,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
@@ -300,7 +304,10 @@ $fillKeep = $(if ($FillKeepGB -gt 0) { $FillKeepGB } elseif ($Sessions -gt 0) { 
 $env:K3_FILL_KEEP_GB = [string]$fillKeep
 $env:K3_CUDA = '0'                     # no VRAM tier: a decode step's experts on the CPU, read in place
 $env:K3_GPU_EXPERTS = $(if ($Cpu -or $CpuExperts) { '0' } else { '1' })
-$env:K3_READAHEAD_GB = $(if ($Cpu -or $CpuExperts) { '0' } else { [string]$ReadAheadGB })
+$env:K3_READAHEAD_GB = $(if ($Cpu -or $CpuExperts) { '0' } else { $ReadAheadGB.ToString([Globalization.CultureInfo]::InvariantCulture) })
+$env:K3_CACHE_BALANCE = [string]$CacheBalance
+$env:K3_CACHE_POLICY = [string]$CachePolicy
+$env:K3_CACHE_STATS = [string]$CacheStats
 $env:K3_CUDA_DENSE = $(if ($Cpu -or $DenseGB -le 0) { '0' } else { '1' })
 $env:K3_CUDA_DENSE_GB = [string]$DenseGB
 $env:K3_CUDA_RESERVE_GB = [string]$ReserveGB
@@ -361,6 +368,7 @@ if ($shardDirs.Count) {
     Write-Host "Files on the drives: $(if ($NoMirror) { 'each read from one drive (-NoMirror)' } elseif ($MirrorSplits) { "an expert read cut across the drives at initial weights $MirrorSplits" } else { "an expert read $([math]::Round(100 * $MirrorSplit))% from the model folder, the rest from the copy" }); $(if ($NoFill) { 'nothing copied at the start (-NoFill)' } else { "what $ModelDir lacks of them copied there at the start (keeping $fillKeep GB free)" })"
 }
 Write-Host "Requested adaptive mirror reads (K3_IO_ADAPT) $env:K3_IO_ADAPT, idle read-ahead cache (K3_RA_CACHE) $env:K3_RA_CACHE"
+Write-Host "Expert cache balance $CacheBalance, frequency policy $CachePolicy, stats $CacheStats"
 Write-Host "Mirror rows $MirrorRows, hybrid threshold $IoHybrid, balance $IoBalance, 64 KiB start on piece $IoAlign64, ReadFile cap MiB $ReadMiB, stats $IoStats"
 if ($IoReaders -or $IoDepth) { Write-Host "Device overrides, readers [$IoReaders], in-flight limits [$IoDepth]" }
 Write-Host "Kimi K3.1 requested MXFP4 kernel $env:K3_MX_KERNEL, dense INT4 up to $env:K3_I4_ROWS rows"

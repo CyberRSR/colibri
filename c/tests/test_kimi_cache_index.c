@@ -250,6 +250,56 @@ static void check_spare_slots(void){
     free(m.ecache[0].s); free(m.ecache[0].slot_by_expert); free(m.ecache);
 }
 
+static void check_cache_balance(void){
+    Model m={0};
+    Layer layers[2]={{.sparse=1},{.sparse=1}};
+    LCache caches[2]={0};
+    Slot slots[2][12]={0};
+    int lookup[2][16];
+    unsigned char bytes[2][8];
+    K31Cache *a=calloc(1,sizeof *a+2*sizeof(K31CacheLayer));
+    m.c.n_layers=2; m.c.n_experts=16; m.c.topk=2; m.e_slot=8192;
+    m.L=layers; m.ecache=caches; m.cache_ctl=a;
+    a->initial=8; a->ceiling=12; a->balance=2; a->layers=2;
+    for(int i=0;i<2;i++){
+        caches[i]=(LCache){.s=slots[i],.n=8,.cap=8,.slot_by_expert=lookup[i]};
+        for(int e=0;e<16;e++) lookup[i][e]=-1;
+        for(int e=0;e<8;e++){
+            slots[i][e]=(Slot){.eid=e,.li=i,.used=e+1,.base=&bytes[i][e]};
+            cache_index(&m,i,&slots[i][e]);
+        }
+    }
+    Slot *s=slots[0];
+    s[0].pinned=1; s[1].busy=1; s[2].pref=1; s[3].pinned=K3_SLOT_GONE;
+    s[4].large=1; caches[0].gone=1;
+    atomic_store(&s[7].state,K3S_LOADING);
+    CHECK(!k31_transfer(&m,0,1),"moved a loading tail");
+    atomic_store(&s[7].state,K3S_READY);
+    caches[1].cut=4;
+    CHECK(!k31_transfer(&m,0,1),"stole space held for KV returns");
+    caches[1].cut=0;
+    a->layer[1].near_hits=40; a->layer[1].samples=100;
+    k31_rebalance(&m);
+    CHECK(a->moves==2&&caches[0].cap==6&&caches[1].cap==10,"incorrect quota transfer");
+    CHECK(!k31_transfer(&m,0,1),"transfer past the floor");
+    CHECK(s[0].pinned==1&&s[1].busy&&s[2].pref&&s[3].pinned==K3_SLOT_GONE,"protected slot moved");
+    CHECK(!slot_lookup(&m,0,4)&&!slot_lookup(&m,0,5)&&slot_lookup(&m,0,7)==&s[4]&&
+          slot_lookup(&m,0,6)==&s[5],"broken index after compaction");
+    CHECK(slots[1][8].base==&bytes[0][4]&&slots[1][8].large&&slots[1][8].eid==-1&&
+          !s[7].base&&!s[6].base,"lost or duplicated allocation");
+    CHECK(k3_cache_revive_one(&m,0)&&!caches[0].gone,"lost retired slot");
+    int history[16]={0}, ids[]={0,1,2,3}, next[]={2,3,4,5};
+    unsigned last[16]={0};
+    unsigned char heat[16]={0};
+    K31CacheLayer *p=&a->layer[0];
+    p->stack=history; p->last=last; p->heat=heat;
+    a->step=1; k31_cache_history(a,p,4,16,4,ids);
+    a->step=2; k31_cache_history(a,p,4,16,4,next);
+    CHECK(p->near_hits==2&&p->nstack==6&&heat[2]==1&&!heat[4]&&history[4]==0&&history[5]==1,
+          "batch reuse distances or frequency");
+    free(a);
+}
+
 int main(void){
     Model m; init_cache(&m); LCache *lc=&m.ecache[0];
     unsigned char a=1,b=2,c=3;
@@ -284,6 +334,7 @@ int main(void){
     check_lookup_scaling(219);
     check_prefetch_queues();
     check_storage();
+    check_cache_balance();
     check_spare_slots();
     if(failures){ fprintf(stderr,"kimi cache index: %d failure(s)\n",failures); return 1; }
     puts("kimi cache index: ok");

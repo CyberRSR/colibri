@@ -48,6 +48,14 @@ class Bench29(unittest.TestCase):
         self.assertEqual(data["decode_l3a_pct"],40.)
         self.assertEqual(data["decode_weight_gbs"],30.)
         self.assertFalse(data["cpu_ineligible"])
+        deferred = log.replace("live=910 peak=910","live=0 peak=0",1) + "75300 taken by their steps\n"
+        r31 = dict(cfg,K3_CACHE_STATS="1")
+        ctx = dict(base,prompt=3537)
+        self.assertFalse(r.cpu_stats(deferred,r31,ctx)["cpu_ineligible"])
+        for text,settings,sample in ((deferred,cfg,ctx),(deferred,r31,base),
+                                     (deferred.replace("live=910","live=0"),r31,ctx),
+                                     (deferred.replace("error=0","error=5",1),r31,ctx)):
+            self.assertTrue(r.cpu_stats(text,settings,sample)["cpu_ineligible"])
         row = dict(tag="x",task="py",profile="pipe64lp",rep=1,tok_s=1.,decode_s=32.,wait_ms=2,read_gb_tok=10.,
                    cpu_experts_ms=500,startup_s=8,prefill_s=40,tokens=32,**data)
         r.cpu_report(self.root,[row])

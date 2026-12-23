@@ -111,7 +111,11 @@ def cpu_stats(log, cfg, result):
         live, stride, peak, cap = (int(memory[k]) for k in ("live","stride","peak","limit"))
         if live > peak or peak > cap or cap*stride > pages*2**30:
             raise ValueError("Invalid Large Pages accounting")
-        if pages and (int(memory["error"]) or not live or not stride or not int(memory["page"])):
+        # A long r31 prompt can stream almost entirely through pinned
+        # read-ahead slots. Require the full large-page pool by decode.
+        deferred = (phase=="prefill" and "K3_CACHE_STATS" in cfg and not peak and
+                    result.get("prompt",0)>2048 and "taken by their steps" in log)
+        if pages and (int(memory["error"]) or (not live and not deferred) or not stride or not int(memory["page"])):
             reason = "Large Pages fallback or empty pool, error " + memory["error"]
         if pages and pages != 1024 and phase == "decode" and peak < cap:
             reason = reason or "Requested Large Pages pool did not fill"
