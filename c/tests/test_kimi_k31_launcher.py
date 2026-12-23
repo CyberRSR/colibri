@@ -105,6 +105,24 @@ function python {
         opts = "-CacheBalance 2 -CachePolicy 1 -CacheStats 1 -ReadAheadGB 8.5 -ReadAheadCache 0"
         self.assertEqual(self.launch(opts,TEST_K31_CACHE="1"),["2","1","1","8.5","0"])
 
+    def test_r311_cache_defaults(self):
+        def cache(flags="", mirrors=3, **env):
+            return self.launch(flags, mirrors=mirrors, TEST_K31_CACHE="1", **env)
+        wait0 = ["2", "0", "1", "0", "0"]
+        stock = ["0", "0", "0", "20", "1"]
+        self.assertEqual(cache(), wait0)
+        self.assertEqual(cache("-ReadAheadCache 0", K3_RA_CACHE="1"), wait0)
+        self.assertEqual(cache("-CacheStats 0 -CacheBalance 0"), ["0"] * 5)
+        for flags in ("-NoMirror", "-IoHybrid 24", "-IoBalance 0", "-IoAdapt 0",
+                      "-ReadAheadGB 20", "-ReadAheadCache 1"):
+            with self.subTest(flags=flags):
+                self.assertEqual(cache(flags), stock)
+        self.assertEqual(cache(mirrors=2), stock)
+        self.assertEqual(cache(K3_RA_CACHE="1"), stock)
+        self.assertEqual(cache("-CpuExperts"), ["0","0","0","0","1"])
+        self.assertEqual(cache("-ReadAheadGB 16 -CacheBalance 2 -CacheStats 1"), ["2","0","1","16","1"])
+        self.assertEqual(cache("-ReadAheadGB 0 -ReadAheadCache 0 -CacheBalance 2 -CacheStats 1", mirrors=1), wait0)
+
     def test_r30(self):
         opts = ("-IoReaders '5;5;4;2' -IoDepth '4;4;3;2' -IoStats 1 -IoBalance 2 "
                 "-IoHybrid 24 -IoAlign64 4 -ReadMiB 16 -MirrorRows -1")

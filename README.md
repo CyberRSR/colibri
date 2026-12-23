@@ -15,22 +15,46 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r30.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30.1)**
-· [Full results and test guide](docs/experiments/kimi-k31-coding-r30/README.md)
+**[Download r31.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r31.1)**
+· [Full results and test guide](docs/experiments/kimi-k31-coding-r31/README.md)
 · [Setup and tuning](docs/kimi_k31_4090.md)
-· [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r29.1)
-
-**[r31 test build](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r31)**
-compares dynamic expert cache budgets on the same four SSDs. Extract it
-separately and run `RUN-R31-TESTS.cmd` once for C++20 and Python.
-The [r31 guide](docs/experiments/kimi-k31-coding-r31/README.md) explains
-paired timings, the long C++ check, FP32 verification and resume.
-The stable defaults and speed results below remain those of r30.1.
+· [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30.1)
 
 ### Latest Kimi K3.1 speed results
 
+**r31.1 improved C++ decode by 1.98% and Python by 1.79%.** Run
+`START-KIMI-K31-PRO.cmd`. On the Ryzen 9 7950X3D with 192 GiB DDR5,
+one RTX 4090 and four mirrored NVMe drives, the new `wait0` default
+puts the 20 GB prompt read-ahead budget into the expert cache. Layers
+gain or give up slots based on reuse and time spent waiting for reads.
+The launcher keeps the 174 GB RAM limit, adaptive prefetch and `hybrid32`.
+
+| Decode, three runs per task | r30.1 settings on r31 | wait0 | Throughput change |
+|---|---:|---:|---:|
+| C++20 order book, 4,770 tokens | 1.4746 | 1.5038 | **+1.98%** |
+| Python page ranges, 2,508 tokens | 1.5520 | 1.5797 | +1.79% |
+| **Total, 7,278 tokens** | **1.5004 tok/s** | **1.5291 tok/s** | **+1.92%** |
+
+`wait0` led the [13-profile comparison](docs/experiments/kimi-k31-coding-r31/r31-coding.csv)
+and won [all six pairs](docs/experiments/kimi-k31-coding-r31/r31-paired.csv).
+The table divides tokens by total decode seconds on the same r31 executable.
+Across the six runs, decode took 91.2 seconds less and prompt processing
+took 9.4 seconds more. Together they saved **81.8 seconds** (+1.63% throughput).
+The separate 3,537-token C++ prompt took 7.5 seconds longer to process,
+but finished 3.1 seconds sooner including its 64-token reply and FP32 capture.
+For prompt-heavy use, `-ReadAheadGB 20` restores the previous cache defaults.
+
+All [34 timed outputs](docs/experiments/kimi-k31-coding-r31/r31-results.csv)
+matched their references. Two full verification runs matched the FP32
+hashes for 2,827 rows. Both long-prompt runs also agreed on the text and
+3,601 FP32 rows. This checks reproducibility on these inputs. The suite
+does not grade the generated code. Compare the paired results above
+within this run, since the earlier r30 measurements used a single pass.
+
+### r30.1 storage results
+
 **r30.1 gained 7.29% on C++20 and saved 91.3 seconds across both tasks.**
-Run `START-KIMI-K31-PRO.cmd`. On the tested Ryzen 9 7950X3D with 192 GiB
+On the tested Ryzen 9 7950X3D with 192 GiB
 DDR5, one RTX 4090 and four mirrored NVMe drives, `hybrid32` keeps the
 16-core CPU profile and adjusts SSD shares more quickly. When at least
 32 required expert reads remain, the engine can read a whole expert from

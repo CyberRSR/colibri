@@ -1,12 +1,76 @@
-# Kimi K3.1 Pro r31 · Expert cache tests
+# Kimi K3.1 Pro r31.1 · Expert cache results
 
-This Windows prerelease keeps the r30.1 launcher defaults. Use a separate
-directory on the 7950X3D, 192 GiB, RTX 4090 and four-mirror machine.
+The Windows launcher now selects **wait0** on four adaptive hybrid32
+mirrors. The r31.1 executable and CUDA DLLs match the r31 test build.
+Run `START-KIMI-K31-PRO.cmd` for the coding profile or add
+`-ReadAheadGB 20` to restore the previous cache defaults.
+
+## Paired results
+
+On 23 December 2026 the full test completed all 38 jobs in 8 h 43 min
+on a Ryzen 9 7950X3D with 192 GiB DDR5, an RTX 4090 and four NVMe
+mirrors. [All 13 profiles](r31-coding.csv) completed both tasks. The
+first C++ pass put `wait0` just 1.296 seconds ahead of `wait16`.
+Only the winner and `stock` ran the extra pairs, so the results cannot
+establish a repeatable advantage over every other profile.
+
+| Three passes per task | Stock tok/s | wait0 tok/s | Change | Decode seconds saved |
+|---|---:|---:|---:|---:|
+| C++20, 4,770 tokens | 1.4746 | 1.5038 | +1.98% | 62.809 |
+| Python, 2,508 tokens | 1.5520 | 1.5797 | +1.79% | 28.400 |
+| **Combined, 7,278 tokens** | **1.5004** | **1.5291** | **+1.92%** | **91.209** |
+
+The [paired totals](r31-paired.csv) use the same r31 executable and
+diagnostics for both settings. The first pair comes from the matrix.
+The three C++ decode gains were 3.22%, 1.29% and 1.42%. The Python
+gains were 2.72%, 0.84% and 1.82%. Rates divide total generated tokens
+by total decode time. Startup and verification runs are excluded.
+The earlier r30.1 single C++ result of 1.5079 tok/s came from a different
+session. The control for this comparison is 1.4746 tok/s.
+
+| Six coding jobs per profile | Stock | wait0 |
+|---|---:|---:|
+| Prompt processing | 242.6 s | 252.0 s |
+| Decode | 4,850.754 s | 4,759.545 s |
+| Prompt processing and decode | 5,093.354 s | 5,011.545 s |
+| Wall time including process overhead | 5,186.986 s | 5,109.697 s |
+| Decode SSD reads | 93.003 TB | 91.202 TB |
+| Exposed SSD wait during decode | 177.271 s | 132.539 s |
+| CPU routed expert waves | 3,460.033 s | 3,434.909 s |
+| Target verification steps | 1,810 | 1,787 |
+
+Including prompt processing, throughput rose 1.63% and elapsed time fell
+by 81.809 seconds. The 174 GB RAM plan moved the 20 GB read-ahead budget
+to the expert cache, increasing the initial quota from 79 to 91 per layer.
+Stock also had 1,139 spare slots in the prompt pool. The main change was
+how the engine could use that memory. After each full C++ run, the
+92 sparse layers held between 68 and 136 slots each. Over six jobs the
+controller transferred 8,495 slots. SSD wait fell 25.23% and read volume
+fell 1.94%. CPU expert waves still took 72.2% of decode time. The drive
+counters measure storage traffic. The 75 GB/s RAM rate is an input to
+the controller. The test did not measure DRAM bandwidth.
+
+[Individual timings, settings and hashes](r31-results.csv) cover 26 matrix
+jobs, eight repeats, two longer C++ jobs and two full FP32 checks. All
+34 timed responses matched their reference bytes. Both full verification
+jobs matched the text and FP32 hashes for 1,831 C++ rows and 996 Python
+rows. The saved route traces passed validation.
+
+On the separate 3,537-token C++ input with 64 generated tokens and FP32
+capture, prefill rose from 118.0 to 125.5 seconds and decode fell from
+46.895 to 36.270 seconds. Together they took 164.895 and 161.770 seconds
+(+1.93% throughput). The first token arrived later, at 135.2 versus
+127.9 seconds including startup. This single comparison covers KV growth
+and DSA. Both jobs processed 35,736 indexed rows on the GPU, borrowed and
+returned 242 activation slots, then lent 12 slots to KV. Output bytes and
+the hash over all 3,601 FP32 rows matched.
+
+## Reproduce the comparison
+
+Use a separate directory on the 7950X3D, 192 GiB, RTX 4090 and four-mirror machine.
 The runner checks all 188 shard sizes on E, F, C and D, uses the existing
 dense cache read-only and disables mirror filling, usage history and pins.
 It does not edit the installed launcher, model or mirror directories.
-
-## One run
 
 Stop any running model server first. From the extracted directory run
 
@@ -102,7 +166,7 @@ so allocation of all 910 large pages was deferred until decode.
 The `waitHeat` run transferred 152 slots and held 74 to 83 live slots
 per layer at the end. With FP32 capture, prefill plus decode took
 170.485 seconds on stock and 172.043 on waitHeat. These single diagnostic
-runs cannot establish a speed gain. The full matrix remains pending.
+runs preceded the full comparison above.
 
 ## RAM policy
 

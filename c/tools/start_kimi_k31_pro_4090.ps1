@@ -87,10 +87,9 @@ param(
     # MB of RAM a row from the expert cache while it runs and gives it back at its end
     # (K3_LEND), so the size of a step costs decode nothing.
     [ValidateRange(1,16384)][int]$Chunk = 16384,
-    # A long prompt's read-ahead pool, GB: the next MoE layer's experts read while this one
-    # computes (2,637 tokens 170 -> 137 s at 20); its RAM comes out of the expert cache
-    # (decode 0.83 -> 0.81 tok/s), 0 gives decode all of it
-    [ValidateRange(0,64)][double]$ReadAheadGB = 20,
+    # r31.1 wait0 gives the full pool to the expert cache on four hybrid32 mirrors.
+    # -ReadAheadGB 20 restores the r30.1 cache defaults for prompt-heavy workloads.
+    [ValidateRange(0,64)][double]$ReadAheadGB = 0,
     # Photos of the recurrent state at every prompt's and reply's end (COLI_K3_CKPT, about
     # 434 MB each): a turn whose client sends the history back without its reasoning, or
     # edits a tool result, resumes from the deepest photo its prompt still matches and
@@ -150,11 +149,11 @@ param(
     [ValidateRange(0,1)][int]$PrefetchAdapt = 1,
     [ValidateRange(0,1)][int]$PrefetchStats = 1,
     # Reuse idle prompt slots for evicted experts. Short sessions can use more of RamGB.
-    [ValidateRange(0,1)][int]$ReadAheadCache = 1,
-    # r31. Fixed budgets (0), reuse (1), or reuse weighted by SSD waits (2).
-    [ValidateRange(0,2)][int]$CacheBalance = 0,
+    [ValidateRange(0,1)][int]$ReadAheadCache = 0,
+    # Fixed budgets (0), reuse (1), or reuse weighted by SSD waits (2).
+    [ValidateRange(0,2)][int]$CacheBalance = 2,
     [ValidateRange(0,1)][int]$CachePolicy = 0,
-    [ValidateRange(0,1)][int]$CacheStats = 0,
+    [ValidateRange(0,1)][int]$CacheStats = 1,
     # Prioritize the shared experts in VRAM and run them beside CPU decode waves.
     [ValidateRange(0,1)][int]$SharedDecode,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
@@ -286,6 +285,17 @@ if (!$useHybrid32) {
 }
 if ((!$useHybrid32 -or $IoBalance -ne 1) -and !$PSBoundParameters.ContainsKey('IoHybrid')) {
     $IoHybrid = 0
+}
+# Keep an explicitly requested spare cache usable with older launch commands.
+# A positive pool or a different storage layout retains the r30.1 defaults.
+$wantSpare = $(if ($PSBoundParameters.ContainsKey('ReadAheadCache')) { $ReadAheadCache } else { $env:K3_RA_CACHE -eq '1' })
+$useWait0 = $useHybrid32 -and $IoHybrid -eq 32 -and $IoBalance -eq 1 -and !$Cpu -and !$CpuExperts -and
+    !$ReadAheadGB -and (!$wantSpare -or $PSBoundParameters.ContainsKey('ReadAheadGB'))
+if (!$useWait0) {
+    if (!$PSBoundParameters.ContainsKey('ReadAheadGB')) { $ReadAheadGB = 20 }
+    if (!$PSBoundParameters.ContainsKey('ReadAheadCache') -and $ReadAheadGB -gt 0) { $ReadAheadCache = 1 }
+    if (!$PSBoundParameters.ContainsKey('CacheBalance')) { $CacheBalance = 0 }
+    if (!$PSBoundParameters.ContainsKey('CacheStats')) { $CacheStats = 0 }
 }
 $env:K3_MIRROR = $(if ($NoMirror) { '0' } else { '1' })
 $env:K3_MIRROR_SPLIT = [string]$MirrorSplit
