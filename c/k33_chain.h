@@ -125,7 +125,7 @@ static void k33_configure(Model *m,double *budget,double reserve,int enabled){
             weights+=k3_w_nbytes(ws[k])+512;
         }
         size_t bytes=k33_aux(m,n+1,&ok);
-        if(!ok||weights+bytes+(896u<<20)>*budget) break;
+        if(!ok||weights+bytes+(1152u<<20)>*budget) break;
     }
     if(!n) return;
     ok=1;

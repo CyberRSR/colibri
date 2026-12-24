@@ -131,9 +131,13 @@ GPU chains within a layer, with host work between them.
 | `-ChainMB 512` | Default combined limit in MiB for dynamic MLA and index mirrors. Range 1 to 8192 |
 
 The planner subtracts the auxiliary pool from the available weight
-budget before prioritizing the first layers. Dynamic mirrors use a
-separate limit and check for at least 512 MiB of remaining device memory
-on allocation. At 128 Ki positions, the 24 index key mirrors alone would
+budget before prioritizing the first layers. On Windows the final
+build allows 1 GiB of packing slack, synchronizes the upload and
+targets 192 MiB above the requested free reserve before releasing the
+CPU weights. It can retry twice with smaller pools on an allocation
+refusal or late page charges. The control uses the same allocation guard.
+Dynamic mirrors use a separate limit and check for at least 512 MiB of
+remaining device memory on allocation. At 128 Ki positions, the 24 index key mirrors alone would
 need 1.5 GiB. If a mirror does not fit, that operation uses the usual
 host path. The default cap therefore limits coverage on long histories.
 An unrecoverable device failure while committing or downloading live
@@ -148,7 +152,16 @@ Weight GB counts logical passes. It cannot establish physical RAM traffic.
 
 ## Validation on the RTX 4090
 
-[Seven full-checkpoint runs](validation.csv) matched the published
+The [final Windows build](final-validation.csv) repeated the 32-token
+C++ and Python checks on route16 after tightening the VRAM guard.
+Both matched text and all 467 FP32 rows, used the packed pool, kept
+92 shared experts on device and reported no chain fallback. Free VRAM
+after weight upload was 2.32 and 2.27 GiB respectively. The C++ process
+took 25.5 seconds to initialize, Python 15.0 seconds. A smaller pool
+can require another weight upload. The CUDA DLL was unchanged.
+
+[Seven full-checkpoint runs](validation.csv) on the first r33 candidate
+before the final Windows allocation guard matched the published
 text and all 5,002 FP32 logit rows. No requested operation fell back.
 The six short checks below include FP32 capture and only 32 generated
 tokens each. They cannot establish a sustained speed change.

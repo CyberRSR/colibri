@@ -22,8 +22,8 @@
 
 **[r33 Windows prerelease](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r33)**
 adds opt-in CUDA decode chains and incremental DSA keys. Extract separately
-and run `RUN-R33-TESTS.cmd`. [Seven validation runs](docs/experiments/kimi-k31-coding-r33/README.md)
-matched the reference text and 5,002 FP32 logit rows. Full paired speed
+and run `RUN-R33-TESTS.cmd`. [Nine validation runs across two builds](docs/experiments/kimi-k31-coding-r33/README.md)
+matched the reference text and 5,469 FP32 logit rows. Full paired speed
 results are pending. The stable profile remains r32.1.
 
 ### Latest Kimi K3.1 speed results

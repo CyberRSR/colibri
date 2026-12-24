@@ -204,23 +204,33 @@ static int k32_pack_group(Model *m,K32Group *g,size_t *cursor,uint8_t *scratch,s
 }
 
 /* On WDDM the driver may not charge all pages until the last upload.
- * Stage every slice before releasing any host copy. Retry once with the
- * observed shortfall, then fall back to ordinary whole-group placement. */
+ * Stage every slice before releasing any host copy. Allow for a late
+ * residency charge and foreground changes during host deallocation. */
 static int k32_stage(Model *m,K32Group *groups,int first,int count,int limit,
                      int automatic,double budget,double reserve){
     const size_t chunk=8u<<20;
     uint8_t *scratch=malloc(chunk);
     if(!scratch) return 0;
 #ifdef _WIN32
-    budget-=768u<<20;
+    /* A delayed WDDM charge of ~200 MiB was observed even after the
+     * upload stream completed. Bound the allocation itself as well. */
+    budget-=1024u<<20;
+    reserve+=192u<<20;
 #endif
     int success=0;
-    for(int pass=0;pass<2;pass++){
+    for(int pass=0;pass<3;pass++){
         size_t size=k32_pool(m,groups,first,count,limit,automatic,budget,reserve);
-        if(!size) break;
+        if(!size){
+            /* The driver can refuse the allocation before a single
+             * slice is uploaded. Retry that case as well. */
+            if(budget<=(256u<<20)) break;
+            budget-=256u<<20;
+            continue;
+        }
         size_t cursor=0;
         for(int i=first;i<count;i++) if(groups[i].selected&&
            !k32_pack_group(m,groups+i,&cursor,scratch,chunk)) break;
+        if(cursor==size&&!coli_cuda_pipe_sync(g_k3_cuda_dev)) cursor=0;
         double avail=(double)k3cu_free_bytes();
         if(cursor==size&&avail>=reserve){ success=1; break; }
         for(int i=first;i<count;i++) for(int k=0;k<groups[i].n;k++){
@@ -230,7 +240,7 @@ static int k32_stage(Model *m,K32Group *groups,int first,int count,int limit,
         coli_cuda_pipe_free(g_k3_cuda_dev,m->dense_pool);
         m->dense_pool=NULL; m->dense_pool_bytes=0;
         if(cursor!=size) break;
-        budget=size-(reserve-avail)-(64u<<20);
+        budget=size-(reserve-avail)-(128u<<20);
     }
     free(scratch);
     return success;
