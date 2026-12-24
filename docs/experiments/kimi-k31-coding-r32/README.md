@@ -1,9 +1,90 @@
-# Kimi K3.1 Pro r32 · VRAM and CPU tests
+# Kimi K3.1 Pro r32.1 · Coding results
 
-This Windows prerelease keeps the r31.1 coding defaults. Use a separate
-directory on the 7950X3D, 192 GiB, RTX 4090 and four-mirror machine.
-The suite reads the existing dense cache and model files, disables mirror
-filling and writes logs under `bench-r32`. Model weights are separate.
+Run `START-KIMI-K31-PRO.cmd` to use **autoI** on the tested machine.
+The [launcher guide](../../kimi_k31_4090.md) covers automatic selection,
+overrides and log checks. The EXE and CUDA libraries are identical to the
+r32 test binaries. Add `-NoAutoI` to restore the r31.1 coding settings.
+
+## Paired results
+
+The 23–24 December 2026 run completed all 44 jobs in 10 h 09 min on a
+Ryzen 9 7950X3D, 192 GiB DDR5, RTX 4090 and four mirrored NVMe drives.
+All [16 profiles](r32-coding.csv) qualified. In the first C++ run,
+`autoI` finished 5.753 seconds ahead of `sh92` and 8.029 seconds ahead of
+`cpuI`. Only `autoI` and `stock` ran the extra pairs. The small differences
+between leading profiles would need further repeats to establish their order.
+
+| Three passes per task | Stock tok/s | autoI tok/s | Change | Decode seconds saved |
+|---|---:|---:|---:|---:|
+| C++20, 4,770 tokens | 1.4913 | 1.5295 | +2.56% | 79.886 |
+| Python, 2,508 tokens | 1.5642 | 1.6068 | +2.73% | 42.537 |
+| **Combined, 7,278 tokens** | **1.5156** | **1.5553** | **+2.62%** | **122.423** |
+
+The [paired totals](r32-paired.csv) use the r31.1 settings on the same
+r32 executable with the same diagnostics. All time and counter columns
+are sums, including first-token times. Rates divide total generated tokens
+by total decode seconds. The first pair comes from the screening matrix.
+The C++ gains were 4.66%, 1.23% and 1.79%. Even dropping the first pair,
+aggregate C++ decode improved by 1.51%. Python gained 3.47%, 1.27% and
+3.44%. The original r31 session is a separate measurement.
+
+| Six coding jobs per profile | Stock | autoI |
+|---|---:|---:|
+| Startup | 69.055 s | 124.634 s |
+| Mean first token from cold start | 54.085 s | 63.781 s |
+| Prompt processing | 255.4 s | 258.1 s |
+| Decode | 4,801.906 s | 4,679.483 s |
+| Prompt processing and decode | 5,057.306 s | 4,937.583 s |
+| Wall time including process overhead | 5,155.143 s | 5,092.444 s |
+| Decode SSD reads | 91.357 TB | 91.249 TB |
+| Exposed SSD wait during decode | 137.531 s | 171.561 s |
+| CPU routed expert waves | 3,460.467 s | 3,450.863 s |
+| Target verification steps | 1,804 | 1,763 |
+
+Throughput including prompt processing improved 2.42%. With each
+job starting a fresh process, the gain fell to 1.23%. A persistent
+server pays the calibration cost once per process. The two profiles
+used different numbers of verification steps on identical output.
+The comparison measures the combined effect of the settings.
+
+## GPU, RAM and expert cache
+
+[Projection counters](r32-projections.csv) show all 276 shared matrices
+on the GPU in each paired autoI job. The 92 triples occupy 6.837 GB.
+All 162,196 shared calls overlapped CPU work. Exposed submit and finish
+time totaled 16.39 s, versus 269.05 s of CPU shared projections on stock.
+The GPU held 17.14–17.33 GiB of weights including the separate head,
+with 2.07–2.42 GiB free after placement and 1.60–2.08 GiB at decode end.
+
+There is a cost to that placement. Resident KDA projections fell from
+274 to 201–209, and MLA projections from 50 to zero. CPU time on those
+two families increased from 167.8 to 423.6 s. Logical CPU dense weights
+read grew from 25.33 to 26.32 TB. Routed expert weight passes stayed near
+140 TB, with CPU waves accounting for 73.7% of autoI decode. The router
+avoided 147,752 second passes, equivalent to 1.90 TB of logical reads
+outside the dense counters. None of these counters measure DDR5 traffic.
+
+Compact KDA state saved 2.54 GB of draft storage at seven proposals.
+After allowing for the change in resident weights, the starting CLI
+cache quota rose from 91 to 92 experts per layer. The six autoI jobs
+replayed 560 accepted updates across 212 partial rollbacks.
+
+## Output and long-input checks
+
+The [44 individual records](r32-results.csv) cover 32 screening jobs,
+eight repeats, two long-input checks and two full FP32 checks. All
+outputs matched the reference hashes. Separate autoI verification
+matched all 1,831 C++ and 996 Python FP32 rows. Both long-input
+jobs matched the r31 reference for text and 3,601 FP32 rows each.
+These checks cover fixed inputs and do not assess code correctness.
+
+On the 3,537-token C++ input with 64 generated tokens and FP32 capture,
+prefill took 127.1 s on stock and 137.0 s on autoI. Decode improved
+from 37.513 to 35.650 s. Together they took 164.613 and 172.650 s,
+a **4.66% throughput loss** within the suite's 5% guard. Cold wall
+time rose from 179.383 to 199.460 s. For this workload use `-NoAutoI`.
+Both jobs used GPU DSA on 35,736 rows, borrowed and returned 242 slots
+for activations and lent 12 to KV as capacity grew from 3,538 to 7,076.
 
 ## Prerelease validation
 
@@ -13,7 +94,7 @@ text and FP32 hashes over 5,002 rows. The six short generations used
 stock, 18.710 s on sh32 and 17.561 s on autoI. Python took 24.043,
 23.619 and 24.441 s respectively. Stock had the shortest wall time on
 both tasks. These single diagnostic runs include cold startup, capture
-and logging. The full speed comparison is pending.
+and logging. The paired table above uses the subsequent full run.
 
 On C++, autoI placed all 92 shared triples and issued 736 overlapped
 calls. Sh32 issued 256. AutoI kept 17.33 GiB of resident weights and
@@ -33,6 +114,8 @@ is important here.
 
 ## Run the full comparison
 
+Extract the ZIP into its own folder. The suite reads the existing model
+and dense cache, disables mirror filling and writes logs under `bench-r32`.
 Stop the model server, close other GPU workloads and leave at least 7 GB
 of disk space free for temporary FP32 data, logs and traces. Failed checks
 can leave larger dumps. From the extracted directory run

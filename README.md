@@ -15,20 +15,46 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r31.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r31.1)**
-· [Full results and test guide](docs/experiments/kimi-k31-coding-r31/README.md)
+**[Download r32.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r32.1)**
+· [Full results and test guide](docs/experiments/kimi-k31-coding-r32/README.md)
 · [Setup and tuning](docs/kimi_k31_4090.md)
-· [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r30.1)
-
-**[r32 test build](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r32)**
-compares measured VRAM placement, partial CUDA shared experts, compact
-DSpark rollback, batched routing and two MXFP4 kernels. Extract separately
-and run `RUN-R32-TESTS.cmd` for the combined C++20 and Python suite.
-The [r32 guide](docs/experiments/kimi-k31-coding-r32/README.md) covers
-the 16 profiles, paired checks and logs. The stable defaults and the
-measured speed results below remain those of r31.1.
+· [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r31.1)
 
 ### Latest Kimi K3.1 speed results
+
+**r32.1 improved C++ decode by 2.56% and Python by 2.73%.** Run
+`START-KIMI-K31-PRO.cmd` on the tested Ryzen 9 7950X3D, 192 GiB DDR5,
+RTX 4090 and four mirrored NVMe drives. The new `autoI` default runs all
+92 shared experts on CUDA alongside CPU routed experts. It also packs
+weights by measured benefit, uses compact draft state, batches router
+reads and selects MXFP4 kernel I. The four-drive weights stay unchanged.
+
+| Decode, three runs per task | r31.1 settings on r32 | autoI | Throughput change |
+|---|---:|---:|---:|
+| C++20 order book, 4,770 tokens | 1.4913 | 1.5295 | **+2.56%** |
+| Python page ranges, 2,508 tokens | 1.5642 | 1.6068 | +2.73% |
+| **Total, 7,278 tokens** | **1.5156 tok/s** | **1.5553 tok/s** | **+2.62%** |
+
+`autoI` led the [16-profile comparison](docs/experiments/kimi-k31-coding-r32/r32-coding.csv)
+and won [all six decode pairs](docs/experiments/kimi-k31-coding-r32/r32-paired.csv).
+Rates divide tokens by total decode time on the same r32 executable.
+The six runs saved 122.4 seconds of decode, 119.7 seconds including
+prompt processing and 62.7 seconds including six cold launches.
+
+**For long inputs with short replies**, try `START-KIMI-K31-PRO.cmd -NoAutoI`
+to use the r31.1 settings. On one 3,537-token C++ input with 64 generated
+tokens and FP32 capture, prefill plus decode rose from 164.613 to 172.650 s
+(−4.66% throughput). Startup calibration also increased mean time to the
+first token across the six cold coding jobs from 54.1 to 63.8 s.
+
+[All 44 outputs](docs/experiments/kimi-k31-coding-r32/r32-results.csv)
+matched the reference text. The two full coding checks matched 2,827
+rows of FP32 logits. Both long-input checks matched all 3,601 rows each.
+These checks assess reproducibility on the fixed inputs. They do not
+grade the generated code. To repeat the suite, stop the server and run
+`RUN-R32-TESTS.cmd` in a separate extracted folder.
+
+### r31.1 expert cache results
 
 **r31.1 improved C++ decode by 1.98% and Python by 1.79%.** Run
 `START-KIMI-K31-PRO.cmd`. On the Ryzen 9 7950X3D with 192 GiB DDR5,

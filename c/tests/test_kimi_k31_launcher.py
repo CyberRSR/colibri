@@ -112,11 +112,32 @@ function python {
         self.assertEqual(self.launch(opts,TEST_K31_CACHE="1"),["2","1","1","8.5","0"])
 
     def test_r32(self):
-        self.assertEqual(self.launch(TEST_K32="1", mirrors=3), ["","0","0","0","0","0","D","0"])
+        self.assertEqual(self.launch(TEST_K32="1", mirrors=1), ["","0","0","0","0","0","D","0"])
         flags = "-MxKernel I -SharedLayers 32 -VramPack 1 -VramAuto 1 -VramStats 1 -KdaCompact 1 -RouterBatch 1"
         self.assertEqual(self.launch(flags, TEST_K32="1"), ["1","32","1","1","1","1","I","1"])
         self.assertEqual(self.launch("-SharedDecode 0 -VramAuto 1 -MxKernel H", TEST_K32="1"),
                          ["0","0","1","0","0","0","H","0"])
+
+    def test_r321_autoI(self):
+        def mode(flags="", **env):
+            return self.launch(flags, mirrors=3, TEST_K32="1", **env)
+        stock = ["","0","0","0","0","0","D","0"]
+        winner = ["1","92","1","1","1","1","I","1"]
+        eligible = self.launch(cpu=True)[2] == "1"
+        self.assertEqual(mode(), winner if eligible else stock)
+        self.assertEqual(mode("-VramStats 0"), winner[:3] + ["0"] + winner[4:] if eligible else stock)
+        for flag in ("-NoAutoI", "-NoMirror", "-Cpu", "-CpuExperts", "-NoDraft", "-CpuPin 0",
+                     "-Threads 28", "-ReadAheadGB 20", "-DenseGB 0", "-ReserveGB 3",
+                     "-IoBalance 0", "-CacheBalance 0", "-DraftCost 0", "-MxKernel D"):
+            with self.subTest(flag=flag):
+                self.assertEqual(mode(flag), stock)
+        self.assertEqual(mode(K3_SHARED_DECODE="0"), ["0"] + stock[1:])
+        self.assertEqual(mode("-SharedLayers 32 -VramPack 1"), ["1","32","0","0","0","0","D","1"])
+        self.assertEqual(mode("-SharedDecode 0 -VramAuto 1"), ["0","0","1","0","0","0","D","0"])
+        flags = ("-MxKernel I -SharedDecode 1 -SharedLayers 92 -VramPack 1 -VramAuto 1 "
+                 "-VramStats 1 -KdaCompact 1 -RouterBatch 1")
+        self.assertEqual(mode(flags), winner)
+        self.assertEqual(mode("-NoAutoI " + flags), winner)
 
     def test_r311_cache_defaults(self):
         def cache(flags="", mirrors=3, **env):

@@ -6,7 +6,7 @@
 # every MoE layer's other parts on up to seven additional drives, read by -IoPerDrive readers --
 # or whole copies on every drive, each expert then read from all of them at once (-MirrorSplits;
 # the engine copies to the model folder at every start what it lacks, -NoFill). For three or four
-# split folders pass them all in -ShardDir and use -NoMirror -NoFill. The largest
+# split folders pass them all in -ShardDir and use -NoMirror -NoFill. Selected
 # dense matrices go to the GPU (K3_CUDA_DENSE), their host copies released for the
 # expert cache. A decode step's routed experts run on the CPU, which reads them in place;
 # a prompt step's go to the GPU too as they are read, with its other dense matrices
@@ -127,7 +127,7 @@ param(
     # the model's own pick, so a reply is the same tokens with it and without. Its 2.5 GB on the
     # GPU come out of -DenseGB's matrices. Default: <ModelDir>-DSpark when that folder holds one;
     # -NoDraft: off. -DraftP: a guess is checked when the draft model gives it this probability or
-    # more; -DraftMax: the most guesses a step carries (each 0.43 GB of RAM)
+    # more; -DraftMax: the most guesses a step carries (full snapshots use 0.43 GB each)
     [string]$Draft = '',
     [switch]$NoDraft,
     # r28 cost70 uses this floor before pricing prefixes of up to seven tokens.
@@ -154,9 +154,11 @@ param(
     [ValidateRange(0,2)][int]$CacheBalance = 2,
     [ValidateRange(0,1)][int]$CachePolicy = 0,
     [ValidateRange(0,1)][int]$CacheStats = 1,
+    # Skip the r32.1 autoI preset, keeping r31.1 defaults for short replies.
+    [switch]$NoAutoI,
     # Prioritize the shared experts in VRAM and run them beside CPU decode waves.
     [ValidateRange(0,1)][int]$SharedDecode,
-    # r32 opt-in. A positive cap enables whole shared triples. Auto ranks
+    # A positive cap enables whole shared triples. Auto ranks
     # measured shapes once at startup. Zero layers with auto alone tests dense only.
     [ValidateRange(0,92)][int]$SharedLayers = 0,
     [ValidateSet(0,1)][int]$VramPack = 0,
@@ -175,7 +177,7 @@ param(
     [ValidateRange(0,1)][int]$DraftRestore = 1,
     # Tune mirror shares from actual read times and cap queued speculative reads.
     [ValidateRange(0,1)][int]$IoAdapt = 1,
-    # D/8 won the r27.3 coding comparison with four readers and passed all three FP32 checks.
+    # D/8 remains the baseline outside the r32.1 coding preset.
     [ValidateSet('A','B','C','D','E','F','G','H','I')][string]$MxKernel = 'D',
     [ValidateSet(4,8)][int]$I4Rows = 8
 )
@@ -304,6 +306,24 @@ if (!$useWait0) {
     if (!$PSBoundParameters.ContainsKey('ReadAheadCache') -and $ReadAheadGB -gt 0) { $ReadAheadCache = 1 }
     if (!$PSBoundParameters.ContainsKey('CacheBalance')) { $CacheBalance = 0 }
     if (!$PSBoundParameters.ContainsKey('CacheStats')) { $CacheStats = 0 }
+}
+# Apply the measured profile as a unit. Explicit r32 experiments keep their
+# original meaning, including a fixed layer cap without automatic ranking.
+$useAutoI = !$NoAutoI -and $useWait0 -and $useLp16 -and $draftDir -and $indexerOnGpu -and
+    $DenseGB -eq 20 -and $ReserveGB -eq 2 -and $CacheBalance -eq 2 -and $CachePolicy -eq 0 -and
+    !$ReadAheadCache -and $DraftCost -and $DraftMax -eq 7 -and $I4Rows -eq 8 -and
+    [string]::IsNullOrEmpty($env:K3_SHARED_DECODE)
+foreach ($key in @('MxKernel','SharedDecode','SharedLayers','VramPack','VramAuto','KdaCompact','RouterBatch')) {
+    if ($PSBoundParameters.ContainsKey($key)) { $useAutoI = $false }
+}
+if ($useAutoI) {
+    $MxKernel = 'I'
+    $SharedLayers = 92
+    $VramPack = 1
+    $VramAuto = 1
+    $KdaCompact = 1
+    $RouterBatch = 1
+    if (!$PSBoundParameters.ContainsKey('VramStats')) { $VramStats = 1 }
 }
 $env:K3_MIRROR = $(if ($NoMirror) { '0' } else { '1' })
 $env:K3_MIRROR_SPLIT = [string]$MirrorSplit
