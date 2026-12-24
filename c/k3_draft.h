@@ -555,6 +555,9 @@ static void k32_restore_prefix(Model *m,int j){
     for(int id=0;id<c->n_layers*H;id++){
         int li=id/H, h=id%H;
         if(!m->L[li].kda) continue;
+#ifdef COLI_K3_CUDA
+        if(k33.l[li].pending) continue;
+#endif
         float *s=m->kstate[li]+(size_t)h*hd*hd;
         for(int t=1;t<=j;t++){
             const float *u=k32_update(c,li,t,h);
@@ -582,6 +585,9 @@ static void k3d_settle(Model *m,int mismatch){
     const size_t P=(size_t)c->kda_proj, K=(size_t)c->conv_k;
     if(k32_compact&&j>0&&j<n) k32_restore_prefix(m,j);
     for(int li=0;li<c->n_layers;li++) if(m->L[li].kda){
+#ifdef COLI_K3_CUDA
+        if(k33.l[li].pending) continue;
+#endif
         if(j>=1&&(!k32_compact||j==n)){
             int slot=k32_compact?0:j-1;
             float *t=m->kstate[li]; m->kstate[li]=g->chain[slot][li]; g->chain[slot][li]=t;
@@ -599,6 +605,9 @@ static void k3d_settle(Model *m,int mismatch){
             }
         }
     }
+#ifdef COLI_K3_CUDA
+    k33_settle(j+1,g->pos0+j+1);
+#endif
     if(j<n){
         if(m->kvp.len==g->pos0+n+1) m->kvp.len=g->pos0+j+1;   /* the record of the tokens fed: the rows kept */
         k3d_ring_cut(g->pos0+j+1);

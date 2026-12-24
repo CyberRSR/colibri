@@ -154,6 +154,42 @@ typedef struct {
     float *Lc, *Rc;                           /* the layer's cache, [pos0+C][kvl] and [pos0+C][qr] */
 } K3cuMlaLayer;
 K3CU_API int k3cu_mla_layer(const K3cuMlaLayer *a, const float *x, float *out);
+/* Exact K3.1 decode operations. Device pointers are borrowed from the
+ * engine's placement pool. No change to the ABI of the prompt kernels. */
+typedef struct {
+    K3cuKda a;                 /* weights, taps and state on device */
+    float *next, *history;     /* scratch state and [raw QKV, decay, key, delta] */
+    const float *input;
+    float *output;
+    int commit;                /* 0: forward, otherwise replay that many rows */
+} K33Kda;
+typedef struct {
+    K3cuMlaLayer a;            /* resident weights, host Lc/Rc */
+    const float *input;
+    float *output;
+    float *lr;                 /* interleaved device cache */
+    int from;
+    int nh, hd, topk;
+    const float *keys;         /* device key mirror */
+    K3cuProj query, weights;
+} K33Mla;
+typedef struct {
+    int C, pos, nh, hd, topk, serial;
+    const float *keys, *q, *w;
+    uint32_t *mask;
+} K33Pick;
+typedef struct {
+    int C, D, E, L;
+    const uint16_t *router;
+    K3cuProj down;
+    const float *input;
+    float *scores, *latent;
+} K33Route;
+K3CU_API int k3cu_chain_kda(const K33Kda *job);
+K3CU_API int k3cu_chain_mla(const K33Mla *job);
+K3CU_API int k3cu_chain_pick(const K33Pick *job);
+K3CU_API int k3cu_chain_route(const K33Route *job);
+K3CU_API int k3cu_chain_ready(void);
 /* Kimi K3.1's vision tower (k3_vision.h) for one picture: rgb [gh*patch][gw*patch][3] uint8 to
  * rows [(gh/2)*(gw/2)][out], f32 throughout as the CPU's, its own order of the sums (not the CPU's
  * bytes: the tower's are not kimi_k3.c's to keep). The weights are the host's bf16, a layer's

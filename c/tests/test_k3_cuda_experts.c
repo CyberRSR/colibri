@@ -435,6 +435,7 @@ static int check_pool(void){
     return 0;
 }
 static void kda_rand(float *p, size_t n, float s){ for(size_t i = 0; i < n; i++) p[i] = rndf() * s; }
+static int chain_test;
 static int check_kda(int C, int D, int H, int hd, int K, int card){
     const int P = H * hd;
     Model *m = calloc(1, sizeof(Model));
@@ -507,6 +508,40 @@ static int check_kda(int C, int D, int H, int hd, int K, int card){
         for(size_t i = 0; i < (size_t)H * hd * hd; i++) d2 += memcmp(stc + i, kst + i, 4) != 0;
         printf("KDA by step, the card's projections 0x%02x, %d rows: %zu of the outputs and state differ\n", card, C, d2);
         dout += d2;
+    }
+    if(chain_test){
+        /* Every accepted prefix including the first token alone. */
+        m->L=l; m->c.n_layers=1; m->c.index_hd=128;
+        int ok=1;
+        memset(&k33,0,sizeof k33);
+        k33.layers=1; k33.dsa=2; k33.aux_bytes=k33_aux(m,1,&ok);
+        k33.aux=coli_cuda_pipe_alloc(0,k33.aux_bytes);
+        if(!k33.aux||!ok||k33_aux(m,1,&ok)!=k33.aux_bytes||!ok) return 1;
+        k33_bind(m);
+        if(k33.nk!=1) return 1;
+        g_k3g_on=1;
+        for(int r=1;r<=8;r++) for(int keep=1;keep<=r;keep++){
+            g_k3_cuda_dense=0;
+            memcpy(kst,st0,(size_t)P*hd*4);
+            for(int w=0;w<3;w++) memcpy(win[w],w0[w],(size_t)P*K*4);
+            kda_forward(m,l,0,x,keep,oc);
+            memcpy(stc,kst,(size_t)P*hd*4);
+            for(int w=0;w<3;w++) memcpy(wc[w],win[w],(size_t)P*K*4);
+            memcpy(kst,st0,(size_t)P*hd*4);
+            for(int w=0;w<3;w++) memcpy(win[w],w0[w],(size_t)P*K*4);
+            g_k3_cuda_dense=1;
+            k33_begin(); g_k3d_blk=r>1?r:0;
+            kda_forward(m,l,0,x,r,og);
+            g_k3d_blk=0;
+            if(r>1) k33_settle(keep,keep);
+            k33_end(m);
+            if(k33.stats.kda!=1||k33.stats.fallback||memcmp(oc,og,(size_t)keep*D*4)||
+               memcmp(stc,kst,(size_t)P*hd*4)) dout++;
+            for(int w=0;w<3;w++) if(memcmp(wc[w],win[w],(size_t)P*K*4)) dwin++;
+        }
+        printf("K33 KDA 36 prefixes, outputs/state differences %zu, window differences %zu\n",dout,dwin);
+        coli_cuda_pipe_free(0,k33.aux);
+        memset(&k33,0,sizeof k33); g_k3g_on=0;
     }
     g_k3_cuda_dense = 0;
     for(int i = 0; i < 5; i++){ if(ws[i]->cuda) coli_cuda_tensor_free((ColiCudaTensor *)ws[i]->cuda); free(ws[i]->q4); free(ws[i]->s); }
@@ -660,6 +695,34 @@ static int check_dsa_pick(int nh, int hd, int K, int pos0, int C, int mode){
     }
     const int ok = k3cu_dsa_mask(Ic, N, pos0, C, q, w, nh, hd, K, mg, mw);
     size_t diff = 0;
+    if(chain_test){
+        Mla a={.Ic=Ic};
+        k33.decode=1; k33.mirror_limit=512u<<20;
+        const float *keys=k33_keys(&a,0,pos0,C,hd);
+        if(!keys||k33.stats.uploaded!=(uint64_t)N) return 1;
+        for(int serial=0;serial<=1;serial++){
+            memset(mg,0,(size_t)C*mw*4);
+            K33Pick j={.C=R,.pos=pos0+r0,.nh=nh,.hd=hd,.topk=K,.serial=serial,
+                       .keys=keys,.q=q,.w=w,.mask=mg+(size_t)r0*mw};
+            if(!k3cu_chain_pick(&j)){ fprintf(stderr,"K33 pick failed, serial=%d\n",serial); diff++; }
+            for(int t=0;t<C*mw;t++) if(mc[t]!=mg[t]){
+                fprintf(stderr,"K33 serial=%d row=%d word=%d CPU=%08x CUDA=%08x\n",serial,t/mw,t%mw,mc[t],mg[t]);
+                diff++;
+            }
+        }
+        k33_settle(1,pos0+1);
+        if(k33.l[0].keys.valid!=pos0+1) diff++;
+        if(!k33_keys(&a,0,pos0,C,hd)||k33.stats.reused!=(uint64_t)pos0) diff++;
+        if(!k33_room(&k33.l[0].keys,k33.l[0].keys.cap+1,hd)) diff++;
+        if(k33.l[0].keys.valid!=N||!coli_cuda_pipe_download(0,k33.l[0].keys.data,sc,(size_t)N*4)
+           ||memcmp(sc,Ic,(size_t)N*4)){ fprintf(stderr,"K33 growth failed\n"); diff++; }
+        k33.mirror_limit=k33.mirror_bytes;
+        if(k33_room(&k33.l[0].keys,k33.l[0].keys.cap+1,hd)) diff++;
+        Model *m=calloc(1,sizeof *m);
+        m->c.n_layers=1; k33_end(m); free(m);
+        if(k33.l[0].keys.data||k33.l[0].keys.valid) diff++;
+        memset(&k33,0,sizeof k33);
+    }
     for(int r = r0; r < C; r++) for(int i = 0; i < mw; i++) diff += mc[(size_t)r * mw + i] != mg[(size_t)r * mw + i];
     printf("K3.1 picks %d heads of %d, K %d, rows %d..%d%s: %s%zu of %zu mask words differ\n", nh, hd, K, pos0, N - 1,
            mode == 1 ? " (all ties)" : "", ok ? "" : "FAILED to run; ", diff, (size_t)(R > 0 ? R : 0) * mw);
@@ -685,6 +748,17 @@ static int mla_dsa(void){
 int main(int argc, char **argv){
     int all = argc > 1 && !strcmp(argv[1], "--all-floats");
     if(!k3cu_init(0)){ printf("no CUDA device or coli_cuda_k3.dll: skipped\n"); return 0; }
+    if(argc>1&&!strcmp(argv[1],"--chain")){
+        int dev=0;
+        if(!coli_cuda_init(&dev,1)||!k3cu_chain_ready()) return 1;
+        chain_test=1;
+        int bad=check_kda(40,256,2,128,4,31);
+        for(int n=1;n<=8;n++) bad+=check_dsa_pick(32,128,2048,2051,n,n==6);
+        bad+=check_dsa_pick(32,128,2048,2045,8,0);
+        for(int n=16384;n<=131072;n*=2) bad+=check_dsa_pick(32,128,2048,n-8,8,0);
+        puts(bad?"FAILED":"K33 chain passed");
+        return bad?1:0;
+    }
     if(argc>1&&!strcmp(argv[1],"--shared-decode")) return check_shared_decode();
     if(argc>1&&!strcmp(argv[1],"--pool")) return check_pool();
     if(argc > 1 && !strcmp(argv[1], "--kda")){   /* the KDA layer's cases alone */

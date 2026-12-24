@@ -5,6 +5,7 @@
 
 typedef struct {
     W *w[3];
+    int priority;
     int n, ordinal, measured, selected;
     size_t bytes;
     double score;
@@ -47,6 +48,7 @@ static int k32_same_shape(const K32Group *a,const K32Group *b){
 
 static int k32_compare(const void *pa,const void *pb){
     const K32Group *a=pa,*b=pb;
+    if(a->priority!=b->priority) return b->priority-a->priority;
     if(a->score!=b->score) return a->score>b->score?-1:1;
     return a->ordinal-b->ordinal;
 }
@@ -268,6 +270,15 @@ static int k32_place(Model *m,W **list,int n,int limit,int automatic,int pack,do
                 samples++; g->measured=1;
             }else failures++;
         }
+        /* Reserve complete attention sets in layer order. Measure the
+         * original per-shape scores even for reserved projections. */
+        for(int i=0;i<k33.layers;i++){
+            W *ws[8]; int nw=k33_matrices(&m->L[i],ws);
+            for(int j=first;j<count;j++) for(int k=0;k<nw;k++) if(groups[j].w[0]==ws[k]){
+                groups[j].priority=k33.layers-i;
+                groups[j].score=1;
+            }
+        }
         qsort(groups+first,(size_t)(count-first),sizeof *groups,k32_compare);
     }
     int triples=0,skips=0;
@@ -327,11 +338,13 @@ static void k32_layout(Model *m,W **list,int n,double budget,double reserve,doub
 }
 
 static void k32_start(void){
+    k33_begin();
     if(!k32_stats) return;
     memset(k32_times,0,sizeof k32_times);
     k32_record=1;
 }
 static void k32_stop(void){
+    k33_report();
     if(!k32_record) return;
     k32_record=0;
     for(int f=0;f<K32_TYPES;f++){

@@ -166,6 +166,11 @@ param(
     [ValidateSet(0,1)][int]$VramStats = 0,
     [ValidateSet(0,1)][int]$KdaCompact = 0,
     [ValidateSet(0,1)][int]$RouterBatch = 0,
+    # r33 opt-in. The host still owns all snapshots between replies.
+    [ValidateRange(0,48)][int]$ChainLayers = 0,
+    [ValidateSet(0,1)][int]$ChainRoute = 0,
+    [ValidateSet(0,1,2)][int]$DsaMirror = 0,
+    [ValidateRange(1,8192)][int]$ChainMB = 512,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
     [ValidateRange(0,1)][int]$DraftAdapt,
     # r28.1 defaults. -DraftCost 0 returns to the fixed 0.90 floor unless -DraftP is explicit.
@@ -213,6 +218,7 @@ $engineText = [System.IO.File]::ReadAllText((Join-Path $EngineDir 'kimi_k3.exe')
 if (!$engineText.Contains('dsa_config')) {
     throw "kimi_k3.exe in $EngineDir predates Kimi K3.1 (it does not read dsa_config): build it from this branch (build-windows.ps1)"
 }
+$chainEngine = $engineText.Contains('K3_CHAIN_LAYERS')
 Remove-Variable engineText
 if (!$Cpu -and !$CpuExperts -and !(Test-Path -LiteralPath (Join-Path $EngineDir 'coli_cuda_k3.dll') -PathType Leaf)) {
     Write-Warning "No coli_cuda_k3.dll in $EngineDir (c\build_k3_cuda.bat): a prompt's experts stay on the CPU"
@@ -223,11 +229,14 @@ if (!$Cpu -and !$CpuExperts -and !(Test-Path -LiteralPath (Join-Path $EngineDir 
 # the card idle. The engine says so once, in a line nobody reads; say it where the user looks.
 # -Cpu and -CpuExperts already chose the CPU's arithmetic, so there the banner says it and stops.
 $indexerOnGpu = $false
+$chainDll = $false
 if (!$Cpu -and !$CpuExperts) {
     $dll = Join-Path $EngineDir 'coli_cuda_k3.dll'
     if (Test-Path -LiteralPath $dll -PathType Leaf) {
         $dllText = [System.IO.File]::ReadAllText($dll, [System.Text.Encoding]::ASCII)
         $indexerOnGpu = $dllText.Contains('k3cu_dsa_mask')
+        $chainDll = $dllText.Contains('k3cu_chain_ready') -and $dllText.Contains('k3cu_chain_mla') -and
+            $dllText.Contains('k3cu_chain_pick') -and $dllText.Contains('k3cu_chain_kda') -and $dllText.Contains('k3cu_chain_route')
         Remove-Variable dllText
     }
     if (!$indexerOnGpu -and !$AllowCpuIndexer) {
@@ -325,6 +334,15 @@ if ($useAutoI) {
     $RouterBatch = 1
     if (!$PSBoundParameters.ContainsKey('VramStats')) { $VramStats = 1 }
 }
+if ($ChainLayers -and !$PSBoundParameters.ContainsKey('DsaMirror')) { $DsaMirror = 2 }
+if ($ChainRoute -and !$ChainLayers) { throw 'ChainRoute needs ChainLayers greater than zero' }
+if ($ChainLayers -and $DsaMirror -ne 2) { throw 'ChainLayers needs DsaMirror 2' }
+if ($DsaMirror) {
+    if (!$VramAuto -or !$VramPack -or $Cpu -or $CpuExperts -or $DenseGB -le 0 -or
+        !$indexerOnGpu -or !$chainDll -or !$chainEngine) {
+        throw 'Use the r33 GPU package with VramAuto 1 and VramPack 1 for the decode chain'
+    }
+}
 $env:K3_MIRROR = $(if ($NoMirror) { '0' } else { '1' })
 $env:K3_MIRROR_SPLIT = [string]$MirrorSplit
 $env:K3_MIRROR_ROWS = [string]$MirrorRows
@@ -380,6 +398,10 @@ $env:K3_VRAM_AUTO = [string]$VramAuto
 $env:K3_VRAM_STATS = [string]$VramStats
 $env:K3_KDA_COMPACT = [string]$KdaCompact
 $env:K3_ROUTER_BATCH = [string]$RouterBatch
+$env:K3_CHAIN_LAYERS = [string]$ChainLayers
+$env:K3_CHAIN_ROUTE = [string]$ChainRoute
+$env:K3_DSA_MIRROR = [string]$DsaMirror
+$env:K3_CHAIN_MB = [string]$ChainMB
 $env:COLI_K3_CKPT = [string]$Photos
 $sessionPath = $(if ($SessionDir) { $SessionDir } else { Join-Path $ModelDir 'k3_sessions' })
 $env:K3_SESSIONS = [string]$Sessions
@@ -418,6 +440,7 @@ if ($shardDirs.Count) {
 Write-Host "Requested adaptive mirror reads (K3_IO_ADAPT) $env:K3_IO_ADAPT, idle read-ahead cache (K3_RA_CACHE) $env:K3_RA_CACHE"
 Write-Host "Expert cache balance $CacheBalance, frequency policy $CachePolicy, stats $CacheStats"
 Write-Host "VRAM auto $VramAuto, packed $VramPack, shared layer cap $SharedLayers (0 follows SharedDecode), stats $VramStats, compact KDA $KdaCompact, batched router $RouterBatch"
+if ($DsaMirror) { Write-Host "r33 decode chain up to $ChainLayers layers, route $ChainRoute, DSA mirror $DsaMirror, KV mirror limit $ChainMB MiB" }
 Write-Host "Mirror rows $MirrorRows, hybrid threshold $IoHybrid, balance $IoBalance, 64 KiB start on piece $IoAlign64, ReadFile cap MiB $ReadMiB, stats $IoStats"
 if ($IoReaders -or $IoDepth) { Write-Host "Device overrides, readers [$IoReaders], in-flight limits [$IoDepth]" }
 Write-Host "Kimi K3.1 requested MXFP4 kernel $env:K3_MX_KERNEL, dense INT4 up to $env:K3_I4_ROWS rows"

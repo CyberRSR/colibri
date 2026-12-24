@@ -19,8 +19,9 @@ class LauncherTests(unittest.TestCase):
             root = Path(tmp)
             (root / "tools").mkdir()
             shutil.copyfile(SCRIPT, root / "tools" / SCRIPT.name)
-            (root / "kimi_k3.exe").write_bytes(b"dsa_config")
-            (root / "coli_cuda_k3.dll").write_bytes(b"k3cu_dsa_mask k3cu_draft_begin")
+            (root / "kimi_k3.exe").write_bytes(b"dsa_config K3_CHAIN_LAYERS")
+            (root / "coli_cuda_k3.dll").write_bytes(b"k3cu_dsa_mask k3cu_draft_begin k3cu_chain_ready "
+                b"k3cu_chain_kda k3cu_chain_mla k3cu_chain_pick k3cu_chain_route")
             (root / "coli_cuda.dll").touch()
             (root / "coli").touch()
             (root / "model").mkdir()
@@ -36,6 +37,11 @@ class LauncherTests(unittest.TestCase):
             probe = r"""
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
 function python {
+    if ($env:TEST_K33) {
+        @($env:K3_CHAIN_LAYERS,$env:K3_CHAIN_ROUTE,$env:K3_DSA_MIRROR,$env:K3_CHAIN_MB) | ConvertTo-Json -Compress
+        $global:LASTEXITCODE = 0
+        return
+    }
     if ($env:TEST_K32) {
         @([string]$env:K3_SHARED_DECODE,$env:K3_SHARED_LAYERS,$env:K3_VRAM_AUTO,$env:K3_VRAM_STATS,
           $env:K3_KDA_COMPACT,$env:K3_ROUTER_BATCH,$env:K3_MX_KERNEL,$env:K3_VRAM_PACK) | ConvertTo-Json -Compress
@@ -117,6 +123,12 @@ function python {
         self.assertEqual(self.launch(flags, TEST_K32="1"), ["1","32","1","1","1","1","I","1"])
         self.assertEqual(self.launch("-SharedDecode 0 -VramAuto 1 -MxKernel H", TEST_K32="1"),
                          ["0","0","1","0","0","0","H","0"])
+
+    def test_r33(self):
+        self.assertEqual(self.launch(TEST_K33="1",K3_CHAIN_ROUTE="1",K3_CHAIN_LAYERS="32"),["0","0","0","512"])
+        flags="-VramAuto 1 -VramPack 1 -ChainLayers 16 -ChainRoute 1 -ChainMB 768"
+        self.assertEqual(self.launch(flags,TEST_K33="1"),["16","1","2","768"])
+        self.assertEqual(self.launch("-VramAuto 1 -VramPack 1 -DsaMirror 1",TEST_K33="1"),["0","0","1","512"])
 
     def test_r321_autoI(self):
         def mode(flags="", **env):

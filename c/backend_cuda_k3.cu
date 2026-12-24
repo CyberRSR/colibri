@@ -2324,10 +2324,11 @@ __global__ void k3_kda_prep(float *__restrict__ q, float *__restrict__ k, float 
 // plus k[kk] vt fused, oh fusing q[kk] times it in kk's order from 0 (k3_kda_head's two sweeps).
 // oh replaces v. The rows' q, k and alpha come KR_T at a time through shared memory.
 #define KR_T 8
-template <int HD>
+template <int HD, bool LOG = false>
 __global__ void __launch_bounds__(HD) k3_kda_rec(float *__restrict__ state, const float *__restrict__ qn,
                                                  const float *__restrict__ kn, const float *__restrict__ al,
-                                                 float *__restrict__ v, const float *__restrict__ beta, int R, int H) {
+                                                 float *__restrict__ v, const float *__restrict__ beta, int R, int H,
+                                                 float *history = nullptr, float *next = nullptr) {
     __shared__ __align__(16) float sq[KR_T][HD], sk[KR_T][HD], sa[KR_T][HD];
     __shared__ float sb[KR_T];
     const int h = blockIdx.x, j = threadIdx.x, P = H * HD;
@@ -2350,6 +2351,11 @@ __global__ void __launch_bounds__(HD) k3_kda_rec(float *__restrict__ state, cons
             for (int kk = 0; kk < HD; kk++) { s[kk] = __fmul_rn(s[kk], sa[tt][kk]); kS = __fmaf_rn(sk[tt][kk], s[kk], kS); }
             const size_t iv = (size_t)(t0 + tt) * P + (size_t)h * HD + j;
             const float vt = __fmul_rn(__fsub_rn(v[iv], kS), sb[tt]);
+            if (LOG) {
+                history[iv] = sa[tt][j];
+                history[iv + R * P] = sk[tt][j];
+                history[iv + 2 * R * P] = vt;
+            }
             float oh = 0.0f;
 #pragma unroll
             for (int kk = 0; kk < HD; kk++) { s[kk] = __fmaf_rn(sk[tt][kk], vt, s[kk]); oh = __fmaf_rn(sq[tt][kk], s[kk], oh); }
@@ -2357,7 +2363,10 @@ __global__ void __launch_bounds__(HD) k3_kda_rec(float *__restrict__ state, cons
         }
     }
 #pragma unroll
-    for (int kk = 0; kk < HD; kk++) S[(size_t)kk * HD] = s[kk];
+    for (int kk = 0; kk < HD; kk++) {
+        if (LOG) next[((size_t)h * HD + kk) * HD + j] = s[kk];
+        else S[(size_t)kk * HD] = s[kk];
+    }
 }
 // A head's row: 1 / sqrtf((float)(sum of oh^2 in double, in order) / hd) + eps) (the per-head RMSNorm)
 __global__ void k3_kda_rms(const float *__restrict__ oh, int n, int hd, float eps, float *__restrict__ rr) {
@@ -2989,6 +2998,7 @@ extern "C" int k3cu_vision(const K3cuVision *v, const uint8_t *rgb, int gh, int 
     return ok;
 }
 
+#include "backend_cuda_k3_chain.cuh"
 #include "backend_cuda_k3_draft.cuh"
 
 extern "C" void k3cu_report(void) {

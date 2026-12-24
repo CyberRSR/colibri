@@ -92,10 +92,13 @@ def placement_stats(log, cfg, result):
         raise ValueError("Invalid dense capacity, CUDA arithmetic or missing DSpark head")
     partial,replayed,calls,wide = (int(state[k]) for k in ("partial","replayed","calls","wide"))
     steps = result["steps"]
+    # r33 can replace the actual router with the GPU projection while
+    # leaving the next-layer prediction on CPU. Validate GPU calls separately.
+    chain_routes = max(0,int(cfg.get("K3_CHAIN_LAYERS",0))-1) if cfg.get("K3_CHAIN_ROUTE")=="1" else 0
     if (int(state["compact"])!=compact or int(state["router"])!=router or
             not 0<=partial<=steps or not partial<=replayed<=min(6*partial,result["kept"]) or
             (partial and not compact) or not 0<=wide<=calls or
-            (router and not 92*steps<=calls<=184*steps) or (not router and calls)):
+            (router and not (92-chain_routes)*steps<=calls<=184*steps) or (not router and calls)):
         raise ValueError("Inconsistent KDA replay or router counters")
     reason = ""
     probes = records("PROBE")

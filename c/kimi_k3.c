@@ -2052,11 +2052,13 @@ static int k3_cuda_bigger(const void *a, const void *b){
     return x<y?1:x>y?-1:0;
 }
 #ifdef COLI_K3_CUDA
+#include "k33_chain.h"
 #include "k32_vram.h"
 #endif
 static void k3_cuda_dense_place(Model *m){
 #ifdef COLI_K3_CUDA
     k32_stats=k32_record=0;
+    memset(&k33,0,sizeof k33);
 #endif
     const char *e=getenv("K3_CUDA_DENSE");
     if(!e||!atoi(e)||g_k3_mmap) return;
@@ -2096,6 +2098,7 @@ static void k3_cuda_dense_place(Model *m){
     if(native&&g_k3_cuda_exact&&(pack||automatic||limit||(shared&&atoi(shared)))){
         if(!limit&&shared&&atoi(shared)) limit=92;
         if(!k3cu_shared_available()) limit=0;
+        k33_configure(m,&budget,reserve*1073741824.0,automatic&&pack);
         planned=1;
         g_k31_shared=k32_place(m,list,n,limit,automatic,pack,budget,reserve*1073741824.0,
                                release,&placed,&used,&freed);
@@ -2122,6 +2125,7 @@ static void k3_cuda_dense_place(Model *m){
         }
     }
 #ifdef COLI_K3_CUDA
+    k33_bind(m);
     if(k32_stats) k32_layout(m,list,n,budget,reserve*1073741824.0,used);
 #endif
     free(list);
@@ -3534,6 +3538,9 @@ static void k3_snap_layer(Model *m, int li){
     memcpy(b,m->cwv[li],cw*sizeof(float));
 }
 static void kda_forward(Model *m, Layer *l, int li, const float *x, int C, float *out){
+#ifdef COLI_K3_CUDA
+    if(k33.decode&&li<k33.layers&&k33_kda(m,li,x,C,out)) return;
+#endif
     const int r=g_k3_snap_rows;
     if(g_k3_snap_blob&&!m->mux_rows&&r>=2&&C-r>=2){
         const int64_t D=m->c.hidden;
@@ -3813,7 +3820,7 @@ static int k3_dsa_select(Model *m, Mla *a, int li, const float *x, const float *
  * and k3_dsa_pick's bytes) into the mask the attention core takes, rows up to index_topk all
  * theirs. NULL when it cannot: the CPU picks. K3_DSA_GPU=0: always the CPU. */
 static int g_k3_dsa_gpu=-1;
-static uint32_t *k3_dsa_mask_gpu(Model *m, Mla *a, const float *x, const float *qa, int pos0, int C, int *mw_out){
+static uint32_t *k3_dsa_mask_gpu(Model *m, Mla *a, int li, const float *x, const float *qa, int pos0, int C, int *mw_out){
     const Cfg *c=&m->c; const int hd=c->index_hd, nh=c->index_nh, K=c->index_topk;
     if(g_k3_dsa_gpu<0){ const char *e=getenv("K3_DSA_GPU"); g_k3_dsa_gpu=!e||!*e||atoi(e)!=0;
                         e=getenv("K3_MLA_SEL"); g_k3_mla_sel=!e||!*e||atoi(e)!=0; }
@@ -3826,9 +3833,16 @@ static uint32_t *k3_dsa_mask_gpu(Model *m, Mla *a, const float *x, const float *
     if(!mask){ free(qi); free(wi); return NULL; }
     w_matmul(qi,qa+(int64_t)r0*c->q_lora,&a->wq,R);
     w_matmul(wi,x+(int64_t)r0*c->hidden,&a->wp,R);
-    const int ok=k3cu_dsa_mask(a->Ic,N,pos0,C,qi,wi,nh,hd,K,mask,mw);
+    int ok;
+    if(k33.decode){
+        K33Pick j={.C=R,.pos=pos0+r0,.nh=nh,.hd=hd,.topk=K,.serial=k33.dsa==1,
+                   .keys=k33_keys(a,li,pos0,C,hd),.q=qi,.w=wi,.mask=mask+(size_t)r0*mw};
+        ok=j.keys&&k3cu_chain_pick(&j);
+        if(ok){ k33.stats.picked+=R; k33.stats.pick_s+=now_s()-t0; }
+    }else ok=k3cu_dsa_mask(a->Ic,N,pos0,C,qi,wi,nh,hd,K,mask,mw);
     free(qi); free(wi);
     if(!ok){
+        if(k33.decode){ k33.stats.fallback++; free(mask); return NULL; }
         fprintf(stderr,"[K3-DSA] the GPU's indexer did not run (an older coli_cuda_k3.dll, or the device): "
                        "the CPU picks from here\n");
         g_k3_dsa_gpu=0; free(mask); return NULL;
@@ -3910,6 +3924,10 @@ static void mla_forward(Model *m, Layer *l, int li, const float *x, int pos0, in
         else dsa_need=pos0+C>c->index_topk;
     }
 #ifdef COLI_K3_CUDA
+    if(k33.decode&&li<k33.layers&&dsa&&!mr){
+        k3_dsa_keys(m,a,li,x,pos0,C,NULL);
+        if(k33_mla(m,li,x,pos0,C,out)) return;
+    }
     /* a prompt step of one sequence (the GPU core's case below) on the GPU, the layer whole; a
      * K3.1 layer's when every row attends all its positions (its keys then on the CPU) */
     if(!mr&&g_k3g_on&&C>=g_k3g_min_rows&&!dsa_need&&k3_mla_gpu(m,a,li,x,pos0,C,out)){
@@ -3950,7 +3968,8 @@ static void mla_forward(Model *m, Layer *l, int li, const float *x, int pos0, in
     if(dsa) k3_dsa_keys(m,a,li,x,pos0,C,mr);
     if(dsa_need){
 #ifdef COLI_K3_CUDA
-        if(!mr&&g_k3g_on&&C>=g_k3g_min_rows) dmask=k3_dsa_mask_gpu(m,a,x,qa,pos0,C,&dmw);
+        if(!mr&&g_k3g_on&&(C>=g_k3g_min_rows||(k33.decode&&C<=8)))
+            dmask=k3_dsa_mask_gpu(m,a,li,x,qa,pos0,C,&dmw);
 #endif
         if(!dmask){
             dsel=malloc((size_t)C*c->index_topk*sizeof(int)); dns=malloc((size_t)C*sizeof(int));
@@ -6912,14 +6931,19 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
     double t0=now_s();
     g_k3_io_whole=g_k3_mirror_on&&g_k3_mirror_rows>=0&&C>g_k3_mirror_rows;   /* k3_mirror.h: whole reads in a large step */
     float *sco=k3_balloc((int64_t)C*E);
-    if(!K3_F32_DEV(o->vk_router,sco,x,C,c->hidden,E)) k3_router_scores(o,sco,x,C,c->hidden,E);
+    float *z=k3_balloc((int64_t)C*LT);
+    int chained=0;
+#ifdef COLI_K3_CUDA
+    chained=k33_route(m,li,x,C,sco,z);
+#endif
+    if(!chained&&!K3_F32_DEV(o->vk_router,sco,x,C,c->hidden,E)) k3_router_scores(o,sco,x,C,c->hidden,E);
     int *idxs=malloc((size_t)C*K*sizeof(int)); float *wsels=falloc((int64_t)C*K);
     int *keff=malloc((size_t)C*sizeof(int));
     if(!idxs||!keff){fprintf(stderr,"OOM moe sel\n");exit(1);}
     k3_moe_route(m,o,li,sco,C,idxs,wsels,keff);
     k31_disk_routes(li,C,K,keff,idxs);
     k3_prefetch_score(m,li,idxs,keff,C);
-    float *z=k3_balloc((int64_t)C*LT), *u=k3_balloc((int64_t)C*LT), *sd=NULL;
+    float *u=k3_balloc((int64_t)C*LT), *sd=NULL;
     int sd_pool=0;   /* sd a block of the step's pool (the shared experts' side thread) */
     memset(u,0,(size_t)C*LT*sizeof(float));
     if(k3_waves_on()){
@@ -6939,7 +6963,7 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
             g_k31_shared_host+=elapsed; m->t_shared+=elapsed; t1+=elapsed;
         }
 #endif
-        w_matmul(z,x,&o->lat_down,C);
+        if(!chained) w_matmul(z,x,&o->lat_down,C);
         m->t_lat+=now_s()-t1;
         /* the shared experts while the step would wait for a read (k3_waves_run's idle) -- or, when
          * the card computes them, from a thread of their own from now on: the step's thread then
@@ -6981,7 +7005,7 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
         k3_union_free(&un);
     } else {
         double t1=now_s(); m->t_route+=t1-t0;
-        w_matmul(z,x,&o->lat_down,C);
+        if(!chained) w_matmul(z,x,&o->lat_down,C);
         m->t_lat+=now_s()-t1;
         sd=k3_moe_experts(m,o,li,x,z,C,keff,idxs,wsels,u);
     }
@@ -9144,6 +9168,9 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
         }
     }
     k3d_settle(m,0);   /* the reply ended inside a block, no further draft was judged */
+#ifdef COLI_K3_CUDA
+    k33_end(m);
+#endif
     if(poll.fatal){ free(lo); free(ids); return -1; }
     free(lo); free(ids);
     /* End of the reply: the next turn's transcript extends THIS state, and an
@@ -9704,6 +9731,9 @@ int main(int argc, char **argv){
     }
     if(lo) free(lo);
     k3d_settle(&m,0);
+#ifdef COLI_K3_CUDA
+    k33_end(&m);
+#endif
     if(g_lfp){ fclose(g_lfp); g_lfp=NULL; }   /* K3_LOGITS_DECODE: the decode's rows too */
     double dt=now_s()-tg;
     fprintf(stderr,"\n[K3] decode %d tokens in %.1fs (%.2f tok/s) | expert hit %.1f%% (%llu/%llu) | %.1f GB streamed\n",

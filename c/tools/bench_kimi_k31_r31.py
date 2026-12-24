@@ -130,9 +130,9 @@ def cache_report(folder, rows):
     return lines
 
 
-def context_prompt():
+def context_prompt(count=250):
     orders = "\n".join(f"    {{ {i}, {100+i%13}, {1+i%19}, {'true' if i%3 else 'false'} }},"
-                       for i in range(250))
+                       for i in range(count))
     return ("Use these C++20 fixtures in the randomized order book regression below.\n"
             "struct Order { int id, price, quantity; bool buy; };\n"
             "constexpr Order input[] = {\n"+orders+"\n};\n"
@@ -192,9 +192,11 @@ def finish(args, folder, plan, rows, rejected, tell):
             "cache_borrowed","prefill_kv_cap","decode_kv_cap","prefill_lent","decode_lent",
             "output_sha256","logits_sha256")
 
-    if plan["version"]=="r32":
+    if plan["version"] in ("r32","r33"):
         keys+=("vram_used_gib","vram_free_gib","decode_end_free_gib","shared_layers",
                "overlap_calls","cpu_dense_gb","gpu_dense_gb","partial","replayed","router_wide")
+    if plan["version"]=="r33":
+        keys+=args.suite.COLUMNS
 
     def run(opts,job,cfg,earlier):
         if not verify:
@@ -245,8 +247,14 @@ def finish(args, folder, plan, rows, rejected, tell):
                 if not verify:
                     export(folder,"context",contexts,keys)
             key, note = select(pairs,name,contexts)
-            if plan["version"]=="r32":
+            if plan["version"] in ("r32","r33"):
                 note += args.suite.paired_note(pairs, name)
+            if plan["version"]=="r33":
+                diagnostic, batch_ok = args.suite.long_controls(quality,folder,plan,contexts,run,tell)
+                note += diagnostic
+                if not batch_ok:
+                    key="stock"
+                    note += "Keep stock because batched DSA failed independent verification.\n"
             tell(note.strip())
             checks = []
             tell(f"FP32 verification and route replay for {key}.")

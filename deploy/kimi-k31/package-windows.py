@@ -42,7 +42,7 @@ def package(exe, output, k3_cuda):
                  "tools/bench_kimi_k31_r28_sessions.py", "tools/bench_kimi_k31_r29.py",
                  "tools/bench_kimi_k31_r30.py", "tools/bench_kimi_k31_r30_disks.py",
                  "tools/bench_kimi_k31_r31.py", "tools/k31_cache_replay.py",
-                 "tools/bench_kimi_k31_r32.py", "openai_server.py"):
+                 "tools/bench_kimi_k31_r32.py", "tools/bench_kimi_k31_r33.py", "openai_server.py"):
         files[name] = ROOT / "c" / name
     for name in ("docs/kimi_k3.md", "docs/kimi_k31_4090.md"):
         files[name] = ROOT / name
@@ -54,6 +54,7 @@ def package(exe, output, k3_cuda):
                     "docs/experiments/kimi-k31-coding-r30",
                     "docs/experiments/kimi-k31-coding-r31",
                     "docs/experiments/kimi-k31-coding-r32",
+                    "docs/experiments/kimi-k31-coding-r33",
                     "docs/experiments/kimi-k31-4090-2026-11-10/long/make_requests.py").splitlines():
         files[name] = ROOT / name
     for name in ("build-windows.ps1", "build-windows.cmd", "RUN-R27-TESTS.cmd",
@@ -63,7 +64,7 @@ def package(exe, output, k3_cuda):
                  "RUN-R29-RAM.cmd", "RESUME-R29.cmd", "RESUME-R29-MEMORY.cmd",
                  "RUN-R30-TESTS.cmd", "RUN-R30-SMOKE.cmd", "RUN-R30-ROUTES.cmd",
                  "RUN-R30-DISKS.cmd", "RESUME-R30.cmd", "RUN-R31-TESTS.cmd", "RESUME-R31.cmd",
-                 "RUN-R32-TESTS.cmd", "RESUME-R32.cmd"):
+                 "RUN-R32-TESTS.cmd", "RESUME-R32.cmd", "RUN-R33-TESTS.cmd", "RESUME-R33.cmd"):
         files[name] = Path(__file__).with_name(name)
     test = exe.parent / "tests" / "test_k31_decode.exe"
     if not test.is_file() or b"[K31-STREAM]" not in test.read_bytes():
@@ -80,12 +81,14 @@ def package(exe, output, k3_cuda):
                b"[K31-DISK]", b"[K31-DRIVE]", b"[K31-FILE]", b"K3_IO_HYBRID", b"K3_IO_DEPTH", b"K3_IO_SWAP_RANGES",
                b"K3_CACHE_BALANCE", b"K3_CACHE_POLICY", b"K3_CACHE_TRACE", b"[K31-LAYER]", b"[K31-CACHE]",
                b"K3_VRAM_PACK", b"K3_VRAM_AUTO", b"K3_SHARED_LAYERS", b"K3_KDA_COMPACT",
-               b"K3_ROUTER_BATCH", b"[K32-PROBE]", b"[K32-DENSE]", b"[K32-STATE]")
+               b"K3_ROUTER_BATCH", b"[K32-PROBE]", b"[K32-DENSE]", b"[K32-STATE]",
+               b"K3_CHAIN_LAYERS", b"K3_CHAIN_ROUTE", b"K3_CHAIN_MB", b"K3_DSA_MIRROR", b"[K33-CHAIN]", b"[K33-KV]")
     if any(key not in data["kimi_k3.exe"] for key in markers):
         raise SystemExit("The executable lacks current Kimi K3.1 features")
     if any(key not in data["coli_cuda_k3.dll"] for key in
            (b"k3cu_shared_available", b"k3cu_shared_submit", b"k3cu_shared_finish", b"k3cu_dsa_mask",
-            b"k3cu_draft_begin", b"k3cu_draft_hidden")):
+            b"k3cu_draft_begin", b"k3cu_draft_hidden", b"k3cu_chain_kda", b"k3cu_chain_ready",
+            b"k3cu_chain_mla", b"k3cu_chain_pick", b"k3cu_chain_route")):
         raise SystemExit("The K3 CUDA DLL lacks current Kimi K3.1 features")
     launcher = data["tools/start_kimi_k31_pro_4090.ps1"]
     if any(key not in launcher for key in (b"K3_MIRROR_SPLITS", b"K3_PREFETCH_TOP", b"K3_RA_CACHE",
@@ -97,6 +100,7 @@ def package(exe, output, k3_cuda):
                                             b"K3_CACHE_BALANCE", b"K3_CACHE_POLICY", b"K3_CACHE_STATS",
                                             b"K3_VRAM_PACK", b"K3_VRAM_AUTO", b"K3_VRAM_STATS",
                                             b"K3_SHARED_LAYERS", b"K3_ROUTER_BATCH", b"K3_KDA_COMPACT",
+                                            b"K3_CHAIN_LAYERS", b"K3_CHAIN_ROUTE", b"K3_CHAIN_MB", b"K3_DSA_MIRROR",
                                             b"K3_IO_HYBRID", b"K3_READ_MIB", b"K3_IO_ALIGN64")):
         raise SystemExit("Wrong launcher")
     guide = data["docs/kimi_k31_4090.md"].replace(b"](kimi_k3.md)", b"](docs/kimi_k3.md)")
@@ -111,6 +115,7 @@ def package(exe, output, k3_cuda):
                  "tools/bench_kimi_k31_r30.py", "tools/bench_kimi_k31_r30_disks.py", "test_k31_decode.exe",
                  "tools/bench_kimi_k31_r31.py", "tools/k31_cache_replay.py", "RUN-R31-TESTS.cmd", "RESUME-R31.cmd",
                  "tools/bench_kimi_k31_r32.py", "RUN-R32-TESTS.cmd", "RESUME-R32.cmd",
+                 "tools/bench_kimi_k31_r33.py", "RUN-R33-TESTS.cmd", "RESUME-R33.cmd",
                  "docs/experiments/kimi-k31-coding-r30/cpp.txt",
                  "docs/experiments/kimi-k31-coding-r30/cpp-reference.json"):
         info.append(f"{hashlib.sha256(data[name]).hexdigest()}  {name}")

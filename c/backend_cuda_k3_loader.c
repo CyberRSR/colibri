@@ -25,6 +25,11 @@ static int (*p_router)(float *, const float *, const uint16_t *, int, int, int);
 static int (*p_shared)(float *, const float *, int, int, int, const uint8_t *, const float *, const uint8_t *,
                        const float *, int, const uint8_t *, const float *, int, float, float);
 static int (*p_shared_available)(void);
+static int (*p_chain_kda)(const K33Kda *);
+static int (*p_chain_mla)(const K33Mla *);
+static int (*p_chain_pick)(const K33Pick *);
+static int (*p_chain_route)(const K33Route *);
+static int (*p_chain_ready)(void);
 static int (*p_shared_submit)(const K3cuShared *, const float *);
 static int (*p_shared_finish)(float *);
 static int (*p_kda)(const K3cuKda *, const float *, float *);   /* optional: an older DLL lacks it */
@@ -72,6 +77,9 @@ int k3cu_init(int device) {
     BIND(init); BIND(free_bytes); BIND(host_alloc); BIND(host_free); BIND(exact_eval);
     BIND(moe_begin); BIND(moe_expert); BIND(moe_poll); BIND(moe_wait); BIND(moe_end); BIND(matmul); BIND(mla); BIND(router); BIND(shared); BIND(report); BIND(shutdown);
 #undef BIND
+#define K33_BIND_OPTIONAL(n) do { FARPROC fn=GetProcAddress(h,"k3cu_" #n); if(fn) memcpy(&p_##n,&fn,sizeof fn); } while(0)
+    K33_BIND_OPTIONAL(chain_ready); K33_BIND_OPTIONAL(chain_kda); K33_BIND_OPTIONAL(chain_mla); K33_BIND_OPTIONAL(chain_pick); K33_BIND_OPTIONAL(chain_route);
+#undef K33_BIND_OPTIONAL
     {
         FARPROC a=GetProcAddress(h,"k3cu_shared_available"), b=GetProcAddress(h,"k3cu_shared_submit"),
                 c=GetProcAddress(h,"k3cu_shared_finish");
@@ -155,6 +163,13 @@ int k3cu_router(float *sco, const float *x, const uint16_t *w, int C, int D, int
 int k3cu_shared_available(void) {
     return module && p_shared_available && p_shared_available();
 }
+int k3cu_chain_ready(void){
+    return module&&p_chain_ready&&p_chain_kda&&p_chain_mla&&p_chain_pick&&p_chain_route&&p_chain_ready();
+}
+int k3cu_chain_kda(const K33Kda *j){ return module&&p_chain_kda&&p_chain_kda(j); }
+int k3cu_chain_mla(const K33Mla *j){ return module&&p_chain_mla&&p_chain_mla(j); }
+int k3cu_chain_pick(const K33Pick *j){ return module&&p_chain_pick&&p_chain_pick(j); }
+int k3cu_chain_route(const K33Route *j){ return module&&p_chain_route&&p_chain_route(j); }
 int k3cu_shared_submit(const K3cuShared *job, const float *x) {
     return module && p_shared_submit && p_shared_submit(job,x);
 }
