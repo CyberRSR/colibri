@@ -50,7 +50,13 @@ def digest(path):
 
 
 def build(model,folder,exe,traces,n):
-    selected=hot(traces,n)
+    build_selected(model,folder,exe,hot(traces,n))
+
+
+def build_selected(model,folder,exe,selected):
+    n=len(selected)
+    if not 1<=n<=82432 or len(set(selected))!=n:
+        raise ValueError("Invalid or duplicate expert selection")
     source=records(model)
     keys=sorted(selected,key=source.get)
     folder.mkdir(parents=True,exist_ok=False)

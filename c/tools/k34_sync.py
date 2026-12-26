@@ -72,12 +72,14 @@ def shards(model):
     return files
 
 
-def copy(source, targets, dry=False, *, replace_root=None):
+def copy(source, targets, dry=False, *, replace_root=None, extension=False):
     """Only a pinned index permits replacing obsolete tile files."""
     names = (pack.DATA, pack.INDEX)
     if replace_root:
         check_idle()
     targets = tuple(targets)
+    if extension and (not replace_root or source.name != "r35-layers8"):
+        raise ValueError("A pinned r35 source is required")
     original = {name: regular(source / name) for name in names}
     root = replace_root or pack.digest(source / pack.INDEX).hex()
     print("Checking source", source, root, flush=True)
@@ -92,7 +94,7 @@ def copy(source, targets, dry=False, *, replace_root=None):
     folders = {source.resolve()}
     mirrors = []
     for model in targets:
-        dest = model / pack.SUBDIR
+        dest = model / (source.name if extension else pack.SUBDIR)
         if dest.resolve() in folders or dest.resolve() != dest:
             raise ValueError(f"Unexpected destination {dest}")
         folders.add(dest.resolve())
@@ -125,7 +127,7 @@ def copy(source, targets, dry=False, *, replace_root=None):
                 if before[2] == sizes[name] and (not full or hashes[path] == checks[name]):
                     print("Verified" if full else "Size OK", path, flush=True)
                     continue
-                if not replace_root:
+                if not replace_root or extension:
                     raise ValueError(f"Different existing file, keeping {path}")
                 free += before[2]
             free -= sizes[name]
@@ -157,8 +159,8 @@ def copy(source, targets, dry=False, *, replace_root=None):
         print("Verified", path, flush=True)
     if any(regular(source / n) != original[n] for n in names):
         raise ValueError("Source changed during verification")
-    for model in targets:
-        pack.validate(model / pack.SUBDIR, root)
+    for dest, _ in mirrors:
+        pack.validate(dest, root)
 
 
 def main(sync=True):

@@ -19,6 +19,15 @@ static int check_draft_cost(void){
     if(k31_best(&a,0,p,1,.01,&rate)!=1) return 4;
     a.back=5;
     if(k31_best(&a,0,p,1,.01,&rate)!=0) return 5;
+    for(int curve=1;curve<=2;curve++){
+        a.curve=curve;
+        double first;
+        int n=k31_best(&a,0,p,7,.01,&first);
+        if(n!=2) return 13;
+        a.head=10; a.back=17; a.gate.t[1]=100;
+        if(k31_best(&a,0,p,7,3,&rate)!=n||rate!=first) return 14;
+    }
+    a.curve=0;
     k31_cost_result(&a,7,2,1,.02);
     k31_cost_result(&a,7,2,0,.03);
     if(a.gate.hit[0][1]!=2||a.gate.prop[0][2]!=1||a.gate.prop[0][3]!=0) return 6;
@@ -340,9 +349,11 @@ static int stream_read(void){
 #endif
 
 #include "k34_sample.h"
+#include "k35_replay.h"
 int main(int argc,char **argv){
 #if defined(K31_ZEN4_KERNELS) && defined(__x86_64__)
     if(argc==4&&!strcmp(argv[1],"layout")) return k34_sample(argv[2],atoi(argv[3]));
+    if(argc==4&&!strcmp(argv[1],"replay35")) return k35_replay(argv[2],argv[3]);
     if(argc==2&&!strcmp(argv[1],"pack16")) return k34_pack(NULL);
     if(argc==3&&!strcmp(argv[1],"verify16")) return k34_pack(argv[2]);
 #endif

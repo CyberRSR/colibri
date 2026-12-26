@@ -175,6 +175,9 @@ param(
     [ValidatePattern('^([0-9a-f]{64})?$')][string]$TileRoot = '',
     [ValidateSet(0,1)][int]$TileStats = 0,
     [ValidateSet(0,1)][int]$EarlyPages = 0,
+    [ValidatePattern('^([0-9a-f]{64})?$')][string]$TileExtra = '',
+    [ValidateRange(0,2)][int]$TileKernel = 0,
+    [ValidateRange(0,2)][int]$DraftCurve = 0,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
     [ValidateRange(0,1)][int]$DraftAdapt,
     # r28.1 defaults. -DraftCost 0 returns to the fixed 0.90 floor unless -DraftP is explicit.
@@ -224,6 +227,7 @@ if (!$engineText.Contains('dsa_config')) {
 }
 $chainEngine = $engineText.Contains('K3_CHAIN_LAYERS')
 $tileEngine = $engineText.Contains('K3_TILE_ROOT')
+$r35Engine = $engineText.Contains('K3_TILE_EXTRA') -and $engineText.Contains('K3_DRAFT_CURVE')
 Remove-Variable engineText
 if (!$Cpu -and !$CpuExperts -and !(Test-Path -LiteralPath (Join-Path $EngineDir 'coli_cuda_k3.dll') -PathType Leaf)) {
     Write-Warning "No coli_cuda_k3.dll in $EngineDir (c\build_k3_cuda.bat): a prompt's experts stay on the CPU"
@@ -412,6 +416,12 @@ if (($TileRoot -or $EarlyPages -or $MxKernel -in 'J','K') -and !$tileEngine) {
 }
 Remove-Item -LiteralPath Env:K3_TILE_TEST_DIR -ErrorAction SilentlyContinue
 $env:K3_TILE_ROOT = $TileRoot.ToLowerInvariant()
+if (($TileExtra -or $TileKernel -or $DraftCurve) -and !$r35Engine) { throw 'Use the r35 Kimi executable' }
+if (($TileExtra -or $TileKernel) -and !$TileRoot) { throw 'r35 tile settings require TileRoot' }
+if ($DraftCurve -and (!$DraftCost -or !$draftDir)) { throw 'DraftCurve requires DSpark and DraftCost 1' }
+$env:K3_TILE_EXTRA = $TileExtra.ToLowerInvariant()
+$env:K3_TILE_KERNEL = [string]$TileKernel
+$env:K3_DRAFT_CURVE = [string]$DraftCurve
 $env:K3_TILE_STATS = [string]$TileStats
 $env:K3_EARLY_PAGES = [string]$EarlyPages
 if ($TileRoot) {
@@ -426,8 +436,21 @@ if ($TileRoot) {
         if (!(Test-Path -LiteralPath (Join-Path $dir 'r34-tile16\hot.bin')) -or $hash -ne $TileRoot) {
             throw "Incomplete or different r34-tile16 copy in $dir"
         }
+        if ($TileExtra) {
+            $idx35 = Join-Path $dir 'r35-layers8\hot.idx'
+            $data35 = Get-Item -LiteralPath (Join-Path $dir 'r35-layers8\hot.bin')
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+                $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $idx35).Path)
+                $hash35 = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+            } finally { $sha.Dispose() }
+            if ($data35.Length -ne 122708017152 -or $hash35 -ne $TileExtra) {
+                throw "Incomplete or different r35-layers8 copy in $dir"
+            }
+        }
     }
     Write-Host "r34 tile16 enabled on four drives. Index SHA256 $TileRoot"
+    if ($TileExtra) { Write-Host "r35 eight layers enabled on four drives. Kernel $TileKernel, draft curve $DraftCurve" }
 }
 $env:COLI_K3_CKPT = [string]$Photos
 $sessionPath = $(if ($SessionDir) { $SessionDir } else { Join-Path $ModelDir 'k3_sessions' })

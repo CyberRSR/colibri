@@ -4244,7 +4244,7 @@ static void expert_read_h0(Model *m, int li, int eid, Slot *s, K3Own *own, int p
            ((lo|nb|(intptr_t)s->base)&4095)){
             fprintf(stderr,"[K34] invalid aligned piece\n"); fflush(stderr); _exit(2);
         }
-        k3_win_read(own,k34.file[copy],s->base+lo,nb,pos+lo,"K34 tile");
+        k3_win_read(own,k34.file[k34.bank[li][eid]][copy],s->base+lo,nb,pos+lo,"K34 tile");
         return;
     }
 #endif
@@ -6115,6 +6115,15 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
         for(int a=0;a<nw;a++) k3_ck_slot(m,w->sl[w->wave[a]],li,w->uids[w->wave[a]],w->wave[a],"cpu takes");
         k3_wave(m,w->wave,nw,w->sl,pfirst,pcnt,XQ,XS,XF,G,GQ,GS,Y);
         const double wave_time=now_s()-t0;
+        if(k34.enabled&&k34.decode&&k34.layer[li]){
+            k34.waves++; k34.seconds+=wave_time;
+            k34.focus+=nw;
+            for(int a=0;a<nw;a++){
+                int j=w->wave[a];
+                k34.focus_rows+=pcnt[j];
+                k34.packed+=w->sl[j]->tile!=0;
+            }
+        }
         m->t_wave+=wave_time; m->n_wave++;
         for(int a=0;a<nw;a++){
             int j=w->wave[a];

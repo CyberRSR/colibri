@@ -5,6 +5,7 @@
 #ifndef K34_LAYOUT_H
 #define K34_LAYOUT_H
 #ifdef K31_ZEN4_KERNELS
+static int k35_kernel;
 #ifdef __x86_64__
 /* Four independent CRC32C streams over whole records, then fold. */
 static unsigned k34_crc(const uint8_t *bytes,size_t size){
@@ -60,7 +61,8 @@ static void k34_transform(uint8_t *tiles,uint8_t *raw,int lt,int mi,int width,in
 /* No FP reassociation. Transpose the eight original accumulators, then
  * apply hsum256's exact tree lane by lane to a vector of outputs. */
 static inline __attribute__((always_inline)) void k34_rows(float *out,int stride,
-        const int8_t *xq,const float *xs,const uint8_t *t,int groups,int width,int n,int rows,int step){
+        const int8_t *xq,const float *xs,const uint8_t *t,int groups,int width,int n,int rows,int step,
+        const int32_t *bias){
     const __m512i table=_mm512_broadcast_i32x4(
         _mm_setr_epi8(12,13,14,15,16,18,20,24,12,11,10,9,8,6,4,0));
     const __mmask16 mask=(1u<<width)-1;
@@ -85,9 +87,11 @@ static inline __attribute__((always_inline)) void k34_rows(float *out,int stride
                         int word;
                         memcpy(&word,x+h*16,4);
                         const __m512i a=_mm512_set1_epi32(word);
-                        const __m512i c=_mm512_dpbusd_epi32(_mm512_setzero_si512(),_mm512_set1_epi8(12),a);
-                        const __m512i v=_mm512_dpbusd_epi32(_mm512_sub_epi32(_mm512_setzero_si512(),c),h?hi:lo,a);
                         int j=k+4*h;
+                        const __m512i c=bias?_mm512_set1_epi32(bias[8*(r*groups+g)+j]):
+                            _mm512_sub_epi32(_mm512_setzero_si512(),
+                                _mm512_dpbusd_epi32(_mm512_setzero_si512(),_mm512_set1_epi8(12),a));
+                        const __m512i v=_mm512_dpbusd_epi32(c,h?hi:lo,a);
                         acc[r][j]=_mm512_fmadd_ps(_mm512_cvtepi32_ps(v),scale[r],acc[r][j]);
                     }
                 }
@@ -100,14 +104,38 @@ static inline __attribute__((always_inline)) void k34_rows(float *out,int stride
         }
     }
 }
+/* One signed correction per dot4, reusable across all 16-output tiles
+ * in a work item, including the matching up projection. No FP changes. */
+static void k35_block(float *y,float *up,int stride,const int8_t *xq,const float *xs,const uint8_t *tile,
+                      int n,int I,int rows){
+    const int groups=I/32;
+    int32_t bias[2*112*8];
+    for(int r=0;r<n;r+=2){
+        int nr=n-r==1?1:2;
+        const int8_t *x=xq+r*I;
+        const float *s=xs+r*groups;
+        for(int i=0;i<groups*nr;i++){
+            __m256i v=_mm256_loadu_si256((const __m256i *)(x+32*i));
+            __m256i b=_mm256_dpbusd_epi32(_mm256_setzero_si256(),_mm256_set1_epi8(12),v);
+            _mm256_storeu_si256((__m256i *)(bias+8*i),_mm256_sub_epi32(_mm256_setzero_si256(),b));
+        }
+        for(int p=0;p<=(up!=NULL);p++){
+            const uint8_t *t=tile+p*16*groups*17;
+            float *out=(p?up:y)+r*stride;
+            if(nr==1) k34_rows(out,stride,x,s,t,groups,16,1,rows,up?2:1,bias);
+            else k34_rows(out,stride,x,s,t,groups,16,2,rows,up?2:1,bias);
+        }
+    }
+}
+
 static void k34_block(float *y,int stride,const int8_t *xq,const float *xs,const uint8_t *tile,
                       int n,int I,int rows,int width,int step){
     for(int r=0;r<n;r+=2){
         float *out=y+r*stride;
         const int8_t *x=xq+r*I;
         const float *s=xs+r*(I/32);
-#define K34_RUN(W) if(n-r==1) k34_rows(out,stride,x,s,tile,I/32,W,1,rows,step); \
-                   else k34_rows(out,stride,x,s,tile,I/32,W,2,rows,step)
+#define K34_RUN(W) if(n-r==1) k34_rows(out,stride,x,s,tile,I/32,W,1,rows,step,NULL); \
+                   else k34_rows(out,stride,x,s,tile,I/32,W,2,rows,step,NULL)
         if(width==16){ K34_RUN(16); }
         else if(width==8){ K34_RUN(8); }
         else { K34_RUN(4); }

@@ -18,7 +18,7 @@ typedef struct {
     double back, back_w, head, head_w;
     double brier_p, brier_h, lookup_time;
     int scored, lookups, matches, chosen, cold, probes;
-    int src;
+    int src,curve;
     float p[7], conf[7], estimate[7];
 } K31Cost;
 
@@ -64,15 +64,25 @@ static inline double k31_forward_cost(const SpecGate *g,int k){
     return (w*g->t[k+1]+3*base*(1+k*g->rho))/(w+3);
 }
 
+/* Fixed cost curve in seconds, fit on the r34 control + tile16 runs.
+ * The estimator is independent of CPU and SSD timing. The target still
+ * verifies every token. Mode 2 discounts the marginal cost by 8%. */
+static inline double k35_forward(const K31Cost *a,int k){
+    if(!a->curve) return k31_forward_cost(&a->gate,k);
+    static const double sec[8]={.955,1.397,1.865,2.296,2.815,3.406,3.772,4.163};
+    return a->curve==2?sec[0]+.92*(sec[k]-sec[0]):sec[k];
+}
 static inline int k31_best(const K31Cost *a,int src,const float *p,int n,
                            double proposal,double *best_rate){
     double product=1, tokens=1;
     int best=0;
-    *best_rate=1.0/(proposal+k31_forward_cost(&a->gate,0));
+    if(a->curve) proposal=.018;
+    *best_rate=1.0/(proposal+k35_forward(a,0));
     for(int k=1;k<=n;k++){
         product*=k31_probability(a,src,k-1,p[k-1]);
         tokens+=product;
-        double cost=proposal+k31_forward_cost(&a->gate,k)+(1-product)*a->back+(tokens-1)*a->head;
+        double cost=proposal+k35_forward(a,k)+(1-product)*(a->curve?.002:a->back)
+                    +(tokens-1)*(a->curve?.002:a->head);
         double rate=tokens/cost;
         if(rate>*best_rate){ best=k; *best_rate=rate; }
     }

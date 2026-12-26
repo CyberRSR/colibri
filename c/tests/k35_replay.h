@@ -1,0 +1,75 @@
+/* Replay ordered expert unions from a K31U1 trace. The same quantized
+ * synthetic inputs and complete wave outputs are used for each variant.
+ * Loading and reversible unpacking are outside the timed region. */
+#if defined(K31_ZEN4_KERNELS) && defined(__x86_64__)
+static int k35_replay(const char *base,const char *extra){
+    enum { LT=3584,MI=3072,N=128,S=LT*MI/32*17*3 };
+    static Model m;
+    FILE *f[2]={fopen(base,"rb"),fopen(extra,"rb")};
+    if(!f[0]||!f[1]) return 1;
+    k31_cpu_init(); k31_cpu_phase(1);
+    k31_cpu.block=128; k31_cpu.mode=1; k31_variant='I';
+    m.c.latent=LT; m.c.moe_inter=MI; m.c.index_hd=128;
+    m.c.situ_b1=4; m.c.situ_b2=25;
+    m.e_w1p=m.e_w2p=S/3/17*16;
+    m.e_w1s=m.e_w2s=S/3/17;
+    m.e_slot=S;
+    int wave[N],first[N],cnt[N],bank[N];
+    Slot slots[N]={0}, *sl[N];
+    uint8_t *raw[N],*tile[N];
+    int8_t *xq=malloc(N*8*LT),*gq=malloc(N*8*MI);
+    float *xs=falloc(N*8*LT/32),*gs=falloc(N*8*MI/32);
+    float *ref=falloc(N*8*LT),*out=falloc(N*8*LT);
+    if(!xq||!gq||!xs||!gs||!ref||!out) return 1;
+    for(int j=0;j<N;j++){
+        wave[j]=j; first[j]=8*j; sl[j]=slots+j;
+        if(posix_memalign((void**)&raw[j],4096,S+4096)||posix_memalign((void**)&tile[j],4096,S)) return 1;
+    }
+    puts("wave,experts,rows,variant,repeat,ms");
+    int n,w=0;
+    while(scanf("%d",&n)==1){
+        if(n<1||n>N) return 1;
+        int rows=0;
+        for(int j=0;j<n;j++){
+            int id,pad; unsigned crc,orig;
+            if(scanf("%d%d%d%d%x%x",bank+j,&id,cnt+j,&pad,&crc,&orig)!=6||
+               (unsigned)bank[j]>1||(unsigned)id>=82432||(unsigned)pad>4095||
+               cnt[j]<1||cnt[j]>8) return 1;
+            rows+=cnt[j];
+            FILE *src=f[bank[j]];
+            if(fseeko(src,(long long)id*S,SEEK_SET)||fread(tile[j],1,S,src)!=S||
+               k34_crc(tile[j],S)!=crc) return 2;
+            sl[j]->base=raw[j]+pad;
+            k34_transform(tile[j],sl[j]->base,LT,MI,16,1);
+            if(k34_crc(sl[j]->base,S)!=orig) return 3;
+        }
+        for(int i=0;i<n*8*LT;i++) xq[i]=(int8_t)((int)(next_bits()%255)-127);
+        for(int i=0;i<n*8*LT/32;i++) xs[i]=(next_bits()%1000+1)*1e-5f;
+        /* native, r34 mix, all tiled, all with bias, singles with bias */
+        for(int repeat=-1;repeat<5;repeat++) for(int p=0;p<5;p++){
+            int mode=repeat<0?p:(w+repeat+p)%5;
+            k35_kernel=mode<3?0:mode-2;
+            for(int j=0;j<n;j++){
+                sl[j]->tile=(mode>=2||(mode==1&&!bank[j]))?16:0;
+                sl[j]->buf=sl[j]->tile?tile[j]:sl[j]->base;
+            }
+            size_t bytes=n*8*LT*sizeof(float);
+            memset(out,0xa5,bytes);
+            double t=now_s();
+            k3_wave(&m,wave,n,sl,first,cnt,xq,xs,NULL,NULL,gq,gs,out);
+            double ms=(now_s()-t)*1e3;
+            if(repeat<0&&!p) memcpy(ref,out,bytes);
+            else if(memcmp(ref,out,bytes)){
+                fprintf(stderr,"K35 output mismatch wave=%d mode=%d\n",w,mode);
+                return 4;
+            }
+            if(repeat>=0) printf("%d,%d,%d,%d,%d,%.6f\n",w,n,rows,mode,repeat,ms);
+        }
+        w++; fflush(stdout);
+    }
+    for(int j=0;j<N;j++){ compat_aligned_free(raw[j]); compat_aligned_free(tile[j]); }
+    free(xq); free(gq); free(xs); free(gs); free(out); free(ref);
+    fclose(f[0]); fclose(f[1]);
+    return !w||!feof(stdin)||ferror(stdin);
+}
+#endif

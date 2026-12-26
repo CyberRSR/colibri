@@ -674,6 +674,7 @@ static int k31_choose(Model *m,int tk,int pos,int room,int *d,int n,double start
         }
     }
     /* Refresh rarely used depths, without crossing the configured floor. */
+    if(a->curve) return best;
     if(best<n&&++a->gate.picks[SPEC_SRC_MTP]%SPEC_PROBE==0){ best++; a->probes++; }
     else if(best&&a->gate.since_plain>=SPEC_REFRESH){ best=0; a->probes++; }
     return best;
@@ -751,7 +752,11 @@ static float *k3d_step(Model *m, int tk, int pos, int room){
 static void k3d_stats_reset(void){
     K3Draft *g=&g_k3d;
     k32_partial=k32_replayed=k32_router_calls=k32_router_wide=0;
-    if(g->stats) k31_cost_init(&g->timing);
+    if(g->stats){
+        k31_cost_init(&g->timing);
+        if(g->cost) g->timing.curve=k31_option("K3_DRAFT_CURVE",2);
+        if(g->timing.curve) fprintf(stderr,"[K35-DRAFT] curve=%d\n",g->timing.curve);
+    }
     g->depth=g->adapt&&g->max_n>3?3:g->max_n;
     g->rejected=g->cooldown=0;
     g->grows=g->shrinks=g->skipped=0;

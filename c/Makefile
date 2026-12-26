@@ -2179,7 +2179,7 @@ tests/test_k3_mla_scores$(EXE): tests/test_k3_mla_scores.c kimi_k3.c $(VK_OBJ)
 tests/test_k3_dsa$(EXE): tests/test_k3_dsa.c kimi_k3.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
-tests/test_k31_decode$(EXE): tests/test_k31_decode.c tests/k34_sample.h kimi_k3.c k31_cache.h k31_io.h compat.h k31_cpu.h k31_pages.h k31_wave.h k31_decode.h k31_zen4.h k34_layout.h k34_sidecar.h evidence_digest.h k3_draft.h $(VK_OBJ) $(MIMO_OMP_OBJ)
+tests/test_k31_decode$(EXE): tests/test_k31_decode.c tests/k34_sample.h tests/k35_replay.h k31_draft_cost.h kimi_k3.c k31_cache.h k31_io.h compat.h k31_cpu.h k31_pages.h k31_wave.h k31_decode.h k31_zen4.h k34_layout.h k34_sidecar.h evidence_digest.h k3_draft.h $(VK_OBJ) $(MIMO_OMP_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $(K31_TEAM_FLAGS) $< $(VK_OBJ) $(MIMO_OMP_OBJ) -o $@ $(NOCUDA_LDFLAGS) $(MIMO_OMP_LDFLAGS)
 
 # a decode row's MLA core at Kimi K3.1 Pro's widths: its time, phase by phase, and its bytes

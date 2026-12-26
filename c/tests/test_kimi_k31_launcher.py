@@ -19,7 +19,7 @@ class LauncherTests(unittest.TestCase):
             root = Path(tmp)
             (root / "tools").mkdir()
             shutil.copyfile(SCRIPT, root / "tools" / SCRIPT.name)
-            (root / "kimi_k3.exe").write_bytes(b"dsa_config K3_CHAIN_LAYERS K3_TILE_ROOT")
+            (root / "kimi_k3.exe").write_bytes(b"dsa_config K3_CHAIN_LAYERS K3_TILE_ROOT K3_TILE_EXTRA K3_DRAFT_CURVE")
             (root / "coli_cuda_k3.dll").write_bytes(b"k3cu_dsa_mask k3cu_draft_begin k3cu_chain_ready "
                 b"k3cu_chain_kda k3cu_chain_mla k3cu_chain_pick k3cu_chain_route")
             (root / "coli_cuda.dll").touch()
@@ -43,6 +43,11 @@ class LauncherTests(unittest.TestCase):
             probe = r"""
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
 function python {
+    if ($env:TEST_K35) {
+        @($env:K3_TILE_KERNEL,$env:K3_DRAFT_CURVE,[string]$env:K3_TILE_EXTRA) | ConvertTo-Json -Compress
+        $global:LASTEXITCODE = 0
+        return
+    }
     if ($env:TEST_K34) {
         @($env:K3_TILE_ROOT,$env:K3_TILE_STATS,$env:K3_MX_KERNEL,$env:K3_EARLY_PAGES,
           [string]$env:K3_TILE_TEST_DIR) | ConvertTo-Json -Compress
@@ -128,6 +133,15 @@ function python {
         self.assertEqual(self.launch(TEST_K31_CACHE="1",K3_CACHE_POLICY="1"),["0","0","0","20","1"])
         opts = "-CacheBalance 2 -CachePolicy 1 -CacheStats 1 -ReadAheadGB 8.5 -ReadAheadCache 0"
         self.assertEqual(self.launch(opts,TEST_K31_CACHE="1"),["2","1","1","8.5","0"])
+
+    def test_r35(self):
+        import hashlib
+        root=hashlib.sha256(b"test").hexdigest()
+        flags=f"-TileRoot '{root}' -TileKernel 1 -DraftCurve 2 -ReadAheadGB 0"
+        self.assertEqual(self.launch(flags,mirrors=3,TEST_K35="1",TEST_K34="1",K3_TILE_EXTRA="stale"),
+                         ["1","2",""])
+        self.assertEqual(self.launch(mirrors=3,TEST_K35="1",K3_TILE_KERNEL="1",K3_DRAFT_CURVE="2"),
+                         ["0","0",""])
 
     def test_r34(self):
         import hashlib

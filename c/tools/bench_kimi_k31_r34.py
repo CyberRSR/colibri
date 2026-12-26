@@ -106,7 +106,7 @@ def layout_stats(log,cfg,result):
     if root:
         head=fields(index[0])
         if (head["root"]!=root or head["staged"]!="0" or not counts["tiled"] or
-                not 0<counts["checked"]<=int(head["records"])):
+                not 0<counts["checked"]<=int(head["records"])+result.get("extension_records",0)):
             raise ValueError("Missing, staged or different tile records")
     elif counts["tiled"] or counts["checked"]:
         raise ValueError("Unexpected tiles in native control")
