@@ -1,5 +1,22 @@
 # Kimi K3.1 Pro r34 • Windows / 7950X3D / RTX 4090
 
+## Sync the tested tile16 files
+
+The selected profile uses kernel I. Both tile profiles use the same two
+files and require all 188 original shards on **each** drive. The extra
+4,096 experts cover only part of decode. Prefill uses the original tensors.
+
+Stop Kimi and run `SYNC-R34-TILE16.cmd --dry-run` for a read-only SHA256
+comparison or `SYNC-R34-TILE16.cmd` to synchronize. The source is
+`D:\AI\Models\Kimi-K3.1-Pro\r34-tile16`. Its index must match the measured
+root `906f9783af13f39a449c5d6ffe1c808599e59e47eb1f0497a2d79019f966211b`.
+The script checks the source data digest and all target paths before
+making changes. It deletes obsolete copies of `hot.bin` or `hot.idx`
+individually before copying to E, F and C, then verifies each new file
+before renaming it. Matching files are skipped. D stays read-only.
+Rerun the same command after an interruption. Keep 4 GiB free after the copy.
+For a different tile set, the original `COPY-R34.cmd` only fills missing files.
+
 ## Run the full comparison
 
 Use an isolated r34 directory. Leave the existing model, draft, dense cache and installed launcher in place. Stop the model server before the benchmark. No weights are included in the ZIP.

@@ -43,7 +43,8 @@ def package(exe, output, k3_cuda):
                  "tools/bench_kimi_k31_r30.py", "tools/bench_kimi_k31_r30_disks.py",
                  "tools/bench_kimi_k31_r31.py", "tools/k31_cache_replay.py",
                  "tools/bench_kimi_k31_r32.py", "tools/bench_kimi_k31_r33.py", "tools/bench_kimi_k31_r34.py",
-                 "tools/k34_pack.py", "tools/k34_sample.py", "tools/k34_copy.py", "tools/k34_reads.py", "openai_server.py"):
+                 "tools/k34_pack.py", "tools/k34_sample.py", "tools/k34_copy.py", "tools/k34_sync.py",
+                 "tools/k34_reads.py", "openai_server.py"):
         files[name] = ROOT / "c" / name
     for name in ("docs/kimi_k3.md", "docs/kimi_k31_4090.md"):
         files[name] = ROOT / name
@@ -67,7 +68,7 @@ def package(exe, output, k3_cuda):
                  "RUN-R30-TESTS.cmd", "RUN-R30-SMOKE.cmd", "RUN-R30-ROUTES.cmd",
                  "RUN-R30-DISKS.cmd", "RESUME-R30.cmd", "RUN-R31-TESTS.cmd", "RESUME-R31.cmd",
                  "RUN-R32-TESTS.cmd", "RESUME-R32.cmd", "RUN-R33-TESTS.cmd", "RESUME-R33.cmd",
-                 "RUN-R34-TESTS.cmd", "RESUME-R34.cmd", "COPY-R34.cmd"):
+                 "RUN-R34-TESTS.cmd", "RESUME-R34.cmd", "COPY-R34.cmd", "SYNC-R34-TILE16.cmd"):
         files[name] = Path(__file__).with_name(name)
     test = exe.parent / "tests" / "test_k31_decode.exe"
     if not test.is_file() or any(key not in test.read_bytes() for key in (b"[K31-STREAM]",b"verify16",b"pack16")):
@@ -122,7 +123,7 @@ def package(exe, output, k3_cuda):
                  "tools/bench_kimi_k31_r32.py", "RUN-R32-TESTS.cmd", "RESUME-R32.cmd",
                  "tools/bench_kimi_k31_r33.py", "RUN-R33-TESTS.cmd", "RESUME-R33.cmd",
                  "tools/bench_kimi_k31_r34.py", "tools/k34_pack.py", "tools/k34_sample.py", "tools/k34_copy.py", "tools/k34_reads.py",
-                 "RUN-R34-TESTS.cmd", "RESUME-R34.cmd", "COPY-R34.cmd",
+                 "tools/k34_sync.py", "RUN-R34-TESTS.cmd", "RESUME-R34.cmd", "COPY-R34.cmd", "SYNC-R34-TILE16.cmd",
                  "docs/experiments/kimi-k31-coding-r30/cpp.txt",
                  "docs/experiments/kimi-k31-coding-r30/cpp-reference.json"):
         info.append(f"{hashlib.sha256(data[name]).hexdigest()}  {name}")

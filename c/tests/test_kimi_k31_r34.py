@@ -13,6 +13,7 @@ import bench_kimi_k31_r34 as r
 import bench_kimi_k31_r27 as b
 import k34_pack as pack
 import k34_copy
+import k34_sync
 
 
 class Bench34(unittest.TestCase):
@@ -106,6 +107,79 @@ class Bench34(unittest.TestCase):
             (self.folder/pack.INDEX).write_bytes(b"short")
             with self.assertRaisesRegex(ValueError,"Truncated"):
                 pack.validate(self.folder,hashlib.sha256(b"short").hexdigest())
+
+    def sync_fixture(self):
+        source = self.folder/"source"/pack.SUBDIR
+        target = self.folder/"mirror"
+        dest = target/pack.SUBDIR
+        for folder in (source, dest):
+            folder.mkdir(parents=True)
+            for i in range(188):
+                (folder.parent/f"{i}.safetensors").touch()
+        data = b"d"*128
+        index = (pack.HEADER.pack(pack.MAGIC,1,len(data)) + pack.ENTRY.pack(1,2,3,4,8)
+                 + hashlib.sha256(data).digest())
+        (source/pack.DATA).write_bytes(data)
+        (source/pack.INDEX).write_bytes(index)
+        (dest/pack.DATA).write_bytes(b"o"*128)
+        (dest/"unrelated.bin").write_bytes(b"keep")
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(pack,"SIZE",len(data)))
+        stack.enter_context(patch.object(k34_sync,"check_idle"))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        root = hashlib.sha256(index).hexdigest()
+        return source,target,dest,root
+
+    def test_sync_replace_before_copy(self):
+        source,target,dest,root = self.sync_fixture()
+        (dest/pack.INDEX).write_bytes(b"stale")
+        k34_sync.copy(source,[target],True,replace_root=root)
+        self.assertEqual((dest/pack.DATA).read_bytes(),b"o"*128)
+        install = k34_sync.install
+        def guarded(src,path,digest):
+            self.assertFalse(path.exists())
+            self.assertEqual(path.parent,dest)
+            install(src,path,digest)
+        with patch.object(k34_sync,"install",side_effect=guarded) as write:
+            k34_sync.copy(source,[target],replace_root=root)
+            k34_sync.copy(source,[target],replace_root=root)
+            self.assertEqual(write.call_count,2)
+        self.assertEqual(pack.validate(dest,root,full=True),1)
+        self.assertEqual(pack.validate(source,root,full=True),1)
+        self.assertEqual((dest/"unrelated.bin").read_bytes(),b"keep")
+        self.assertEqual(len(k34_sync.shards(target)),188)
+
+    def test_sync_preflight_rejects_bad_source_alias_and_bad_mirror(self):
+        source,target,dest,root = self.sync_fixture()
+        for targets,pinned in [([target],"0"*64),([target,source.parent],root),
+                               ([target,self.folder/"missing"],root)]:
+            with self.assertRaises(ValueError):
+                k34_sync.copy(source,targets,replace_root=pinned)
+        (source/pack.DATA).write_bytes(b"x"*128)
+        with self.assertRaisesRegex(ValueError,"SHA256"):
+            k34_sync.copy(source,[target],replace_root=root)
+        self.assertEqual((dest/pack.DATA).read_bytes(),b"o"*128)
+        self.assertFalse((dest/pack.INDEX).exists())
+
+    def test_sync_no_space_or_hardlink(self):
+        source,target,dest,root = self.sync_fixture()
+        with patch.object(k34_sync,"RESERVE",2**63), self.assertRaisesRegex(ValueError,"space"):
+            k34_sync.copy(source,[target],replace_root=root)
+        self.assertEqual((dest/pack.DATA).read_bytes(),b"o"*128)
+        (dest/pack.INDEX).hardlink_to(source/pack.INDEX)
+        with self.assertRaisesRegex(ValueError,"single regular"):
+            k34_sync.copy(source,[target],replace_root=root)
+        self.assertEqual((dest/pack.DATA).read_bytes(),b"o"*128)
+
+    def test_sync_failed_copy_can_be_retried(self):
+        source,target,dest,root = self.sync_fixture()
+        with patch.object(k34_sync.shutil,"copyfileobj",side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            k34_sync.copy(source,[target],replace_root=root)
+        self.assertFalse((dest/pack.DATA).exists())
+        self.assertFalse(list(dest.glob("*.partial")))
+        k34_sync.copy(source,[target],replace_root=root)
+        self.assertEqual(pack.validate(dest,root,full=True),1)
 
     def test_paired(self):
         args=self.options()
