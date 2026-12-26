@@ -27,7 +27,7 @@ R25 = runpy.run_path(str(SUITE / "bench.py"))
 digest = R25["digest"]
 TASKS = {"py": 1536, "ts": 1024, "sql": 2048}
 CPP_VERSION = "r30-cpp"
-PAIRED_VERSIONS = ("r31", "r32", "r33")
+PAIRED_VERSIONS = ("r31", "r32", "r33", "r34")
 CPP_VERSIONS = (CPP_VERSION, *PAIRED_VERSIONS)
 CPP_SUITE = SUITE.parent / "kimi-k31-coding-r30"
 CPP_TASKS = {"cpp": 2048, "py": TASKS["py"]}
@@ -419,6 +419,9 @@ def parse(log, raw, cfg, task, limit, dump=None):
     if "K3_CHAIN_LAYERS" in cfg:
         from bench_kimi_k31_r33 import chain_stats
         result.update(chain_stats(log, cfg, result))
+    if "K3_TILE_STATS" in cfg:
+        from bench_kimi_k31_r34 import layout_stats
+        result.update(layout_stats(log,cfg,result))
     return result
 
 
@@ -512,7 +515,8 @@ def save_report(folder, plan, rows, status, rejected=None):
              "C++ reference r29.1, Python reference r25, Python smoke r28.1." if version in CPP_VERSIONS else
              "Reference hashes: r25 results.csv " + ("(32-token smoke uses r28.1)." if version == "r29"
                                                        else "(32-token smoke uses first local run)."),
-             "First profile is the local baseline. " + ("stock uses r32.1 autoI." if version == "r33"
+             "First profile is the local baseline. " + ("stock uses r33 chain48 with the same page policy as challengers." if version == "r34"
+                                                        else "stock uses r32.1 autoI." if version == "r33"
                                                         else "stock uses r31.1 settings." if version == "r32"
                                                         else "stock uses r30.1 settings." if version == "r31"
                                                         else "stock uses r29.1 settings." if version == CPP_VERSION
@@ -564,12 +568,15 @@ def save_report(folder, plan, rows, status, rejected=None):
     if version in PAIRED_VERSIONS and rows:
         from bench_kimi_k31_r31 import cache_report
         lines += cache_report(folder, rows)
-    if version in ("r32","r33") and rows:
+    if version in ("r32","r33","r34") and rows:
         from bench_kimi_k31_r32 import placement_report
         lines += placement_report(folder, rows)
-    if version == "r33" and rows:
+    if version in ("r33","r34") and rows:
         from bench_kimi_k31_r33 import chain_report
         lines += chain_report(folder, rows)
+    if version=="r34" and rows:
+        from bench_kimi_k31_r34 import layout_report
+        lines += layout_report(folder,rows)
     write(folder / "summary.log", "\n".join(lines) + "\n")
     if rows:
         with (folder / "results.tmp").open("w", encoding="utf-8", newline="") as out:
@@ -659,12 +666,15 @@ def write_recommendation(folder, plan, rows, rejected, checks, *, selected=None,
     if version in PAIRED_VERSIONS:
         values.update(ReadAheadGB=cfg["K3_READAHEAD_GB"], CacheBalance=cfg["K3_CACHE_BALANCE"],
                       CachePolicy=cfg["K3_CACHE_POLICY"], CacheStats=cfg["K3_CACHE_STATS"])
-    if version in ("r32","r33"):
+    if version in ("r32","r33","r34"):
         from bench_kimi_k31_r32 import PS_FLAGS as VRAM_FLAGS
         values.update({k:cfg[v] for k,v in VRAM_FLAGS.items()})
-    if version == "r33":
+    if version in ("r33","r34"):
         from bench_kimi_k31_r33 import PS_FLAGS as CHAIN_FLAGS
         values.update({k:cfg[v] for k,v in CHAIN_FLAGS.items()})
+    if version == "r34":
+        values.update(EarlyPages=cfg["K3_EARLY_PAGES"], TileStats=cfg["K3_TILE_STATS"],
+                      TileRoot="'"+cfg.get("K3_TILE_ROOT","")+"'")
     flags = " ".join(f"-{k} {v}" for k, v in values.items())
     metric = "C++ " if version in CPP_VERSIONS else ""
     lines = [
@@ -815,6 +825,8 @@ def execute(args, folder, job, cfg, tell):
                 for line in proc.stderr:
                     err.write(line)
                     err.flush()
+                    if getattr(args,"version",None)=="r34" and b"[K31-PAGES] ordinary allocation fallback" in line:
+                        raise args.suite.PagesUnavailable(line.decode().strip())
                     if b"[tok " in line or b"prefill done" in line or b"init done" in line:
                         tell(tag + " " + line.decode("utf-8", errors="replace").strip())
                 rc = proc.wait()
@@ -855,6 +867,11 @@ def main(args):
         plan_path = folder / "plan.json"
     print(f"{version}: {len(schedule)} runs, {', '.join(chosen)}, weights {args.splits}", flush=True)
     hashes = preflight(args)
+    if version=="r34":
+        args.suite.check_tiles(args,chosen)
+        if any(c["K3_TILE_ROOT"] for c in chosen.values()):
+            verifier=args.exe.with_name("test_k31_decode.exe")
+            hashes[verifier.name]=digest(verifier)
     plan = dict(profiles=chosen, jobs=[list(j) for j in schedule], hashes=hashes, splits=args.splits,
                 model=str(args.model), mirrors=args.mirrors, draft=str(args.draft), cache=str(args.cache),
                 check_logits=args.check_logits, ram_bandwidth_gbs_assumed=75,
@@ -975,10 +992,12 @@ def main(args):
                        else "summary.log and results.csv")
             if version in PAIRED_VERSIONS and full_speed:
                 outputs = "summary.log, coding.csv, results.csv, layers.csv, pairs.csv and context.csv"
-            if version in ("r32","r33"):
+            if version in ("r32","r33","r34"):
                 outputs += ", vram.csv and projections.csv"
             if version == "r33":
                 outputs += ", chain.csv and dsa.csv" if full_speed else ", chain.csv"
+            if version == "r34":
+                outputs += ", chain.csv and layout.csv"
             tell(status + ". Share " + outputs + " from this session.")
             return 2 if rejected else 0
         except (KeyboardInterrupt, Exception) as e:

@@ -4,7 +4,7 @@
 #ifndef K31_PAGES_H
 #define K31_PAGES_H
 static struct {
-    int gb;
+    int gb,early;
     size_t page, stride, limit;
     _Atomic size_t live, peak, released;
     _Atomic int error;
@@ -13,6 +13,9 @@ static struct {
 
 static double k31_pages_init(size_t bytes){
     k31_lp.gb=k31_option("K3_LARGE_PAGES_GB",1024);
+    /* Acquire the small fixed pool before CUDA pins the first 64 GiB. */
+    k31_lp.early=k31_lp.gb>0&&k31_lp.gb<=16&&k31_option("K3_EARLY_PAGES",1);
+    if(k31_lp.early) fprintf(stderr,"[K34-PAGES] large pages before GPU staging\n");
     if(!k31_lp.gb) return 0;
 #ifdef _WIN32
     size_t page=k31_lp.page=GetLargePageMinimum();

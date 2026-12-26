@@ -64,7 +64,7 @@
  *   K3_MX_DECODE=0|1     K3.1 small CPU expert waves on AVX2/FMA (default 1)
  *   K3_CPU_DECODE=0|1    K3.1 small int4 CPU batches and SIMD router picks (default 1)
  *   K3_I4_ROWS=4|8       K3.1 specialized dense INT4 row cap (default 4)
- *   K3_MX_KERNEL=A..I    K3.1 small MXFP4 kernel experiment (default A)
+ *   K3_MX_KERNEL=A..K    K3.1 small MXFP4 kernel experiment (default A)
  *   K3_KDA_COMPACT=1     one working state and exact rank-one updates for draft rollback
  *   K3_ROUTER_BATCH=1    widen each BF16 router weight once for 1..8 decode rows
  *   K3_SHARED_LAYERS=N   cap prioritised resident triples (0 = all if shared enabled)
@@ -214,6 +214,7 @@ static int k31_read_mib,k31_disk_stats;
 #include "tok.h"
 #include "quant.h"
 #include "k31_decode.h"
+#include "k34_layout.h"
 #include "exp_f.h"
 #include "k3_vision.h"   /* Kimi K3.1's vision tower: a picture's rows for the language model (images) */
 #ifdef COLI_CUDA
@@ -336,6 +337,7 @@ typedef struct { int eid; uint8_t *buf, *base; uint64_t used; int pinned;
                  int busy;           /* the MoE step being computed still needs it (k3_moe_waves) */
                  int li;              /* the layer it was read for */
                  int large;            /* owned MEM_LARGE_PAGES mapping, travels with base */
+                 int tile;             /* zero for the original checkpoint bytes */
                  int pin_ok, pin_mem; /* pin budget class (1 cache, 2 prompt pool) travels with base.
                                        * pin_mem marks a GPU allocation instead of posix_memalign. */
                  int ra;              /* 1: prompt read-ahead, 2: ready expert in a spare pool slot */
@@ -2741,8 +2743,8 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
         if(rows&&*rows&&strcmp(rows,"4")&&strcmp(rows,"8")){
             fprintf(stderr,"K3_I4_ROWS must be 4 or 8\n"); exit(1);
         }
-        if(kernel&&*kernel&&(kernel[1]||*kernel<'A'||*kernel>'I')){
-            fprintf(stderr,"K3_MX_KERNEL must be A through I\n"); exit(1);
+        if(kernel&&*kernel&&(kernel[1]||*kernel<'A'||*kernel>'K')){
+            fprintf(stderr,"K3_MX_KERNEL must be A through K\n"); exit(1);
         }
         char selected='A';
 #ifdef K31_ZEN4_KERNELS
@@ -4117,6 +4119,7 @@ static void cache_promote(Model *m,int li,Slot *dst,Slot *loaded){
     cache_index(m,li,dst);
 }
 #include "k31_cache.h"
+#include "k34_sidecar.h"
 /* A reader's own handles (Windows): opened on first use, each file's unbuffered and buffered one
  * and its copy's (k3_mirror.h) -- reads through one synchronous Windows handle are serialized by
  * its file object's lock, so readers sharing the engine's descriptors read one expert of a shard at
@@ -4213,10 +4216,11 @@ static void k3_ck_slot(Model *m, Slot *s, int li, int eid, int j, const char *wh
 /* slot s's memory (its first read): pinned for the GPU's copies while there is some, else 4 KiB-aligned */
 static void k3_slot_base(Model *m, Slot *s){
     if(s->base) return;
+    if(k31_lp.early&&k31_large_slot(s)) return;
 #ifdef COLI_K3_CUDA
     if(s->pin_ok&&g_k3g_on&&(s->base=k3_pin_bytes((size_t)m->e_slot+8192,s->pin_ok==2))){ s->pin_mem=1; return; }
 #endif
-    if(k31_large_slot(s)) return;
+    if(!k31_lp.early&&k31_large_slot(s)) return;
     if(posix_memalign((void**)&s->base,4096,(size_t)m->e_slot+8192)){
         fprintf(stderr,"OOM expert slot\n"); exit(1); }
 }
@@ -4232,6 +4236,18 @@ static void k3_expert_window(const Model *m, const ERef *er, int64_t *a0, int64_
 }
 static void expert_read_h0(Model *m, int li, int eid, Slot *s, K3Own *own, int part, int64_t lo, int64_t nb){
     k3_slot_base(m,s);
+#if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
+    if(part&&s->tile){
+        int copy=part>=100?part-100:part-1;
+        int64_t pos=(k34.ordinal[li][eid]-1)*m->e_slot;
+        if(!own||pos<0||copy<0||copy>=4||lo<0||nb<=0||lo+nb>m->e_slot||
+           ((lo|nb|(intptr_t)s->base)&4095)){
+            fprintf(stderr,"[K34] invalid aligned piece\n"); fflush(stderr); _exit(2);
+        }
+        k3_win_read(own,k34.file[copy],s->base+lo,nb,pos+lo,"K34 tile");
+        return;
+    }
+#endif
     ERef *er=&m->eref[(int64_t)li*m->c.n_experts+eid];
     int64_t sizes[6]={m->e_w1p,m->e_w1s,m->e_w2p,m->e_w2s,m->e_w1p,m->e_w1s};
     if(er->fd[0]<0){ fprintf(stderr,"[K3] expert L%d E%d missing on disk\n",li,eid); exit(1); }
@@ -4509,7 +4525,16 @@ static void *k3_io_main(void *arg){
         if(--j.s->qparts>0) continue;
         if(j.part){   /* all pieces landed */
             const ERef *er=&a.m->eref[(int64_t)j.li*a.m->c.n_experts+j.eid];
-            j.s->buf=j.s->base+(er->off[0]&4095); j.s->li=j.li;
+            j.s->buf=j.s->base+(j.s->tile?0:(er->off[0]&4095)); j.s->li=j.li;
+#if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
+            if(j.s->tile&&!k34.seen[j.li][j.eid]){
+                /* The slot stays LOADING until its first read passes.
+                 * Do not block unrelated readers on the checksum. */
+                pthread_mutex_unlock(&g_io.mx);
+                k34_check(j.s,j.li,j.eid);
+                pthread_mutex_lock(&g_io.mx);
+            }
+#endif
             if(g_k3_check){ j.s->ck=k3_ck_bytes(j.s->buf,(size_t)a.m->e_slot); j.s->ck_li=j.li; j.s->ck_eid=j.eid; }
         }
         atomic_store_explicit(&j.s->state,K3S_READY,memory_order_release);
@@ -4762,6 +4787,7 @@ static int k3_io_room(int d, int p, unsigned need){
  * copies on other drives (K3_MIRROR): a job per drive, the read's k-th piece on the k-th drive. */
 static void k3_io_submit_left(Model *m, Slot *s, int li, int eid, int prefetch,int left){
     if(!g_io.started) k3_io_start(m);
+    s->tile=0;
     if(!g_io.nth){
         expert_read_h(m,li,eid,s,NULL);
         atomic_store_explicit(&s->state,K3S_READY,memory_order_release);
@@ -4777,6 +4803,13 @@ static void k3_io_submit_left(Model *m, Slot *s, int li, int eid, int prefetch,i
     drv[0]=fi>=0?g_io.drive_of[fi]:0;
     for(int r=0;r<nrep;r++) drv[r+1]=g_io.mdrive_of[r][fi];
     int64_t a0=0, pad=0, dlen=0, want=0;
+#if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
+    if(k34.enabled&&k34.decode&&nrep==3&&k34.ordinal[li][eid]){
+        s->tile=16;
+        a0=(k34.ordinal[li][eid]-1)*m->e_slot;
+        dlen=want=m->e_slot;
+    }else
+#endif
     if(nway>1) k3_expert_window(m,er,&a0,&pad,&dlen,&want);
     atomic_store_explicit(&s->state,K3S_LOADING,memory_order_relaxed);
     pthread_mutex_lock(&g_io.mx);
@@ -4928,6 +4961,24 @@ static void k3_io_wait_slot(Model *m, Slot *s){
     while(!slot_ready(s)) pthread_cond_wait(&g_io.done,&g_io.mx);
     pthread_mutex_unlock(&g_io.mx);
     m->t_eload+=now_s()-t0;
+}
+
+/* Prompt kernels (including the GPU feeder) only accept native tensors.
+ * Drain speculative reads and retire tiled contents before a new prompt.
+ * Allocations and native history pins stay in their original slots. */
+static void k34_prompt(Model *m){
+    if(!k34.enabled) return;
+    for(int l=1;l<m->c.n_layers;l++){
+        LCache *lc=m->ecache+l;
+        for(int i=0;i<lc->n;i++){
+            Slot *s=lc->s+i;
+            if(!s->tile) continue;
+            k3_io_wait_slot(m,s);
+            if(s->busy){ fprintf(stderr,"[K34] busy across turns\n"); exit(2); }
+            cache_unindex(m,l,s);
+            s->eid=-1; s->tile=s->pref=0; s->used=0;
+        }
+    }
 }
 
 /* ---------- the prefetcher (K3_PREFETCH, decode steps) ----------------------------
@@ -5427,6 +5478,13 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
     const double start=stats?now_s():0;
 #if defined(__AVX2__) && defined(__FMA__)
     if(!G){
+        if(k34.decode&&k34.stats){
+            for(int i=0;i<nw;i++){
+                int j=wave[i];
+                if(sl[j]->tile) k34.tiled++; else k34.native++;
+                if(cnt[j]==1) k34.one++; else if(cnt[j]==2) k34.two++; else k34.many++;
+            }
+        }
         const K31Wave a={m,wave,first,cnt,sl,XQ,XS,GQ,GS,Y,LT,MI,BR,upb,dnb,sample};
         k31_small_run(&a,nw,k31_cpu.mode);
         if(stats) k31_wave_end(start,threads,nw,1,sample,m->e_slot);
@@ -7637,6 +7695,9 @@ static float *step_chunk_ex(Model *m, const int *ids, int pos0, int C,
                             int *cancelled){
     Cfg *c=&m->c; int D=c->hidden;
     if(cancelled) *cancelled=0;
+    if(k34.enabled&&k34.decode&&(C>8||!k3_waves_on())){
+        fprintf(stderr,"[K34] tiled decode requires CPU waves of at most eight rows\n"); exit(2);
+    }
     if(!m->mux_rows&&k3_kv_grow_on()) k3_kv_need(m,pos0+C);   /* the rows this step is about to write */
     k31_spare_step(m,C);
     if(m->cache_ctl&&m->cache_ctl->decode&&k3_waves_on()) k31_cache_block(m,pos0,C);
@@ -9091,6 +9152,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     int *ids=NULL, np=0; float *lo=NULL; K3ReqClock clk; K3ReqChat ci;
     K3ServePoll poll={q->id,0};
     k3_unpark(m);   /* a conversation the last request parked: back first */
+    k34_prompt(m);
     k31_cpu_phase(0); k31_disk_begin(m);
     int started=k3_serve_start(m,T,q,&ids,&np,&lo,&clk,&ci,&poll);
     k31_cpu_report(); k31_pages_report(m); k31_disk_report(m,"prefill");
@@ -9107,6 +9169,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     k31_prefetch_stats_reset(m);
     K31Reads reply_reads; k31_reads(m,&reply_reads);
     k31_cache_begin(m,NULL);
+    k34_begin();
     k32_start();
     k3d_stats_reset();
     for(int s=0;s<q->max_tok&&!cancelled;s++){
@@ -9191,6 +9254,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     k31_reads_report(m,&reply_reads);
     k32_stop();
     k31_cache_end(m,g_k3ra_n);
+    k34_end();
     k3_io_drives_report("the turn's prompt",&clk.io0,&io_reply);
     k3_io_drives_report("the turn's reply",&io_reply,NULL);
     k31_io_report();
@@ -9516,6 +9580,7 @@ int main(int argc, char **argv){
 #ifdef COLI_CUDA
     k3_cu_tier_start(&m);      /* COLI_CUDA=1 with no Vulkan tier: the same tier on the CUDA device */
 #endif
+    k34_open(&m,snap);
     if(getenv("K3_TRACE")){
         m.trace=fopen(getenv("K3_TRACE"),"wb");
         if(!m.trace){ perror(getenv("K3_TRACE")); return 1; }
@@ -9681,6 +9746,7 @@ int main(int argc, char **argv){
     k31_prefetch_stats_reset(&m);
     K31Reads decode_reads; k31_reads(&m,&decode_reads);
     k31_cache_begin(&m,getenv("K3_CACHE_TRACE"));
+    k34_begin();
     k32_start();
     k3d_stats_reset();
     char buf[512];
@@ -9759,6 +9825,7 @@ int main(int argc, char **argv){
     k31_reads_report(&m,&decode_reads);
     k32_stop();
     k31_cache_end(&m,g_k3ra_n);
+    k34_end();
     if(m.pf_stats) fprintf(stderr,"[K31-TIME] startup_s=%.4f tokenize_s=%.4f first_token_s=%.4f\n",
                            encode_start-cli_start,encode_end-encode_start,first_token);
     k3_io_drives_report("the decode",&io_decode,NULL);

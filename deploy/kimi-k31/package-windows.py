@@ -42,7 +42,8 @@ def package(exe, output, k3_cuda):
                  "tools/bench_kimi_k31_r28_sessions.py", "tools/bench_kimi_k31_r29.py",
                  "tools/bench_kimi_k31_r30.py", "tools/bench_kimi_k31_r30_disks.py",
                  "tools/bench_kimi_k31_r31.py", "tools/k31_cache_replay.py",
-                 "tools/bench_kimi_k31_r32.py", "tools/bench_kimi_k31_r33.py", "openai_server.py"):
+                 "tools/bench_kimi_k31_r32.py", "tools/bench_kimi_k31_r33.py", "tools/bench_kimi_k31_r34.py",
+                 "tools/k34_pack.py", "tools/k34_sample.py", "tools/k34_copy.py", "tools/k34_reads.py", "openai_server.py"):
         files[name] = ROOT / "c" / name
     for name in ("docs/kimi_k3.md", "docs/kimi_k31_4090.md"):
         files[name] = ROOT / name
@@ -55,6 +56,7 @@ def package(exe, output, k3_cuda):
                     "docs/experiments/kimi-k31-coding-r31",
                     "docs/experiments/kimi-k31-coding-r32",
                     "docs/experiments/kimi-k31-coding-r33",
+                    "docs/experiments/kimi-k31-coding-r34",
                     "docs/experiments/kimi-k31-4090-2026-11-10/long/make_requests.py").splitlines():
         files[name] = ROOT / name
     for name in ("build-windows.ps1", "build-windows.cmd", "RUN-R27-TESTS.cmd",
@@ -64,10 +66,11 @@ def package(exe, output, k3_cuda):
                  "RUN-R29-RAM.cmd", "RESUME-R29.cmd", "RESUME-R29-MEMORY.cmd",
                  "RUN-R30-TESTS.cmd", "RUN-R30-SMOKE.cmd", "RUN-R30-ROUTES.cmd",
                  "RUN-R30-DISKS.cmd", "RESUME-R30.cmd", "RUN-R31-TESTS.cmd", "RESUME-R31.cmd",
-                 "RUN-R32-TESTS.cmd", "RESUME-R32.cmd", "RUN-R33-TESTS.cmd", "RESUME-R33.cmd"):
+                 "RUN-R32-TESTS.cmd", "RESUME-R32.cmd", "RUN-R33-TESTS.cmd", "RESUME-R33.cmd",
+                 "RUN-R34-TESTS.cmd", "RESUME-R34.cmd", "COPY-R34.cmd"):
         files[name] = Path(__file__).with_name(name)
     test = exe.parent / "tests" / "test_k31_decode.exe"
-    if not test.is_file() or b"[K31-STREAM]" not in test.read_bytes():
+    if not test.is_file() or any(key not in test.read_bytes() for key in (b"[K31-STREAM]",b"verify16",b"pack16")):
         raise SystemExit("Build tests/test_k31_decode.exe alongside the engine")
     files["test_k31_decode.exe"] = test
     data = {name: path.read_bytes() for name, path in files.items()}
@@ -82,7 +85,8 @@ def package(exe, output, k3_cuda):
                b"K3_CACHE_BALANCE", b"K3_CACHE_POLICY", b"K3_CACHE_TRACE", b"[K31-LAYER]", b"[K31-CACHE]",
                b"K3_VRAM_PACK", b"K3_VRAM_AUTO", b"K3_SHARED_LAYERS", b"K3_KDA_COMPACT",
                b"K3_ROUTER_BATCH", b"[K32-PROBE]", b"[K32-DENSE]", b"[K32-STATE]",
-               b"K3_CHAIN_LAYERS", b"K3_CHAIN_ROUTE", b"K3_CHAIN_MB", b"K3_DSA_MIRROR", b"[K33-CHAIN]", b"[K33-KV]")
+               b"K3_CHAIN_LAYERS", b"K3_CHAIN_ROUTE", b"K3_CHAIN_MB", b"K3_DSA_MIRROR", b"[K33-CHAIN]", b"[K33-KV]",
+               b"[K34-LAYOUT]", b"K3_TILE_ROOT", b"K3_EARLY_PAGES")
     if any(key not in data["kimi_k3.exe"] for key in markers):
         raise SystemExit("The executable lacks current Kimi K3.1 features")
     if any(key not in data["coli_cuda_k3.dll"] for key in
@@ -101,7 +105,8 @@ def package(exe, output, k3_cuda):
                                             b"K3_VRAM_PACK", b"K3_VRAM_AUTO", b"K3_VRAM_STATS",
                                             b"K3_SHARED_LAYERS", b"K3_ROUTER_BATCH", b"K3_KDA_COMPACT",
                                             b"K3_CHAIN_LAYERS", b"K3_CHAIN_ROUTE", b"K3_CHAIN_MB", b"K3_DSA_MIRROR",
-                                            b"K3_IO_HYBRID", b"K3_READ_MIB", b"K3_IO_ALIGN64")):
+                                            b"K3_IO_HYBRID", b"K3_READ_MIB", b"K3_IO_ALIGN64",
+                                            b"K3_TILE_ROOT", b"K3_EARLY_PAGES")):
         raise SystemExit("Wrong launcher")
     guide = data["docs/kimi_k31_4090.md"].replace(b"](kimi_k3.md)", b"](docs/kimi_k3.md)")
     guide = guide.replace(b"](../c/tools/bench_kimi_k31_r26.py)", b"](tools/bench_kimi_k31_r26.py)")
@@ -116,6 +121,8 @@ def package(exe, output, k3_cuda):
                  "tools/bench_kimi_k31_r31.py", "tools/k31_cache_replay.py", "RUN-R31-TESTS.cmd", "RESUME-R31.cmd",
                  "tools/bench_kimi_k31_r32.py", "RUN-R32-TESTS.cmd", "RESUME-R32.cmd",
                  "tools/bench_kimi_k31_r33.py", "RUN-R33-TESTS.cmd", "RESUME-R33.cmd",
+                 "tools/bench_kimi_k31_r34.py", "tools/k34_pack.py", "tools/k34_sample.py", "tools/k34_copy.py", "tools/k34_reads.py",
+                 "RUN-R34-TESTS.cmd", "RESUME-R34.cmd", "COPY-R34.cmd",
                  "docs/experiments/kimi-k31-coding-r30/cpp.txt",
                  "docs/experiments/kimi-k31-coding-r30/cpp-reference.json"):
         info.append(f"{hashlib.sha256(data[name]).hexdigest()}  {name}")

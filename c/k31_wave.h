@@ -21,6 +21,14 @@ static inline void k31_up_task(const K31Wave *a,int w,int blk){
     const uint8_t *w1=a->sl[j]->buf,*s1=w1+m->e_w1p,*w3=s1+m->e_w1s+m->e_w2p+m->e_w2s,*s3=w3+m->e_w1p;
     const size_t x=(size_t)a->first[j]*lt, off=(size_t)o*lt;
     float *sg=k3_task_scratch((size_t)2*r*rows), *su=sg+(size_t)r*rows;
+#ifdef K31_ZEN4_KERNELS
+    int width=a->sl[j]->tile;
+    if(width){
+        const uint8_t *t=w1+off/32*34;
+        k34_block(sg,rows,a->xq+x,a->xs+x/32,t,r,lt,rows,width,2);
+        k34_block(su,rows,a->xq+x,a->xs+x/32,t+width*(lt/32)*17,r,lt,rows,width,2);
+    }else
+#endif
     k31_gate_up(sg,su,a->xq+x,a->xs+x/32,w1+off/2,s1+off/32,w3+off/2,s3+off/32,r,lt,rows);
     for(int i=0;i<r;i++){
         float *g=sg+(size_t)i*rows;
@@ -37,6 +45,13 @@ static inline void k31_down_task(const K31Wave *a,int w,int blk,int early){
     int o=blk*a->br,rows=lt-o<a->br?lt-o:a->br;
     const uint8_t *w2=a->sl[j]->buf+a->m->e_w1p+a->m->e_w1s,*s2=w2+a->m->e_w2p;
     const size_t g=(size_t)a->first[j]*mi, off=(size_t)o*mi;
+#ifdef K31_ZEN4_KERNELS
+    int width=a->sl[j]->tile;
+    if(width){
+        const uint8_t *t=a->sl[j]->buf+2*(a->m->e_w1p+a->m->e_w1s)+off/32*17;
+        k34_block(a->y+(size_t)a->first[j]*lt+o,lt,a->gq+g,a->gs+g/32,t,r,mi,rows,width,1);
+    }else
+#endif
     k31_block(a->y+(size_t)a->first[j]*lt+o,lt,a->gq+g,a->gs+g/32,w2+off/2,s2+off/32,r,mi,rows);
     if(a->sample) k31_task_time(t,(uint64_t)rows*mi*r,early);
 }

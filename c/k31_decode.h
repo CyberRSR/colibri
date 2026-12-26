@@ -148,8 +148,21 @@ static void k31_block_a(float *y, int stride, const int8_t *xq, const float *xs,
 static void k31_block(float *y,int stride,const int8_t *xq,const float *xs,
                       const uint8_t *w,const uint8_t *sc,int n,int I,int rows){
 #ifdef K31_ZEN4_KERNELS
+    if(k31_variant=='J'&&n>=3&&n<=8&&!(rows&1)){
+#define K34_PAIR(N) case N: k31_zmm(y,stride,xq,xs,w,sc,I,rows,N); return
+        switch(n){
+            K34_PAIR(3); K34_PAIR(4); K34_PAIR(5);
+            K34_PAIR(6); K34_PAIR(7); K34_PAIR(8);
+        }
+#undef K34_PAIR
+    }
     if(k31_variant!='A' && k31_variant!='F' && n<=2){
-        int used=k31_zen4_block(y,stride,xq,xs,w,sc,n,I,rows,k31_variant);
+        if(k31_variant=='K'&&I<=3584&&!(rows&1)){
+            if(n==1) k34_bias(y,stride,xq,xs,w,sc,I,rows,1);
+            else k34_bias(y,stride,xq,xs,w,sc,I,rows,2);
+            return;
+        }
+        int used=k31_zen4_block(y,stride,xq,xs,w,sc,n,I,rows,k31_variant>='J'?'I':k31_variant);
         if(used==rows) return;
         w+=(size_t)used*(I/2); sc+=(size_t)used*(I/32); y+=used; rows-=used;
     }

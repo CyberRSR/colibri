@@ -48,7 +48,8 @@ static inline __attribute__((always_inline)) void k31_zmm(
     const __m512i table=_mm512_broadcast_i32x4(
         _mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12));
     for(int o=0;o<rows;o+=2){
-        __m512 acc[2]={_mm512_setzero_ps(),_mm512_setzero_ps()};
+        __m512 acc[8];
+        for(int r=0;r<n;r++) acc[r]=_mm512_setzero_ps();
         for(int g=0;g<ng;g++){
             const uint8_t *p=w+(size_t)o*rb+16*g;
             const __m256i packed=_mm256_loadu2_m128i((const __m128i *)(p+rb),(const __m128i *)p);
@@ -65,6 +66,44 @@ static inline __attribute__((always_inline)) void k31_zmm(
                 const float scale=xs[(size_t)r*ng+g];
                 const __m512 sv=_mm512_mask_blend_ps(0xff00,_mm512_set1_ps(lo*scale),_mm512_set1_ps(hi*scale));
                 acc[r]=_mm512_fmadd_ps(_mm512_cvtepi32_ps(dot),sv,acc[r]);
+            }
+        }
+        for(int r=0;r<n;r++){
+            y[(size_t)r*stride+o]=hsum256(_mm512_castps512_ps256(acc[r]));
+            y[(size_t)r*stride+o+1]=hsum256(_mm512_extractf32x8_ps(acc[r],1));
+        }
+    }
+}
+
+/* K. Compute the eight integer corrections once per activation group,
+ * outside the output loop. The per-task table for two rows is <= 7 KiB.
+ * The low and high halves remain independent output accumulators. */
+static inline __attribute__((always_inline)) void k34_bias(
+        float *y,int stride,const int8_t *xq,const float *xs,
+        const uint8_t *w,const uint8_t *sc,int I,int rows,int n){
+    const int ng=I/32,rb=I/2;
+    const __m512i table=_mm512_broadcast_i32x4(
+        _mm_setr_epi8(12,13,14,15,16,18,20,24,12,11,10,9,8,6,4,0));
+    __m256i corr[2*112];
+    for(int i=0;i<ng*n;i++){
+        __m256i x=_mm256_loadu_si256((const __m256i *)(xq+32*i));
+        corr[i]=_mm256_sub_epi32(_mm256_setzero_si256(),
+            _mm256_dpbusd_epi32(_mm256_setzero_si256(),_mm256_set1_epi8(12),x));
+    }
+    for(int o=0;o<rows;o+=2){
+        __m512 acc[2]={_mm512_setzero_ps(),_mm512_setzero_ps()};
+        for(int g=0;g<ng;g++){
+            const uint8_t *p=w+(size_t)o*rb+16*g,*s=sc+(size_t)o*ng+g;
+            const __m512i z=_mm512_cvtepu8_epi16(_mm256_loadu2_m128i(
+                (const __m128i *)(p+rb),(const __m128i *)p));
+            const __m512i v=_mm512_permutexvar_epi8(_mm512_or_si512(z,_mm512_slli_epi16(z,4)),table);
+            const float lo=mx4_scale(s[0])*0.5f,hi=mx4_scale(s[ng])*0.5f;
+            for(int r=0;r<n;r++){
+                int j=r*ng+g;
+                const __m512i x=_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *)(xq+32*j)));
+                const __m512i dot=_mm512_dpbusd_epi32(_mm512_broadcast_i64x4(corr[j]),v,x);
+                const __m512 scale=_mm512_mask_blend_ps(0xff00,_mm512_set1_ps(lo*xs[j]),_mm512_set1_ps(hi*xs[j]));
+                acc[r]=_mm512_fmadd_ps(_mm512_cvtepi32_ps(dot),scale,acc[r]);
             }
         }
         for(int r=0;r<n;r++){

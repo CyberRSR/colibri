@@ -151,7 +151,7 @@ static int check_i4(int I,int O,int count,int bench){
 /* Compare gate and up before SiTU/quantization can hide a one-bit difference.
  * Odd output count, nonzero stride padding, unaligned buffers and E8M0 0..255. */
 static int check_group_bytes(void){
-    enum { I=256, O=9, N=8, G=I/32 };
+    enum { I=256, O=10, N=8, G=I/32 };
     uint8_t wg[O*I/2+1],wu[O*I/2+1],sg[O*G+1],su[O*G+1];
     int8_t x[N*I+1];
     float xs[N*G],ref[2*N*O],out[2*N*O],down[N*(O+1)],original[N*(O+1)];
@@ -175,6 +175,11 @@ static int check_group_bytes(void){
                 fprintf(stderr,"K3.1 %c raw mismatch pass=%d rows=%d\n",k31_variant,pass,n);
                 return 1;
             }
+            memset(original,0x55,sizeof original);
+            memset(down,0x55,sizeof down);
+            k31_block_a(original,O+1,x+1,xs,wg+1,sg+1,n,I,O-1);
+            k31_block(down,O+1,x+1,xs,wg+1,sg+1,n,I,O-1);
+            if(memcmp(original,down,sizeof down)) return 1;
         }
     }
     return 0;
@@ -236,7 +241,7 @@ static int check(int lt, int mi, int ne, int rows, int bench){
         k31_cpu.mode=k31_cpu.block=0;
     }
 #ifdef K31_ZEN4_KERNELS
-    for(char variant='A';variant<='I'&&!bad;variant++){
+    for(char variant='A';variant<='K'&&!bad;variant++){
         k31_variant=variant;
         double ms[9];
         for(int trial=0;trial<(bench?10:1);trial++){
@@ -334,7 +339,13 @@ static int stream_read(void){
 }
 #endif
 
+#include "k34_sample.h"
 int main(int argc,char **argv){
+#if defined(K31_ZEN4_KERNELS) && defined(__x86_64__)
+    if(argc==4&&!strcmp(argv[1],"layout")) return k34_sample(argv[2],atoi(argv[3]));
+    if(argc==2&&!strcmp(argv[1],"pack16")) return k34_pack(NULL);
+    if(argc==3&&!strcmp(argv[1],"verify16")) return k34_pack(argv[2]);
+#endif
     int code=check_draft_cost();
     if(code){ fprintf(stderr,"K3.1 draft cost failure %d\n",code); return 1; }
 #if defined(__AVX2__) && defined(__FMA__)
@@ -344,7 +355,7 @@ int main(int argc,char **argv){
     if(check_best()||check_router()){ fprintf(stderr,"K3.1 router mismatch\n"); bad++; }
     bad+=check_i4(64,17,1,0)+check_i4(320,33,1,0);
 #ifdef K31_ZEN4_KERNELS
-    for(k31_variant='A';k31_variant<='I';k31_variant++) bad+=check_group_bytes();
+    for(k31_variant='A';k31_variant<='K';k31_variant++) bad+=check_group_bytes();
     {
         enum { D=7168,E=19 };
         uint16_t *w=malloc((E*D+1)*sizeof *w);

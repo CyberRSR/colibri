@@ -192,10 +192,10 @@ def finish(args, folder, plan, rows, rejected, tell):
             "cache_borrowed","prefill_kv_cap","decode_kv_cap","prefill_lent","decode_lent",
             "output_sha256","logits_sha256")
 
-    if plan["version"] in ("r32","r33"):
+    if plan["version"] in ("r32","r33","r34"):
         keys+=("vram_used_gib","vram_free_gib","decode_end_free_gib","shared_layers",
                "overlap_calls","cpu_dense_gb","gpu_dense_gb","partial","replayed","router_wide")
-    if plan["version"]=="r33":
+    if plan["version"] in ("r33","r34"):
         keys+=args.suite.COLUMNS
 
     def run(opts,job,cfg,earlier):
@@ -247,7 +247,7 @@ def finish(args, folder, plan, rows, rejected, tell):
                 if not verify:
                     export(folder,"context",contexts,keys)
             key, note = select(pairs,name,contexts)
-            if plan["version"] in ("r32","r33"):
+            if plan["version"] in ("r32","r33","r34"):
                 note += args.suite.paired_note(pairs, name)
             if plan["version"]=="r33":
                 diagnostic, batch_ok = args.suite.long_controls(quality,folder,plan,contexts,run,tell)

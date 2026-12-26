@@ -1,0 +1,115 @@
+/* Native K3.1, one decode conversation. The submitter freezes layout
+ * before queueing. All four readers use the same ordinal and the same
+ * aligned file window. Never mix a tiled piece with a native one. */
+#ifndef K34_SIDECAR_H
+#define K34_SIDECAR_H
+static struct {
+    int enabled,decode,stats;
+    unsigned long long native,tiled,one,two,many;
+    _Atomic unsigned long long checked;
+#if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
+    HANDLE file[4];
+    int ordinal[93][896];
+    unsigned crc[93][896];
+    _Atomic unsigned char seen[93][896];
+#endif
+} k34;
+
+#if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
+#include "evidence_digest.h"
+typedef struct { uint32_t layer,expert,raw_crc,tile_crc; int64_t offset; } K34Entry;
+_Static_assert(sizeof(K34Entry)==24,"K34 index entry");
+static void k34_open(Model *m,const char *snap){
+    const char *root=getenv("K3_TILE_ROOT");
+    if(!root||!*root) return;
+    if(strlen(root)!=64||!m->c.index_hd||m->gx||m->c.latent!=3584||m->c.moe_inter!=3072||
+       m->c.n_layers!=93||m->c.n_experts!=896||m->e_slot!=17547264||g_k3_mux_slots!=1||
+       !g_k3_idot||!g_k31_mx_decode||!g_k3_pipe||!k3_waves_on()||k3_ra_gb()!=0||
+       !m->cache_ctl||!g_k3_mirror_on||g_k3_mnway!=4
+#ifdef COLI_K3_CUDA
+       ||(g_k3g_on&&g_k3g_min_rows<=8)
+#endif
+       ){
+        fprintf(stderr,"K3_TILE_ROOT needs native K3.1 Pro, four mirrors, CPU decode, one slot and no spare pool\n");
+        exit(2);
+    }
+    char dirs[3][1024],path[2100];
+    if(k3m_dirs(getenv("K3_DIRS"),dirs,3)!=3) goto bad;
+    for(int r=0;r<4;r++){
+        const char *dir=r?dirs[r-1]:snap;
+        /* Short correctness tests can exercise every piece from the one
+         * staged copy. Speed runs reject this diagnostic mode. */
+        const char *stage=getenv("K3_TILE_TEST_DIR");
+        if(stage&&*stage) dir=stage;
+        if(strlen(dir)>2000) goto bad;
+        snprintf(path,sizeof path,"%s/r34-tile16/hot.idx",dir);
+        FILE *f=fopen(path,"rb");
+        if(!f){ perror(path); exit(2); }
+        uint32_t head[4];
+        if(fread(head,1,16,f)!=16||memcmp(head,"K34T16V1",8)||head[2]<1||head[2]>82432||
+           head[3]!=m->e_slot) goto bad;
+        int n=(int)head[2];
+        size_t bytes=48+n*sizeof(K34Entry);
+        uint8_t *buf=malloc(bytes);
+        rewind(f);
+        if(!buf||fread(buf,1,bytes,f)!=bytes||fgetc(f)!=EOF||ferror(f)) goto bad;
+        fclose(f);
+        char actual[65]; evidence_sha256_hex(buf,bytes,actual);
+        if(strcmp(actual,root)) goto bad;
+        if(!r) for(int i=0;i<n;i++){
+            K34Entry entry;
+            memcpy(&entry,buf+16+i*sizeof entry,sizeof entry);
+            unsigned l=entry.layer,e=entry.expert;
+            if(l<1||l>92||e>=896||k34.ordinal[l][e]) goto bad;
+            ERef *er=&m->eref[l*896+e];
+            int fi=er->fi[0];
+            if(!er->contig||fi<0||fi>=ST_MAX_SHARDS||er->off[0]!=entry.offset||g_k3_mnrep[fi]!=3)
+                goto bad;
+            for(int j=0;j<3;j++) if(g_k3_mdir[j][fi]!=j+1) goto bad;
+            k34.ordinal[l][e]=i+1;
+            k34.crc[l][e]=entry.tile_crc;
+        }
+        free(buf);
+        snprintf(path,sizeof path,"%s/r34-tile16/hot.bin",dir);
+        HANDLE h=CreateFileA(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
+                             FILE_FLAG_OVERLAPPED|FILE_FLAG_NO_BUFFERING,NULL);
+        LARGE_INTEGER size;
+        if(h==INVALID_HANDLE_VALUE||!GetFileSizeEx(h,&size)||size.QuadPart!=n*m->e_slot) goto bad;
+        k34.file[r]=h;
+        if(!r) fprintf(stderr,"[K34-INDEX] root=%s records=%d staged=%d\n",actual,n,!!(stage&&*stage));
+    }
+    k34.enabled=1;
+    return;
+bad:
+    fprintf(stderr,"[K34] missing or invalid tile file, index, expert offset or mirror order\n");
+    exit(2);
+}
+static void k34_check(Slot *s,int l,int e){
+    if(k34.seen[l][e]) return;
+    if(k34_crc(s->base,17547264)!=k34.crc[l][e]){
+        fprintf(stderr,"[K34] record checksum mismatch L%d E%d\n",l,e);
+        fflush(stderr); _exit(2);
+    }
+    k34.seen[l][e]=1;
+    atomic_fetch_add(&k34.checked,1);
+}
+#else
+static void k34_open(Model *m,const char *snap){
+    if(getenv("K3_TILE_ROOT")&&*getenv("K3_TILE_ROOT")){
+        fprintf(stderr,"K3_TILE_ROOT requires the Windows Zen 4 build\n"); exit(2);
+    }
+}
+#endif
+
+static void k34_begin(void){
+    k34.native=k34.tiled=k34.one=k34.two=k34.many=0;
+    k34.stats=k34.enabled||k31_option("K3_TILE_STATS",1);
+    k34.decode=1;
+}
+static void k34_end(void){
+    k34.decode=0;
+    if(k34.stats)
+        fprintf(stderr,"[K34-LAYOUT] native=%llu tiled=%llu one=%llu two=%llu many=%llu checked=%llu\n",
+            k34.native,k34.tiled,k34.one,k34.two,k34.many,atomic_load(&k34.checked));
+}
+#endif

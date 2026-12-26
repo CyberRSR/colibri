@@ -171,6 +171,10 @@ param(
     [ValidateSet(0,1)][int]$ChainRoute = 0,
     [ValidateSet(0,1,2)][int]$DsaMirror = 0,
     [ValidateRange(1,8192)][int]$ChainMB = 512,
+    # r34. Empty uses original tensors. The benchmark pins the tested index.
+    [ValidatePattern('^([0-9a-f]{64})?$')][string]$TileRoot = '',
+    [ValidateSet(0,1)][int]$TileStats = 0,
+    [ValidateSet(0,1)][int]$EarlyPages = 0,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
     [ValidateRange(0,1)][int]$DraftAdapt,
     # r28.1 defaults. -DraftCost 0 returns to the fixed 0.90 floor unless -DraftP is explicit.
@@ -183,7 +187,7 @@ param(
     # Tune mirror shares from actual read times and cap queued speculative reads.
     [ValidateRange(0,1)][int]$IoAdapt = 1,
     # D/8 remains the baseline outside the r32.1 coding preset.
-    [ValidateSet('A','B','C','D','E','F','G','H','I')][string]$MxKernel = 'D',
+    [ValidateSet('A','B','C','D','E','F','G','H','I','J','K')][string]$MxKernel = 'D',
     [ValidateSet(4,8)][int]$I4Rows = 8
 )
 $ErrorActionPreference = 'Stop'
@@ -219,6 +223,7 @@ if (!$engineText.Contains('dsa_config')) {
     throw "kimi_k3.exe in $EngineDir predates Kimi K3.1 (it does not read dsa_config): build it from this branch (build-windows.ps1)"
 }
 $chainEngine = $engineText.Contains('K3_CHAIN_LAYERS')
+$tileEngine = $engineText.Contains('K3_TILE_ROOT')
 Remove-Variable engineText
 if (!$Cpu -and !$CpuExperts -and !(Test-Path -LiteralPath (Join-Path $EngineDir 'coli_cuda_k3.dll') -PathType Leaf)) {
     Write-Warning "No coli_cuda_k3.dll in $EngineDir (c\build_k3_cuda.bat): a prompt's experts stay on the CPU"
@@ -402,6 +407,28 @@ $env:K3_CHAIN_LAYERS = [string]$ChainLayers
 $env:K3_CHAIN_ROUTE = [string]$ChainRoute
 $env:K3_DSA_MIRROR = [string]$DsaMirror
 $env:K3_CHAIN_MB = [string]$ChainMB
+if (($TileRoot -or $EarlyPages -or $MxKernel -in 'J','K') -and !$tileEngine) {
+    throw 'Use the r34 Kimi executable for the selected layout and CPU settings'
+}
+Remove-Item -LiteralPath Env:K3_TILE_TEST_DIR -ErrorAction SilentlyContinue
+$env:K3_TILE_ROOT = $TileRoot.ToLowerInvariant()
+$env:K3_TILE_STATS = [string]$TileStats
+$env:K3_EARLY_PAGES = [string]$EarlyPages
+if ($TileRoot) {
+    if ($NoMirror -or $ReadAheadGB -or $shardDirs.Count -ne 3) { throw 'TileRoot needs four mirrors and ReadAheadGB 0' }
+    foreach ($dir in (@($ModelDir) + @($shardDirs))) {
+        $idx = Join-Path $dir 'r34-tile16\hot.idx'
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $idx).Path)
+            $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+        } finally { $sha.Dispose() }
+        if (!(Test-Path -LiteralPath (Join-Path $dir 'r34-tile16\hot.bin')) -or $hash -ne $TileRoot) {
+            throw "Incomplete or different r34-tile16 copy in $dir"
+        }
+    }
+    Write-Host "r34 tile16 enabled on four drives. Index SHA256 $TileRoot"
+}
 $env:COLI_K3_CKPT = [string]$Photos
 $sessionPath = $(if ($SessionDir) { $SessionDir } else { Join-Path $ModelDir 'k3_sessions' })
 $env:K3_SESSIONS = [string]$Sessions
