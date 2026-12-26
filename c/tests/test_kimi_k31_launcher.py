@@ -130,6 +130,18 @@ function python {
         self.assertEqual(self.launch(flags,TEST_K33="1"),["16","1","2","768"])
         self.assertEqual(self.launch("-VramAuto 1 -VramPack 1 -DsaMirror 1",TEST_K33="1"),["0","0","1","512"])
 
+    def test_r331_chain48(self):
+        def mode(flags=""):
+            return self.launch(flags,mirrors=3,TEST_K33="1")
+        off=["0","0","0","512"]
+        eligible=self.launch(cpu=True)[2]=="1"
+        self.assertEqual(mode(),["48","0","2","512"] if eligible else off)
+        for flag in ("-ChainLayers 0","-NoAutoI","-NoMirror","-DsaMirror 0","-Cpu","-NoDraft"):
+            self.assertEqual(mode(flag),off)
+        if eligible:
+            self.assertEqual(mode("-DsaMirror 1"),["0","0","1","512"])
+            self.assertEqual(mode("-ChainLayers 16 -ChainRoute 1"),["16","1","2","512"])
+
     def test_r321_autoI(self):
         def mode(flags="", **env):
             return self.launch(flags, mirrors=3, TEST_K32="1", **env)

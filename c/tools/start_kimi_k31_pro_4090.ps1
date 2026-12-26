@@ -332,6 +332,12 @@ if ($useAutoI) {
     $VramAuto = 1
     $KdaCompact = 1
     $RouterBatch = 1
+    # r33.1 paired coding winner. Keep independent DSA and routing experiments explicit.
+    if ($chainEngine -and $chainDll -and !$PSBoundParameters.ContainsKey('ChainLayers') -and
+        !$PSBoundParameters.ContainsKey('ChainRoute') -and !$PSBoundParameters.ContainsKey('DsaMirror')) {
+        $ChainLayers = 48
+        if (!$PSBoundParameters.ContainsKey('NoFill')) { $NoFill = $true }
+    }
     if (!$PSBoundParameters.ContainsKey('VramStats')) { $VramStats = 1 }
 }
 if ($ChainLayers -and !$PSBoundParameters.ContainsKey('DsaMirror')) { $DsaMirror = 2 }

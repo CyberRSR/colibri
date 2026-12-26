@@ -1,9 +1,36 @@
 # Kimi K3.1 Pro r33 · CUDA decode and longer inputs
 
-This prerelease tests the first 4 to 48 layers of Kimi K3.1 Pro on
-a Ryzen 9 7950X3D, 192 GiB DDR5, RTX 4090 and four mirrored NVMe drives.
-The [r32.1 profile](../kimi-k31-coding-r32/README.md) remains the control.
-A full speed comparison is pending.
+The [r33.1 Windows release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r33.1)
+selects `chain48` for coding on the tested Ryzen 9 7950X3D, 192 GiB DDR5,
+RTX 4090 and four mirrored NVMe drives. Its executable and CUDA DLLs match
+the r33 benchmark. The control uses [r32.1 settings](../kimi-k31-coding-r32/README.md).
+
+## Paired results
+
+[Eleven profiles](r33-coding.csv) completed both coding prompts. The C++ winner
+continued to [three paired passes](r33-pairs.csv) against the control.
+The first pass counts toward each total. Rates use total tokens divided
+by total decode seconds.
+
+| Task | Tokens | Control seconds | chain48 seconds | Control tok/s | chain48 tok/s | Gain |
+|---|---:|---:|---:|---:|---:|---:|
+| C++ | 4,770 | 3,120.701 | 3,071.697 | 1.5285 | 1.5529 | +1.60% |
+| Python | 2,508 | 1,546.695 | 1,550.390 | 1.6215 | 1.6177 | −0.24% |
+| Combined | 7,278 | 4,667.396 | 4,622.087 | 1.5593 | 1.5746 | +0.98% |
+
+C++ won 3/3 pairs and Python 1/3. Combined throughput including prefill
+increased by 0.92%. Mean time to first token fell from 56.216 to 55.420 s.
+Including startup, total wall time fell from 5,035.601 to 4,983.684 s.
+Dynamic placement kept 54–58 shared triples on the GPU with chain48
+across the six speed runs. The control kept 92.
+
+[All 36 outputs](r33-results.csv) passed the text check. Both full coding
+verifications passed the FP32 check (1,831 C++ rows and 996 Python rows).
+Each of four long C++ runs matched 3,601 FP32 rows, including serial and
+batched DSA controls. [Long input results](r33-context.csv) show a shorter
+prefill (133.9 to 131.4 s) and slower decode (35.896 to 37.175 s) on a
+single paired diagnostic with FP32 capture. No chain fallback was recorded.
+These checks establish reproducibility on the tested prompts only.
 
 ## Run the comparison
 
