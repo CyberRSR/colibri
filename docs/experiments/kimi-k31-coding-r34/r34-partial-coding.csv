@@ -1,0 +1,5 @@
+profile,excluded,cpp_runs,cpp_tokens,cpp_seconds,cpp_tok_s,cpp_gain_pct,py_runs,py_tokens,py_seconds,py_tok_s,py_gain_pct,combined_runs,combined_tokens,combined_seconds,combined_tok_s,combined_gain_pct,rank
+tile16,,1,1590,1019.967,1.558874,2.211,1,836,513.69,1.627441,-0.901,2,2426,1533.657,1.58184,1.168,1
+stock,,1,1590,1042.515,1.525158,0.0,1,836,509.061,1.642239,0.0,2,2426,1551.576,1.563571,0.0,2
+nativeK,,1,1590,1048.576,1.516342,-0.578,1,836,509.181,1.641852,-0.024,2,2426,1557.757,1.557367,-0.397,3
+tile16K,"py logits_sha256 mismatch, got 3784ca0613bbb7da3a8dab06105fd3ef99b8d69a0f70d807628c9b81b0365da6, expected 96a8d0abd788a3fa17bcd35cabfae7c9aed0f9e18e55fa6faa728a8aec937d85",1,1590,1017.835,1.562139,,1,836,510.264,1.638368,,2,2426,1528.099,1.587593,,

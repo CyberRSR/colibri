@@ -15,12 +15,38 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r33.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r33.1)**
-· [Full results and test guide](docs/experiments/kimi-k31-coding-r33/README.md)
+**[Download r35 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r35)**
+· [r34 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r34)
+· [All 22 runs and hashes](docs/experiments/kimi-k31-coding-r35/r35-full-comparison.csv)
 · [Setup and tuning](docs/kimi_k31_4090.md)
-· [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r32.1)
 
 ### Latest Kimi K3.1 speed results
+
+**r35 bias8 reached 1.53185 tok/s on C++ and 1.57778 tok/s on Python.**
+The two releases read the same 82,432 lossless tile16 experts across four
+NVMe drives. Each completed two runs per task on a Ryzen 9 7950X3D,
+192 GiB DDR5 and RTX 4090, with 48 attention layers and 58 shared experts
+on CUDA. Run order reversed on the second pass.
+
+| Coding task | Output tokens per build | r34 tok/s | r35 bias8 tok/s | Change |
+|---|---:|---:|---:|---:|
+| C++20 order book | 3,180 | 1.51894 | 1.53185 | +0.85% |
+| Python page ranges | 1,672 | 1.57181 | 1.57778 | +0.38% |
+| Combined decode | 4,852 | 1.53675 | 1.54737 | +0.69% |
+
+r35 saved 21.68 seconds of decode across the four runs. Prefill plus decode
+fell from 3,387.51 to 3,365.93 seconds. Corresponding output bytes matched
+in every test. Separate FP32 checks matched the reference hashes on both
+builds. See [measurements and reproduction steps](docs/experiments/kimi-k31-coding-r35/README.md).
+
+The full layout needs 1.446 TB per drive. It reduced exposed SSD waits,
+but prompt processing took longer than in the earlier short test. The
+earlier partial r34 C++ run reached 1.57896 tok/s on a different build.
+Read the [free-space measurements](docs/experiments/kimi-k31-coding-r34/README.md#effect-of-free-space)
+and [conversion guide](docs/experiments/kimi-k31-coding-r34/README.md#full-82432-expert-layout)
+before changing the layout.
+
+### r33.1 CUDA chain results
 
 **r33.1 improved C++ decode by 1.60% and combined decode by 0.98%.**
 Python was 0.24% slower. On the tested Ryzen 9 7950X3D, 192 GiB DDR5,
@@ -316,9 +342,11 @@ and 1.3022 tok/s (+4.4% over r24), the r25 test used `-DraftP 0.95 -ReadAheadCac
 ### Run Kimi K3.1 Pro on Windows
 
 Extract the ZIP into a new folder. Weights are separate. Put DSpark in
-`<ModelDir>-DSpark` to enable speculative decoding. The measured layout uses
-`E:\AI\Kimi-K3.1-Pro` and complete mirrors on F, C and D. With those copies in
-[the default folders](docs/kimi_k31_4090.md), run `.\START-KIMI-K31-PRO.cmd -NoFill`.
+`<ModelDir>-DSpark` to enable speculative decoding. The full layout uses
+`E:\AI\Kimi-K3.1-Pro` and tile banks on E, F, C and D. Keep the original
+shards on D. For [setup and storage requirements](docs/kimi_k31_4090.md)
+see the guide. Run `.\START-KIMI-K31-PRO.cmd` in the extracted folder.
+Older partial and native comparisons used four native mirrors.
 
 For the downloader's **two-drive split** layout, use these commands from the extracted folder.
 The four-drive numbers above apply only to the tested layout.
