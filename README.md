@@ -15,12 +15,27 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r33.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r33.1)**
-· [Full results and test guide](docs/experiments/kimi-k31-coding-r33/README.md)
+**[Download r34 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r34)**
+· [Full results and test guide](docs/experiments/kimi-k31-coding-r34/README.md)
 · [Setup and tuning](docs/kimi_k31_4090.md)
-· [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r32.1)
+· [Previous release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r33.1)
 
 ### Latest Kimi K3.1 speed results
+
+**r34 supports all 82,432 experts in lossless tile16 format.** Two runs
+of the full C++20 order-book task produced 3,180 tokens in 2,093.568
+seconds of decode, **1.51894 tok/s**. Two Python runs reached 1.57181 tok/s.
+The combined rate was 1.53675 tok/s. The three 320-token C++ runs reached
+1.50403 tok/s. All timed runs used the four drives and the original r34
+integer tile kernel. See the [full-layout measurements](docs/experiments/kimi-k31-coding-r34/r34-full.csv).
+
+The original [4,096-expert runs](docs/experiments/kimi-k31-coding-r34/r34-partial-pairs.csv)
+reached 1.57896 C++ tok/s with kernel I on an earlier build. The full format is optional.
+It reduced measured SSD waits but increased prompt time in the short
+comparison. Read the [storage and timing notes](docs/experiments/kimi-k31-coding-r34/README.md)
+before allocating 1.446 TB per drive.
+
+### r33.1 CUDA chain results
 
 **r33.1 improved C++ decode by 1.60% and combined decode by 0.98%.**
 Python was 0.24% slower. On the tested Ryzen 9 7950X3D, 192 GiB DDR5,
@@ -316,9 +331,11 @@ and 1.3022 tok/s (+4.4% over r24), the r25 test used `-DraftP 0.95 -ReadAheadCac
 ### Run Kimi K3.1 Pro on Windows
 
 Extract the ZIP into a new folder. Weights are separate. Put DSpark in
-`<ModelDir>-DSpark` to enable speculative decoding. The measured layout uses
-`E:\AI\Kimi-K3.1-Pro` and complete mirrors on F, C and D. With those copies in
-[the default folders](docs/kimi_k31_4090.md), run `.\START-KIMI-K31-PRO.cmd -NoFill`.
+`<ModelDir>-DSpark` to enable speculative decoding. The full layout uses
+`E:\AI\Kimi-K3.1-Pro` and tile banks on E, F, C and D. Keep the original
+shards on D. For [setup and storage requirements](docs/kimi_k31_4090.md)
+see the guide. Run `.\START-KIMI-K31-PRO.cmd` in the extracted folder.
+Older partial and native comparisons used four native mirrors.
 
 For the downloader's **two-drive split** layout, use these commands from the extracted folder.
 The four-drive numbers above apply only to the tested layout.

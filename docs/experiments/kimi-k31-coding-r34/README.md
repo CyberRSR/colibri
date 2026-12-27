@@ -1,6 +1,127 @@
 # Kimi K3.1 Pro r34 • Windows / 7950X3D / RTX 4090
 
-## Sync the tested tile16 files
+## Full-bank results on four SSDs
+
+[All 11 r34 runs](r34-full.csv) used the same Windows executable,
+16 CPU workers, 16 SSD readers and DSpark with at most seven drafts.
+Each run used a fresh process, greedy decoding and an empty usage history.
+The reported rates divide output tokens by total decode seconds. The
+timed runs exclude capture of logits. Each task had identical output bytes
+on all its repeats. The separate full C++, Python, 32-token C++ and
+long-context checks matched the reference FP32 digests.
+
+| Task | Runs | Output tokens | Prefill s | Decode s | Decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| C++20 order book | 2 | 3,180 | 119.9 | 2,093.568 | 1.51894 |
+| Python page ranges | 2 | 1,672 | 110.3 | 1,063.745 | 1.57181 |
+| Combined | 4 | 4,852 | 230.2 | 3,157.313 | 1.53675 |
+
+Use the `normal` and `python` rows for the table. The usual 20 GiB dense
+budget gave 58 shared layers and 48 attention layers on CUDA. The separate
+`matched` series capped the dense budget at 17.3697 GiB so that 48 shared
+layers fit, as in the earlier short comparison. Three C++ runs of 320
+tokens reached 1.50403 tok/s. Mean prefill took 60.9 seconds. The
+3,537-token C++ diagnostic with 64 generated tokens and FP32 capture
+took 217.978 seconds for prefill plus decode.
+
+## Full 82,432-expert layout
+
+The full layout is an optional replacement for the **routed** copies on the
+first three SSDs. It keeps all 188 original split safetensors on the fourth
+drive. The engine reads the checkpoint metadata, dense weights and other
+non-routed tensors there. The primary folder supplies the tokenizer, config,
+dense cache and session directory. The r34 CPU kernel reads tile16 directly.
+During prefill the CUDA copy stream restores the original packed nibbles
+and scales on the GPU before the existing expert kernels run. No pruning
+or additional quantization is used. Resident tiles can stay in RAM between
+turns in this mode.
+
+Use the tested Kimi K3.1 Pro split checkpoint with 92 MoE layers and
+896 experts per layer. The Windows ZIP includes the converter and verifier.
+The ZIP contains no model weights. On the test host the four roots are E, F,
+C and D in this order. The initial weights are 1.2/1.2/1.1/0.5. The full
+reader requires four different SSD volumes, one sequence, no spare pool
+and the matching CUDA DLL. A full pack needs 1,446,456,066,048 bytes
+for 82,432 records of 17,547,264 bytes plus a 1,978,416-byte index **on
+each drive**. Only use the following commands with the corresponding
+original checkpoint and a fresh destination on D.
+
+1. Run `python -B tools\k34_full.py pack` in the extracted ZIP. It writes
+   `r35-full-tile16` on the last drive. Every record must round-trip exactly.
+   If a verified full bank is already present, skip this command.
+2. Place the same `hot.bin` and `hot.idx` in `r35-full-tile16` at each
+   of the other three roots. Preserve the checkpoint on D. The tool does
+   not delete original files. Keep separate backups of mixed shards before
+   any cleanup. These shards also hold attention and shared-expert tensors.
+3. Run `python -B tools\k34_full.py verify`. This hashes all four payloads
+   and compares every restored record to the original tensors. Allow time
+   for several terabytes of reads. The test machine passed both checks.
+4. Use `START-KIMI-K31-PRO.cmd` with the converted layout. The launcher
+   detects the full bank when the primary native MoE shard is absent and
+   disables filling missing mirror files. For intact native mirrors, pass
+   `-TileFull 69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7`
+   to select the full set explicitly. Never mix the full and partial flags.
+5. Check `[K34-INDEX]` for `records=82432 staged=0` and `[K34-LAYOUT]`
+   for `native=0`. Each newly loaded expert is checked by CRC32C on its
+   first assembled read. Run `python -B tools\k34_full.py cpp --mode r34`
+   for a new 320-token test, or add `--limit 2048` for the full answer.
+   For Python, run `python -B tools\k34_full.py py --mode r34`.
+   Add `--dense-gb 17.3697` to reproduce the short comparison cap.
+   Use `--check-logits` for a separate FP32 check. Logs and JSON go to
+   `bench-full` in the extracted directory.
+
+The complete index SHA-256 is
+`69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7`.
+The complete data SHA-256 is
+`f89870072ae3f88e5d9ea39a046aabbb9e001cad01d718e99fba9d97ce3dfdd0`.
+The compiled reader rejects an unrecognized index. Do not run the legacy
+copy or download utilities against a converted primary folder.
+
+## Effect of free space
+
+The same original r34 executable ran twice before and twice after removing
+only the unused 6,993-record extension from the first three drives.
+Every run used the same C++ prompt, 320 output tokens, 48 CUDA attention
+layers, 48 shared experts and 910 large-page slots. These runs precede the
+full migration. [Raw runs](r34-free-space.csv) and
+[unbuffered read measurements](r34-disk-reads.csv) are included.
+
+| Metric | Nearly full | More free space |
+|---|---:|---:|
+| Free GB on E and F | 39.4 / 45.1 | 162.1 / 167.8 |
+| C++ decode, tok/s | 1.47927 | 1.51635 |
+| Exposed read wait, ms/token | 6.30 | 4.01 |
+| CPU routed work, ms/token | 491.64 | 484.81 |
+| CPU weight bytes per wave second, GB/s | 39.46 | 40.14 |
+| F read alone, median GB/s | 8.61 | 11.37 |
+| F with all four reading, median GB/s | 10.17 | 10.74 |
+
+The disk test uses the same unchanged shard 94, five rounds, four readers
+per volume, 512 random 4 MiB reads and no OS file cache. F varied even
+within a round series. E was stable near 12.5 GB/s. After conversion F
+measured 8.85 GB/s alone and 11.48 GB/s with all four reading. The SSD
+measurements alone cannot identify the cause of the earlier slowdown.
+
+Freeing space coincided with +2.51% decode throughput. Explicit waits
+accounted for 1.47 of 10.58 seconds saved across 640 tokens. CPU wave
+time also changed and adaptive drafts chose different blocks. The tests
+ran in time order and the first prompt incurred a large-page allocation
+outlier. Do not interpret aggregate allocator time across workers as
+elapsed time. The weight traffic estimate uses model bytes and CPU wave
+time. No physical DRAM counters were collected.
+
+## Earlier partial-layout study
+
+The original four-profile [screening results](r34-partial-coding.csv),
+[paired runs](r34-partial-pairs.csv) and [all 27 checks](r34-partial-results.csv)
+are from the earlier partial layout. The 4,096-record tile16 profile with
+kernel I reached 1.57896 C++ and 1.63530 Python tok/s, 1.59793 combined.
+The native control reached 1.55022 and 1.63725, 1.57914 combined. The
+alternative tile16K produced matching text but a different Python FP32
+hash and was excluded. The original matrix and copy commands below
+require four complete native mirrors.
+
+## Sync the tested partial tile16 files
 
 The selected profile uses kernel I. Both tile profiles use the same two
 files and require all 188 original shards on **each** drive. The extra
@@ -74,4 +195,4 @@ python -B tools\k34_pack.py $model $newFolder .\test_k31_decode.exe $cppTrace $p
 python -B tools\k34_reads.py $mirror $newCsv
 ```
 
-The sample is a separate 4.49 GB diagnostic file. Only the two files in `r34-tile16` belong on the four mirrors. Full repacking would require 1.446 TB extra per mirror and remains deferred.
+The sample is a separate 4.49 GB diagnostic file. Only the two files in `r34-tile16` belong on the four mirrors. For a complete pack use the full-layout instructions above.

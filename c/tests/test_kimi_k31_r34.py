@@ -14,6 +14,7 @@ import bench_kimi_k31_r27 as b
 import k34_pack as pack
 import k34_copy
 import k34_sync
+import k34_full
 
 
 class Bench34(unittest.TestCase):
@@ -59,6 +60,36 @@ class Bench34(unittest.TestCase):
             again.tile_root="e"*64
             with self.assertRaisesRegex(ValueError,"Plan mismatch"):
                 b.main(again)
+
+    def test_full_bank_preflight(self):
+        from pathlib import PureWindowsPath
+        drives=[PureWindowsPath(v+":/model") for v in "EFCD"]
+        with self.assertRaisesRegex(ValueError,"distinct drives"):
+            k34_full.check_dirs(drives[:3]+[drives[0]])
+        with patch.object(PureWindowsPath,"glob",create=True,return_value=range(187)):
+            with self.assertRaisesRegex(ValueError,"original shards"):
+                k34_full.check_dirs(drives)
+        with patch.object(PureWindowsPath,"glob",create=True,return_value=range(188)):
+            with patch.object(pack,"validate",return_value=82432) as validate:
+                k34_full.check_dirs(drives,True)
+                self.assertEqual(validate.call_count,4)
+                validate.assert_called_with(drives[-1]/k34_full.FOLDER,k34_full.ROOT,True)
+            with patch.object(pack,"validate",side_effect=[82432,4096]):
+                with self.assertRaisesRegex(ValueError,"Incomplete"):
+                    k34_full.check_dirs(drives)
+
+    def test_full_bank_profiles(self):
+        with patch.object(b,"preflight",return_value={}),patch.object(Path,"read_bytes",
+                return_value=b"K3_TILE_FULL k3cu_moe_tile16"):
+            for name in (["r34","bias8"] if k34_full.HAS_BIAS else ["r34"]):
+                opts,cfg,_=k34_full.configuration(Path("kimi_k3.exe"),name)
+                self.assertTrue(opts.full_tiles)
+                self.assertEqual(cfg["K3_TILE_FULL"],k34_full.ROOT)
+                self.assertFalse(cfg["K3_TILE_ROOT"])
+                self.assertEqual(cfg.get("K3_TILE_EXTRA",""),"")
+                self.assertEqual(cfg.get("K3_TILE_KERNEL","0"),"1" if name=="bias8" else "0")
+                self.assertEqual(cfg.get("K3_DRAFT_CURVE","0"),"1" if name=="bias8" else "0")
+                self.assertEqual(cfg["K3_CHAIN_LAYERS"],"48")
 
     def test_full_bank_rejects_mixed_layout(self):
         cfg=dict(r.profile("I",True),K3_TILE_ROOT="",K3_TILE_FULL=self.root)

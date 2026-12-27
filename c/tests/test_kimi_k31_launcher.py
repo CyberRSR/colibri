@@ -43,6 +43,12 @@ class LauncherTests(unittest.TestCase):
             probe = r"""
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
 function python {
+    if ($env:TEST_NATIVE_LAYOUT) {
+        @([string]$env:K3_TILE_FULL,[string]$env:K3_TILE_ROOT,
+          [string]$env:K3_TILE_EXTRA,[string]$env:K3_TILE_TEST_DIR) | ConvertTo-Json -Compress
+        $global:LASTEXITCODE = 0
+        return
+    }
     if ($env:TEST_K34) {
         @($env:K3_TILE_ROOT,$env:K3_TILE_STATS,$env:K3_MX_KERNEL,$env:K3_EARLY_PAGES,
           [string]$env:K3_TILE_TEST_DIR) | ConvertTo-Json -Compress
@@ -128,6 +134,11 @@ function python {
         self.assertEqual(self.launch(TEST_K31_CACHE="1",K3_CACHE_POLICY="1"),["0","0","0","20","1"])
         opts = "-CacheBalance 2 -CachePolicy 1 -CacheStats 1 -ReadAheadGB 8.5 -ReadAheadCache 0"
         self.assertEqual(self.launch(opts,TEST_K31_CACHE="1"),["2","1","1","8.5","0"])
+
+    def test_clean_native_layout(self):
+        self.assertEqual(self.launch(mirrors=3,TEST_NATIVE_LAYOUT="1",K3_TILE_FULL="stale",
+                                     K3_TILE_ROOT="stale",K3_TILE_EXTRA="stale",
+                                     K3_TILE_TEST_DIR="stale"),["","","",""])
 
     def test_r34(self):
         import hashlib
