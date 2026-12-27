@@ -1,6 +1,100 @@
 # Kimi K3.1 Pro r35 on Windows, Zen 4 and RTX 4090
 
-## Run the comparison
+## Full-bank results on four SSDs
+
+[All 22 runs and their hashes](r35-full-comparison.csv) cover 16,668 generated
+tokens. For the main comparison each executable completed two fresh processes
+per task, reversing the run order on the second pass. The 20 GiB budget placed
+58 shared experts and 48 attention layers on the RTX 4090. Rates divide
+total generated tokens by total decode time. Only the `normal` and `python`
+rows enter this table. They exclude startup, prompt processing and FP32 capture.
+
+| Task | Tokens per build | r34 decode s | r35 decode s | r34 tok/s | r35 bias8 tok/s | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| C++20 order book | 3,180 | 2,093.568 | 2,075.918 | 1.51894 | 1.53185 | +0.85% |
+| Python page ranges | 1,672 | 1,063.745 | 1,059.715 | 1.57181 | 1.57778 | +0.38% |
+| Combined | 4,852 | 3,157.313 | 3,135.633 | 1.53675 | 1.54737 | +0.69% |
+
+r35 finished decode faster in both C++ pairs and one Python pair. Prefill
+plus decode took 3,387.513 s on r34 and 3,365.933 s on r35 (+0.64% in
+throughput). Total process times were 3,472.801 s and 3,452.256 s.
+These small differences describe one machine and two coding prompts.
+
+The two r35 C++ decodes used 840 verification steps in total, down from
+860 on r34. CPU expert waves took 75.77% of r35 decode time. Exposed SSD
+wait averaged 0.275 ms per token, 0.042% of decode time. Overlapping reads
+can still use memory bandwidth. The wave timer includes both computation
+and memory access, so it cannot identify DRAM saturation by itself.
+
+### What changed after repacking
+
+Three additional 320-token C++ pairs used a 17.3697 GiB dense budget,
+48 shared experts and 48 attention layers on CUDA. Decode rose from
+1.50403 tok/s on r34 to 1.50923 tok/s on r35 (+0.35%). In the earlier
+partial comparison r35 bias8 reached 1.50650 tok/s. Switching from the
+partial layout to the full layout reduced exposed read wait from 4.70
+to 0.69 ms/token, while mean prefill increased from 45.57 to 61.03 s.
+For all 960 tokens, prefill plus decode increased from 773.938 to
+819.184 s. A short answer therefore took longer overall in this test.
+
+The earlier partial r34 C++ measurement reached 1.57896 tok/s. The full
+bank did not recover that peak. The earlier partial r35 rate was 1.52922
+tok/s, within 0.2% of full r35. These historical comparisons span different
+builds and sessions. See the [SSD free-space experiment](../kimi-k31-coding-r34/README.md#effect-of-free-space)
+for the limits of attributing the change to storage.
+
+### Output checks
+
+Both builds produced identical output bytes on corresponding tests.
+All four FP32 captures per build matched the reference hashes. They
+covered 274 rows for a C++ smoke check, 1,831 for complete C++, 996
+for complete Python and 3,601 for a long C++ prompt with 64 generated
+tokens. The 6,702 rows per build include overlapping prefixes. The
+long diagnostic took 217.978 s on r34 and 218.317 s on r35 for prefill
+plus decode with capture enabled. These checks cover the sampled prompts.
+
+## Full r35 bias8 layout
+
+Follow the [full pack and verification steps](../kimi-k31-coding-r34/README.md)
+for the 82,432-record bank. It replaces both optional partial files.
+On a converted installation, `START-KIMI-K31-PRO.cmd` uses `TileKernel=1`
+and `DraftCurve=1` with DSpark. The full bank already includes all eight
+selected layers. Leave `TileExtra` and `TileRoot` empty. The diagnostic
+`[K35-LAYERS] extra=0` refers to the separate 6,993-record bank. On the
+complete pack check that `tiled` equals `calls` on these eight layers
+and that `[K34-LAYOUT]` reports `native=0` across the model.
+
+Run `python -B tools\k34_full.py cpp --mode bias8 --limit 2048` from
+the extracted r35 ZIP. Use a separate run with `--check-logits` for
+quality. For a direct release comparison use the r34 ZIP with `--mode r34`.
+Both full builds use the same GPU tile unpacking code, CUDA arithmetic,
+four-drive reader and placement priority. Complete attention chains come
+first, followed by shared triples, then other projections. r34 uses its
+original tiled dot products and adaptive DSpark cost. r35 reuses integer
+corrections and uses the measured cost curve. The primary differences
+on the full bank are the CPU kernel and draft policy.
+
+Run `python -B tools\k34_full.py py --mode bias8` for Python. Use
+`cpp --mode bias8 --limit 320 --dense-gb 17.3697` for the short test.
+Add `--dry-run` to validate the configuration. Find the logs and JSON in
+`bench-full`. The legacy `RUN-R35-TESTS.cmd` requires the partial layout.
+
+## Earlier partial-layout results
+
+In the [eight-profile study](r35-partial-coding.csv), bias8 won all
+[six pairs](r35-partial-pairs.csv) on the same host executable. C++ rose
+from 1.48044 to 1.52922 tok/s and Python from 1.56859 to 1.58498 tok/s.
+The combined rate increased from 1.50967 to 1.54798. The last two C++
+pairs alone gave +1.71%. See [all 28 outputs and hashes](r35-partial-results.csv).
+Separate tests on different days cannot isolate version effects.
+
+A [three-way 320-token comparison](r35-partial-crosscheck.csv) used the
+original binaries, 48 shared layers and 48 CUDA attention layers. Profile
+A was r34 tile16 at 1.49996 tok/s. B was r35 bias8 at 1.50650. C used
+the r35 bias kernel and curve without the extra 6,993 records at 1.50941.
+This small difference did not show a reliable benefit from the extension.
+
+## Reproduce the earlier partial comparison
 
 Use an isolated r35 package with four complete original 188-shard mirrors,
 the r34 tile16 files and the r35 extension. Keep the original tensors for
@@ -40,7 +134,7 @@ a challenger if it wins most C++ passes, improves aggregate C++ decode and
 combined prefill plus decode, and loses at most 5% throughput on the long
 diagnostic. C++ has priority. The two coding prompts and the long C++ check
 have independent reference hashes. An unanswered quality failure excludes
-the profile. The launcher retains opt-in flags until validation.
+the profile. These partial flags remain opt-in for native mirrors.
 
 ## What changes
 
@@ -97,9 +191,7 @@ unpacking, SSD waits, GPU work and model generation are outside the timer.
 | 4 single rows | 586.824 | 660.069 | 1246.893 | +6.15% |
 
 Times sum the median for each union. Variant 4 won 77 of 80 comparisons
-with variant 1. This measurement applies to the selected layers. Full
-generation speed and the decision on further repacking require the paired
-benchmark. The same prompts informed the layer choice, so an unrelated
+with variant 1. This measurement applies to the selected layers. For generation speed, see the paired measurements above. The same prompts informed the layer choice, so an unrelated
 coding workload can have different coverage.
 
 [Six short full-model checks](smoke.csv) used the four physical copies,

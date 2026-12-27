@@ -1,4 +1,5 @@
 # Kimi K3.1 Pro on the RTX 4090 / 192 GiB RAM / four-NVMe machine (docs/kimi_k3.md, Kimi K3.1).
+# Converted full tile16 installations use four banks and never auto-fill native shards.
 # K3.1 Pro is Kimi K3 post-trained, with a DSA lightning indexer on each of its 24 MLA layers
 # (dsa_config): past 2,048 positions a query row attends the 2,048 rows its layer's indexer
 # picks. kimi_k3.exe needs to be a build that reads dsa_config (checked below); the rest is K3's
@@ -362,6 +363,28 @@ if ($DsaMirror) {
         throw 'Use the r33 GPU package with VramAuto 1 and VramPack 1 for the decode chain'
     }
 }
+# A converted installation keeps the native checkpoint on the last drive.
+# Protect it from K3_FILL even if only part of a migration is visible.
+$fullDir = Join-Path $ModelDir 'r35-full-tile16'
+$fullIndex = '69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7'
+$converted = (Test-Path -LiteralPath $fullDir -PathType Container) -and
+    !(Test-Path -LiteralPath (Join-Path $ModelDir 'model-00002-of-000096.safetensors'))
+if ($converted) {
+    $NoFill = $true
+    if (!$TileFull -and !$PSBoundParameters.ContainsKey('TileFull')) { $TileFull = $fullIndex }
+    if (!$TileFull) { throw 'Use the full bank or point ModelDir at a native checkpoint' }
+}
+if ($TileFull) {
+    if ($TileFull -ne $fullIndex) { throw 'Unsupported full bank for this Kimi K3.1 Pro build' }
+    if (!$PSBoundParameters.ContainsKey('EarlyPages') -and $useLp16) { $EarlyPages = 1 }
+    if (!$PSBoundParameters.ContainsKey('TileStats')) { $TileStats = 1 }
+    if (!$PSBoundParameters.ContainsKey('PrefetchTop')) { $env:K3_PREFETCH_TOP = '8' }
+    if (!$PSBoundParameters.ContainsKey('IoReaders') -and $IoPerDrive -eq 4) { $IoReaders = '4;4;4;4' }
+    if (!$PSBoundParameters.ContainsKey('IoDepth') -and $IoReaders -eq '4;4;4;4') { $IoDepth = '4;4;4;4' }
+    if (!$NoDenseCache -and !$DenseCache) { $DenseCache = Join-Path $ModelDir 'k3_dense_cache.bin' }
+    if (!$PSBoundParameters.ContainsKey('TileKernel')) { $TileKernel = 1 }
+    if ($draftDir -and $DraftCost -and !$PSBoundParameters.ContainsKey('DraftCurve')) { $DraftCurve = 1 }
+}
 $env:K3_TILE_FULL = $TileFull.ToLowerInvariant()
 if ($TileFull) {
     $NoFill = $true
@@ -373,15 +396,18 @@ if ($TileFull) {
         $base = Join-Path $dir 'r35-full-tile16'
         $idx = Get-Item -LiteralPath (Join-Path $base 'hot.idx')
         $data = Get-Item -LiteralPath (Join-Path $base 'hot.bin')
-        if ($idx.Length -ne 1978416 -or $data.Length -ne 1446456066048 -or
-            (Get-FileHash -LiteralPath $idx.FullName -Algorithm SHA256).Hash -ne $TileFull) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($idx.FullName))).Replace('-', '')
+        } finally { $sha.Dispose() }
+        if ($idx.Length -ne 1978416 -or $data.Length -ne 1446456066048 -or $hash -ne $TileFull) {
             throw "Incomplete or different full tile bank in $dir"
         }
     }
     if (@(Get-ChildItem -LiteralPath $shardDirs[2] -File -Filter '*.safetensors').Count -ne 188) {
         throw 'TileFull needs all original model shards on the fourth drive'
     }
-    Write-Host "Full tile16 on all four drives, 82432 experts. Index SHA256 $TileFull"
+    Write-Host "Full tile16 on all four drives, 82432 experts. Kernel $TileKernel, draft curve $DraftCurve. Index SHA256 $TileFull"
 }
 $env:K3_MIRROR = $(if ($NoMirror) { '0' } else { '1' })
 $env:K3_MIRROR_SPLIT = [string]$MirrorSplit

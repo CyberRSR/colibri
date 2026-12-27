@@ -48,6 +48,12 @@ function python {
         $global:LASTEXITCODE = 0
         return
     }
+    if ($env:TEST_NATIVE_LAYOUT) {
+        @([string]$env:K3_TILE_FULL,[string]$env:K3_TILE_ROOT,
+          [string]$env:K3_TILE_EXTRA,[string]$env:K3_TILE_TEST_DIR) | ConvertTo-Json -Compress
+        $global:LASTEXITCODE = 0
+        return
+    }
     if ($env:TEST_K34) {
         @($env:K3_TILE_ROOT,$env:K3_TILE_STATS,$env:K3_MX_KERNEL,$env:K3_EARLY_PAGES,
           [string]$env:K3_TILE_TEST_DIR) | ConvertTo-Json -Compress
@@ -142,6 +148,11 @@ function python {
                          ["1","2",""])
         self.assertEqual(self.launch(mirrors=3,TEST_K35="1",K3_TILE_KERNEL="1",K3_DRAFT_CURVE="2"),
                          ["0","0",""])
+
+    def test_clean_native_layout(self):
+        self.assertEqual(self.launch(mirrors=3,TEST_NATIVE_LAYOUT="1",K3_TILE_FULL="stale",
+                                     K3_TILE_ROOT="stale",K3_TILE_EXTRA="stale",
+                                     K3_TILE_TEST_DIR="stale"),["","","",""])
 
     def test_r34(self):
         import hashlib
