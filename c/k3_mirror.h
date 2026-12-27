@@ -240,6 +240,75 @@ static void k3_fill(const char *snap){
     free(dirs);
 }
 
+static void k3_mirror_weights(void){
+    /* the shares: K3_MIRROR_SPLITS="w0;w1;..." (the model folder, then each copy in K3_DIRS's
+     * order), or K3_MIRROR_SPLIT for one copy (the model folder's share, as before). Default equal. */
+    for(int k=0;k<=K3_MIRROR_MAX;k++) g_k3_mfrac[k]=0;
+    const char *ss=getenv("K3_MIRROR_SPLITS");
+    if(ss&&*ss){
+        double w[K3_MIRROR_MAX+1]={0}; int nw=0;
+        char buf[256]; snprintf(buf,sizeof buf,"%s",ss);
+        char *p=buf;
+        while(p&&*p&&nw<=K3_MIRROR_MAX){
+            char *sep=p; while(*sep&&*sep!=';'&&*sep!=',') sep++;
+            int last=(*sep==0); *sep=0;
+            if(*p){ double v=atof(p); if(v>0) w[nw++]=v; }
+            p=last?NULL:sep+1;
+        }
+        if(nw==g_k3_mnway){ double t=0; for(int k=0;k<nw;k++) t+=w[k]; for(int k=0;k<nw;k++) g_k3_mfrac[k]=w[k]/t; }
+        else fprintf(stderr,"[K3-MIRROR] K3_MIRROR_SPLITS has %d weight(s), the drives are %d: equal shares\n",nw,g_k3_mnway);
+    }
+    if(!g_k3_mfrac[0]){
+        const char *sp=getenv("K3_MIRROR_SPLIT");
+        if(g_k3_mnway==2&&sp&&atof(sp)>0.02&&atof(sp)<0.98){ g_k3_mfrac[0]=atof(sp); g_k3_mfrac[1]=1.0-g_k3_mfrac[0]; }
+        else for(int k=0;k<g_k3_mnway;k++) g_k3_mfrac[k]=1.0/g_k3_mnway;
+    }
+    const char *rows=getenv("K3_MIRROR_ROWS");
+    if(rows&&*rows) g_k3_mirror_rows=atoi(rows);
+}
+
+/* A complete tile bank is the only source of routed reads in this mode.
+ * Keep the original checkpoint on the fourth drive for tensor metadata,
+ * non-routed weights and dense-cache identity. Do not copy it back. */
+static int k34_full_mode;
+static char k34_paths[4][2100];
+static int k34_full_setup(Model *m,const char *snap,int segment){
+    const char *root=getenv("K3_TILE_FULL");
+    if(!root||!*root) return 0;
+#if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
+    char dirs[4][1024];
+    struct stat vol[4];
+    if(segment||!m->c.index_hd||strlen(root)!=64||strlen(snap)>1000||
+       (getenv("K3_IO_THREADS")&&*getenv("K3_IO_THREADS"))||
+       (getenv("K3_LOAD_THREADS")&&*getenv("K3_LOAD_THREADS"))||
+       k3m_dirs(getenv("K3_DIRS"),dirs,4)!=3||
+       (getenv("K3_MIRROR")&&!atoi(getenv("K3_MIRROR")))||
+       (getenv("K3_FILL")&&atoi(getenv("K3_FILL")))||
+       (getenv("K3_TILE_ROOT")&&*getenv("K3_TILE_ROOT"))||
+       (getenv("K3_TILE_EXTRA")&&*getenv("K3_TILE_EXTRA"))||
+       (getenv("K3_TILE_TEST_DIR")&&*getenv("K3_TILE_TEST_DIR"))) goto bad;
+    for(int k=0;k<4;k++){
+        snprintf(k34_paths[k],sizeof k34_paths[k],"%s/r35-full-tile16/hot.bin",k?dirs[k-1]:snap);
+        if(stat(k34_paths[k],vol+k)) goto bad;
+        for(int j=0;j<k;j++) if(vol[k].st_dev==vol[j].st_dev) goto bad;
+    }
+    st_init(&m->S,dirs[2]);
+    if(m->S.nfd!=188||m->S.nrep) goto bad;
+    for(int i=0;i<m->S.nfd;i++){
+        g_k3_mnrep[i]=3;
+        for(int j=0;j<3;j++) g_k3_mdir[j][i]=j+1;
+    }
+    g_k3_mirror_on=k34_full_mode=1;
+    g_k3_mnway=4;
+    k3_mirror_weights();
+    fprintf(stderr,"[K34-FULL] 188 checkpoint headers on drive 4, 82432 experts cut into 4 piece(s)\n");
+    return 1;
+bad:
+#endif
+    fprintf(stderr,"K3_TILE_FULL requires Windows Zen 4, four distinct tile volumes, original shards on the last and K3_FILL=0\n");
+    exit(2);
+}
+
 /* After st_init_multi: every shard file of the model's folder whose copies are on other drives
  * (K3_DIRS folders, the same size and header) gets up to K3_MIRROR_MAX of them as replicas
  * (st.h's mirror fds, for the readers' pread elsewhere than Windows; the readers on Windows open
@@ -299,30 +368,7 @@ static void k3_mirror_setup(Model *m){
     S->nrep=g_k3_mnway-1;
     for(int r=0;r<S->nrep;r++){ int c=0; for(int i=0;i<S->nfd&&i<ST_MAX_SHARDS;i++) c+=g_k3_mnrep[i]>r; S->nmirror[r]=c; }
 #endif
-    /* the shares: K3_MIRROR_SPLITS="w0;w1;..." (the model folder, then each copy in K3_DIRS's
-     * order), or K3_MIRROR_SPLIT for one copy (the model folder's share, as before). Default equal. */
-    for(int k=0;k<=K3_MIRROR_MAX;k++) g_k3_mfrac[k]=0;
-    const char *ss=getenv("K3_MIRROR_SPLITS");
-    if(ss&&*ss){
-        double w[K3_MIRROR_MAX+1]={0}; int nw=0;
-        char buf[256]; snprintf(buf,sizeof buf,"%s",ss);
-        char *p=buf;
-        while(p&&*p&&nw<=K3_MIRROR_MAX){
-            char *sep=p; while(*sep&&*sep!=';'&&*sep!=',') sep++;
-            int last=(*sep==0); *sep=0;
-            if(*p){ double v=atof(p); if(v>0) w[nw++]=v; }
-            p=last?NULL:sep+1;
-        }
-        if(nw==g_k3_mnway){ double t=0; for(int k=0;k<nw;k++) t+=w[k]; for(int k=0;k<nw;k++) g_k3_mfrac[k]=w[k]/t; }
-        else fprintf(stderr,"[K3-MIRROR] K3_MIRROR_SPLITS has %d weight(s), the drives are %d: equal shares\n",nw,g_k3_mnway);
-    }
-    if(!g_k3_mfrac[0]){
-        const char *sp=getenv("K3_MIRROR_SPLIT");
-        if(g_k3_mnway==2&&sp&&atof(sp)>0.02&&atof(sp)<0.98){ g_k3_mfrac[0]=atof(sp); g_k3_mfrac[1]=1.0-g_k3_mfrac[0]; }
-        else for(int k=0;k<g_k3_mnway;k++) g_k3_mfrac[k]=1.0/g_k3_mnway;
-    }
-    const char *rows=getenv("K3_MIRROR_ROWS");
-    if(rows&&*rows) g_k3_mirror_rows=atoi(rows);
+    k3_mirror_weights();
     char whole[160]="";
     if(g_k3_mirror_rows>=0)
         snprintf(whole,sizeof whole,"; in a step of more than %d rows each whole, from the drive whose queue is shorter (K3_MIRROR_ROWS)",

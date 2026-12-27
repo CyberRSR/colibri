@@ -20,7 +20,10 @@ static struct {
 typedef struct { uint32_t layer,expert,raw_crc,tile_crc; int64_t offset; } K34Entry;
 _Static_assert(sizeof(K34Entry)==24,"K34 index entry");
 static void k34_open(Model *m,const char *snap){
-    const char *root=getenv("K3_TILE_ROOT");
+    const char *root=getenv(k34_full_mode?"K3_TILE_FULL":"K3_TILE_ROOT");
+    if(k34_full_mode&&(!root||strcmp(root,"69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7"))){
+        fprintf(stderr,"K3_TILE_FULL does not match the verified K3.1 Pro index\n"); exit(2);
+    }
     if(!root||!*root) return;
     if(strlen(root)!=64||!m->c.index_hd||m->gx||m->c.latent!=3584||m->c.moe_inter!=3072||
        m->c.n_layers!=93||m->c.n_experts!=896||m->e_slot!=17547264||g_k3_mux_slots!=1||
@@ -42,13 +45,15 @@ static void k34_open(Model *m,const char *snap){
         const char *stage=getenv("K3_TILE_TEST_DIR");
         if(stage&&*stage) dir=stage;
         if(strlen(dir)>2000) goto bad;
-        snprintf(path,sizeof path,"%s/r34-tile16/hot.idx",dir);
+        const char *folder=k34_full_mode?"r35-full-tile16":"r34-tile16";
+        snprintf(path,sizeof path,"%s/%s/hot.idx",dir,folder);
         FILE *f=fopen(path,"rb");
         if(!f){ perror(path); exit(2); }
         uint32_t head[4];
         if(fread(head,1,16,f)!=16||memcmp(head,"K34T16V1",8)||head[2]<1||head[2]>82432||
            head[3]!=m->e_slot) goto bad;
         int n=(int)head[2];
+        if(k34_full_mode&&n!=82432) goto bad;
         size_t bytes=48+n*sizeof(K34Entry);
         uint8_t *buf=malloc(bytes);
         rewind(f);
@@ -70,7 +75,7 @@ static void k34_open(Model *m,const char *snap){
             k34.crc[l][e]=entry.tile_crc;
         }
         free(buf);
-        snprintf(path,sizeof path,"%s/r34-tile16/hot.bin",dir);
+        snprintf(path,sizeof path,"%s/%s/hot.bin",dir,folder);
         HANDLE h=CreateFileA(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
                              FILE_FLAG_OVERLAPPED|FILE_FLAG_NO_BUFFERING,NULL);
         LARGE_INTEGER size;

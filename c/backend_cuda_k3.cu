@@ -1556,7 +1556,37 @@ extern "C" int k3cu_exact_eval(int kind, uint32_t first, uint32_t count, uint32_
     return ok;
 }
 
+// One staging record, serialized by the existing copy stream. No extra
+// host traffic or arithmetic conversion. Each thread restores one group.
+static uint8_t *tile16_input;
+__global__ static void unpack_tile16(const uint8_t *src, uint8_t *dst) {
+    constexpr int LT=3584, MI=3072, groups=LT*MI/32;
+    const int tile=blockIdx.x, down=tile>=2*MI/16;
+    const int mat=down?1:2*(tile&1), row=down?tile*16-2*MI:tile/2*16;
+    const int ng=(down?MI:LT)/32;
+    const uint8_t *t=src+(down?2*groups+row*ng:tile*16*ng)*17;
+    uint8_t *base=dst+mat*groups*17;
+    for(int i=threadIdx.x;i<ng*16;i+=blockDim.x){
+        const int group=i/16, j=i%16, at=(row+j)*ng+group;
+        base[groups*16+at]=t[ng*256+i];
+        uint32_t lo=0, hi=0;
+        #pragma unroll
+        for(int k=0;k<4;k++){
+            uint32_t q=reinterpret_cast<const uint32_t*>(t)[(group*4+k)*16+j];
+            uint32_t a=(q&0x0f0f0f0fu), b=(q>>4)&0x0f0f0f0fu;
+            a=(a|(a>>4))&0x00ff00ffu;
+            b=(b|(b>>4))&0x00ff00ffu;
+            uint32_t x=(a|(a>>8))&65535u, y=(b|(b>>8))&65535u;
+            lo|=x<<((k&1)*16); hi|=y<<((k&1)*16);
+            if(k&1){
+                auto p=reinterpret_cast<uint32_t*>(base)+at*4+k/2;
+                p[0]=lo; p[2]=hi; lo=hi=0;
+            }
+        }
+    }
+}
 static void slots_free() {
+    cudaFree(tile16_input); tile16_input=nullptr;
     for (int b = 0; b < K3_SLOTS; b++) {
         cudaFree(S[b].w); cudaFree(S[b].rows); cudaFree(S[b].gq); cudaFree(S[b].gs);
         S[b].w = nullptr; S[b].rows = nullptr; S[b].gq = nullptr; S[b].gs = nullptr;
@@ -1598,9 +1628,15 @@ extern "C" int k3cu_moe_begin(const int8_t *zq, const float *zs, int n, int LT, 
     return 1;
 }
 
-extern "C" int k3cu_moe_expert(const uint8_t *bytes, const int *rows, int r, int pair0, int tag) {
-    if (ready && !on_device()) return -1;
+static int submit_expert(const uint8_t *bytes, const int *rows, int r, int pair0, int tag, bool tile) {
+    if (ready && !on_device()) return 0;
     if (!m_on || failed || !bytes || !rows || r < 1 || pair0 < 0 || pair0 + r > m_npairs) return 0;
+    if(tile){
+        constexpr size_t groups=3584*3072/32;
+        if(m_LT!=3584 || m_MI!=3072 || m_ebytes!=groups*51) return 0;
+        for(int i=0;i<6;i++) if(m_off[i]!=groups*((i/2)*17+(i%2)*16)) return 0;
+        if(!tile16_input && !checked(cudaMalloc(&tile16_input,m_ebytes),"tile16 input")) return 0;
+    }
     const int b = m_next;
     K3Slot *s = &S[b];
     if (s->busy) {   // its kernels before must be done before its bytes change
@@ -1612,8 +1648,12 @@ extern "C" int k3cu_moe_expert(const uint8_t *bytes, const int *rows, int r, int
     }
     for (int i = 0; i < r; i++) if (rows[i] < 0 || rows[i] >= m_n) return 0;
     double t0 = now_s();
-    if (!checked(cudaMemcpyAsync(s->w, bytes, m_ebytes, cudaMemcpyHostToDevice, s_copy), "expert bytes") ||
-        !checked(cudaEventRecord(e_copied, s_copy), "expert bytes") ||
+    if (!checked(cudaMemcpyAsync(tile?tile16_input:s->w, bytes, m_ebytes, cudaMemcpyHostToDevice, s_copy), "expert bytes")) return 0;
+    if(tile){
+        unpack_tile16<<<(2*3072+3584)/16,256,0,s_copy>>>(tile16_input,s->w);
+        if(!checked(cudaGetLastError(),"unpack tile16")) return 0;
+    }
+    if (!checked(cudaEventRecord(e_copied, s_copy), "expert bytes") ||
         !checked(cudaEventSynchronize(e_copied), "expert bytes")) return 0;   // the caller's bytes are free again
     t_copy += now_s() - t0;
     const uint8_t *w = s->w;
@@ -1645,6 +1685,12 @@ extern "C" int k3cu_moe_expert(const uint8_t *bytes, const int *rows, int r, int
     return 1;
 }
 
+extern "C" int k3cu_moe_expert(const uint8_t *bytes, const int *rows, int r, int pair0, int tag) {
+    return submit_expert(bytes,rows,r,pair0,tag,false);
+}
+extern "C" int k3cu_moe_tile16(const uint8_t *bytes, const int *rows, int r, int pair0, int tag) {
+    return submit_expert(bytes,rows,r,pair0,tag,true);
+}
 extern "C" int k3cu_moe_poll(int *tags, int cap) {
     if (ready && !on_device()) return -1;
     if (!m_on || failed || !tags) return -1;

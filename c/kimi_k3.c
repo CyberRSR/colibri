@@ -2679,9 +2679,11 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
     if(layer_begin<0||layer_end>c->n_layers||layer_begin>=layer_end){
         fprintf(stderr,"invalid Kimi K3 layer range [%d,%d) for %d layers\n",
                 layer_begin,layer_end,c->n_layers); exit(1); }
-    if(!segment_mode) k3_fill(snap);   /* K3_FILL: the model's folder gets what K3_DIRS's hold and it lacks */
-    st_init_multi(&m->S,snap,getenv("K3_DIRS"));   /* K3_DIRS: extra shard dirs (multi-drive split) */
-    if(!segment_mode) k3_mirror_setup(m);   /* K3_MIRROR: the files whole on another drive too */
+    if(!k34_full_setup(m,snap,segment_mode)){
+        if(!segment_mode) k3_fill(snap);   /* K3_FILL: the model's folder gets what K3_DIRS's hold and it lacks */
+        st_init_multi(&m->S,snap,getenv("K3_DIRS"));   /* K3_DIRS: extra shard dirs (multi-drive split) */
+        if(!segment_mode) k3_mirror_setup(m);   /* K3_MIRROR: the files whole on another drive too */
+    }
     m->pfx[0]=0;   /* probe a layer-0 tensor: embed/head live in one of the LAST shards */
     if(!st_has(&m->S,"model.layers.0.input_layernorm.weight")&&
        st_has(&m->S,"language_model.model.layers.0.input_layernorm.weight"))
@@ -4237,6 +4239,9 @@ static void k3_expert_window(const Model *m, const ERef *er, int64_t *a0, int64_
 static void expert_read_h0(Model *m, int li, int eid, Slot *s, K3Own *own, int part, int64_t lo, int64_t nb){
     k3_slot_base(m,s);
 #if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
+    if(k34_full_mode&&(!part||s->tile!=16)){
+        fprintf(stderr,"[K34-FULL] unexpected native read\n"); fflush(stderr); _exit(2);
+    }
     if(part&&s->tile){
         int copy=part>=100?part-100:part-1;
         int64_t pos=(k34.ordinal[li][eid]-1)*m->e_slot;
@@ -4597,7 +4602,8 @@ static void k3_io_start(Model *m){
     for(int i=0;i<(K3_MIRROR_MAX+1)*ST_MAX_SHARDS;i++){   /* the shards' files, then each copy on other drives */
         const int fi=i%ST_MAX_SHARDS, rep=i/ST_MAX_SHARDS;   /* rep 0: the model folder's file; 1..: its copies */
         if(fi>=m->S.nfd){ if(rep) g_io.mdrive_of[rep-1][fi]=-1; continue; }
-        const char *path=rep?g_k3_mpath[rep-1][fi]:m->S.paths[fi];
+        if(k34_full_mode&&rep>3) continue;
+        const char *path=k34_full_mode?k34_paths[rep]:(rep?g_k3_mpath[rep-1][fi]:m->S.paths[fi]);
         if(rep&&!g_k3_mnrep[fi]){ g_io.mdrive_of[rep-1][fi]=-1; continue; }
         if(!path){ if(rep) g_io.mdrive_of[rep-1][fi]=-1; continue; }
         struct stat sb;
@@ -4641,6 +4647,9 @@ static void k3_io_start(Model *m){
     }
     for(int d=0;d<g_io.ndrive;d++)
         if(g_io.depth[d]>g_io.speed[d].readers) g_io.depth[d]=g_io.speed[d].readers;
+    if(k34_full_mode&&(g_io.ndrive!=4||g_io.nth<4||!g_k3_mirror_full)){
+        fprintf(stderr,"[K34-FULL] four active reader queues required\n"); exit(2);
+    }
     atexit(k3_io_stop);
     int nm=0;
     for(int i=0;i<m->S.nfd&&i<ST_MAX_SHARDS;i++) nm+=g_k3_mnrep[i]>0;
@@ -4804,7 +4813,7 @@ static void k3_io_submit_left(Model *m, Slot *s, int li, int eid, int prefetch,i
     for(int r=0;r<nrep;r++) drv[r+1]=g_io.mdrive_of[r][fi];
     int64_t a0=0, pad=0, dlen=0, want=0;
 #if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
-    if(k34.enabled&&k34.decode&&nrep==3&&k34.ordinal[li][eid]){
+    if(k34.enabled&&(k34.decode||k34_full_mode)&&nrep==3&&k34.ordinal[li][eid]){
         s->tile=16;
         a0=(k34.ordinal[li][eid]-1)*m->e_slot;
         dlen=want=m->e_slot;
@@ -4967,7 +4976,8 @@ static void k3_io_wait_slot(Model *m, Slot *s){
  * Drain speculative reads and retire tiled contents before a new prompt.
  * Allocations and native history pins stay in their original slots. */
 static void k34_prompt(Model *m){
-    if(!k34.enabled) return;
+    /* All CPU and CUDA prompt paths accept full banks. Retain the hot slots. */
+    if(!k34.enabled||k34_full_mode) return;
     for(int l=1;l<m->c.n_layers;l++){
         LCache *lc=m->ecache+l;
         for(int i=0;i<lc->n;i++){
@@ -5504,6 +5514,13 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
                       *w3p=w2s+m->e_w2s, *w3s=w3p+m->e_w1p;
         (void)w2s;
         float *sg=k3_task_scratch((size_t)2*r*rows), *su=sg+(size_t)r*rows;
+#ifdef K31_ZEN4_KERNELS
+        if(sl[j]->tile){
+            const uint8_t *t=w1p+(size_t)o0*gb1*34;
+            k34_block(sg,rows,XQ+(size_t)first[j]*LT,XS+(size_t)first[j]*gb1,t,r,LT,rows,16,2);
+            k34_block(su,rows,XQ+(size_t)first[j]*LT,XS+(size_t)first[j]*gb1,t+16*gb1*17,r,LT,rows,16,2);
+        }else
+#endif
         if(XQ){
             matmul_mxfp4_i8_pre(sg,XQ+(size_t)first[j]*LT,XS+(size_t)first[j]*gb1,w1p+(size_t)o0*rb1,w1s+(size_t)o0*gb1,r,LT,rows);
             matmul_mxfp4_i8_pre(su,XQ+(size_t)first[j]*LT,XS+(size_t)first[j]*gb1,w3p+(size_t)o0*rb1,w3s+(size_t)o0*gb1,r,LT,rows);
@@ -5538,6 +5555,12 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
         int o0=blk*BR, rows=LT-o0<BR?LT-o0:BR;
         const uint8_t *w2p=sl[j]->buf+m->e_w1p+m->e_w1s, *w2s=w2p+m->e_w2p;
         float *sy=k3_task_scratch((size_t)r*rows);
+#ifdef K31_ZEN4_KERNELS
+        if(sl[j]->tile){
+            const uint8_t *t=sl[j]->buf+2*(m->e_w1p+m->e_w1s)+(size_t)o0*gb2*17;
+            k34_block(sy,rows,GQ+(size_t)first[j]*MI,GS+(size_t)first[j]*gb2,t,r,MI,rows,16,1);
+        }else
+#endif
         if(GQ) matmul_mxfp4_i8_pre(sy,GQ+(size_t)first[j]*MI,GS+(size_t)first[j]*gb2,w2p+(size_t)o0*rb2,w2s+(size_t)o0*gb2,r,MI,rows);
         else   matmul_mxfp4(sy,G+(size_t)first[j]*MI,w2p+(size_t)o0*rb2,w2s+(size_t)o0*gb2,r,MI,rows);
         for(int i=0;i<r;i++)
@@ -5884,7 +5907,9 @@ static void k3g_feed(void){
         if(j>=0){
             scan=j+1;
             k3_ck_slot(m,w->sl[j],li,w->uids[j],j,"gpu takes");
-            if(!k3cu_moe_expert(w->sl[j]->buf,w->poslist+w->pfirst[j],w->pcnt[j],w->pfirst[j],j)){
+            int ok=(w->sl[j]->tile?k3cu_moe_tile16:k3cu_moe_expert)(
+                w->sl[j]->buf,w->poslist+w->pfirst[j],w->pcnt[j],w->pfirst[j],j);
+            if(ok!=1){
                 atomic_store(&g_k3g.fail,1); break;
             }
             k3_ck_slot(m,w->sl[j],li,w->uids[j],j,"gpu copied");
@@ -7695,6 +7720,7 @@ static float *step_chunk_ex(Model *m, const int *ids, int pos0, int C,
                             int *cancelled){
     Cfg *c=&m->c; int D=c->hidden;
     if(cancelled) *cancelled=0;
+    if(k34_full_mode&&!k3_waves_on()){ fprintf(stderr,"[K34-FULL] waves disabled\n"); exit(2); }
     if(k34.enabled&&k34.decode&&(C>8||!k3_waves_on())){
         fprintf(stderr,"[K34] tiled decode requires CPU waves of at most eight rows\n"); exit(2);
     }
@@ -9550,6 +9576,7 @@ int main(int argc, char **argv){
     int nlayers=getenv("K3_LAYERS")?atoi(getenv("K3_LAYERS")):0;
     Model m;
     model_init(&m,snap,nlayers);
+    if(k34_full_mode) k34_open(&m,snap); /* pin_seed also queues routed reads */
     if(serving&&k3_vision_wanted(&m.S)) g_k3v=k3v_load(&m.S,snap,&g_k3v_pad);   /* pictures (K3_VISION=0: off) */
     rt_init("kimi_k3",m.c.n_layers,m.c.n_experts);   /* counters, identity, ROUTE_TRACE */
     /* A layer with no counter row is a layer that cannot be credited: dense layers do not
@@ -9580,7 +9607,7 @@ int main(int argc, char **argv){
 #ifdef COLI_CUDA
     k3_cu_tier_start(&m);      /* COLI_CUDA=1 with no Vulkan tier: the same tier on the CUDA device */
 #endif
-    k34_open(&m,snap);
+    if(!k34_full_mode) k34_open(&m,snap);
     if(getenv("K3_TRACE")){
         m.trace=fopen(getenv("K3_TRACE"),"wb");
         if(!m.trace){ perror(getenv("K3_TRACE")); return 1; }

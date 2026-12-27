@@ -50,7 +50,16 @@ def digest(path):
 
 
 def build(model,folder,exe,traces,n):
-    selected=hot(traces,n)
+    selected=hot(traces,n) if traces else [(l,e) for l in range(1,93) for e in range(896)]
+    if not traces and n!=82432:
+        raise ValueError("A trace is required for partial packs")
+    build_selected(model,folder,exe,selected)
+
+
+def build_selected(model,folder,exe,selected):
+    n=len(selected)
+    if not 1<=n<=82432 or len(set(selected))!=n:
+        raise ValueError("Invalid or duplicate expert selection")
     source=records(model)
     keys=sorted(selected,key=source.get)
     folder.mkdir(parents=True,exist_ok=False)

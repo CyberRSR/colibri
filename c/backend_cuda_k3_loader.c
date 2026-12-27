@@ -15,6 +15,7 @@ static void (*p_host_free)(void *);
 static int (*p_exact_eval)(int, uint32_t, uint32_t, uint32_t *);
 static int (*p_moe_begin)(const int8_t *, const float *, int, int, int, float, float, size_t, const size_t *, float *, int);
 static int (*p_moe_expert)(const uint8_t *, const int *, int, int, int);
+static int (*p_moe_tile16)(const uint8_t *, const int *, int, int, int);
 static int (*p_moe_poll)(int *, int);
 static int (*p_moe_wait)(void);
 static int (*p_moe_end)(void);
@@ -78,6 +79,7 @@ int k3cu_init(int device) {
     BIND(moe_begin); BIND(moe_expert); BIND(moe_poll); BIND(moe_wait); BIND(moe_end); BIND(matmul); BIND(mla); BIND(router); BIND(shared); BIND(report); BIND(shutdown);
 #undef BIND
 #define K33_BIND_OPTIONAL(n) do { FARPROC fn=GetProcAddress(h,"k3cu_" #n); if(fn) memcpy(&p_##n,&fn,sizeof fn); } while(0)
+    K33_BIND_OPTIONAL(moe_tile16);
     K33_BIND_OPTIONAL(chain_ready); K33_BIND_OPTIONAL(chain_kda); K33_BIND_OPTIONAL(chain_mla); K33_BIND_OPTIONAL(chain_pick); K33_BIND_OPTIONAL(chain_route);
 #undef K33_BIND_OPTIONAL
     {
@@ -128,6 +130,9 @@ int k3cu_moe_begin(const int8_t *zq, const float *zs, int n, int LT, int MI, flo
 }
 int k3cu_moe_expert(const uint8_t *bytes, const int *rows, int r, int pair0, int tag) {
     return module ? p_moe_expert(bytes, rows, r, pair0, tag) : 0;
+}
+int k3cu_moe_tile16(const uint8_t *bytes, const int *rows, int r, int pair0, int tag) {
+    return module && p_moe_tile16 ? p_moe_tile16(bytes,rows,r,pair0,tag) : 0;
 }
 int k3cu_moe_poll(int *tags, int cap) { return module ? p_moe_poll(tags, cap) : -1; }
 int k3cu_moe_wait(void) { return module ? p_moe_wait() : -1; }

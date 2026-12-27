@@ -255,6 +255,10 @@ def preflight(args):
     dirs = [args.model] + [Path(d).resolve() for d in args.mirrors.split(";") if d][:ways-1]
     if len(set(dirs)) != ways or (ways==4 and args.mirrors.count(";") != 2):
         raise ValueError(f"Provide {ways} different model folders")
+    if getattr(args, "full_tiles", False):
+        from k34_full import check_dirs
+        check_dirs(dirs)
+        return {p.name: digest(p) for p in binaries}
     shards = {p.name: p.stat().st_size for p in args.model.glob("*.safetensors")}
     if len(shards) != 188:
         raise ValueError(f"Expected 188 shards in {args.model}, got {len(shards)}")
@@ -322,7 +326,10 @@ def parse(log, raw, cfg, task, limit, dump=None):
     if not 0 < tokens <= limit or (tokens < limit and not eos) or elapsed <= 0:
         raise ValueError("Incomplete generation")
     ways, readers = reader_team(cfg)
-    match(rf"188 of 188 shard files.*cut into {ways} piece\(s\)")
+    if cfg.get("K3_TILE_FULL"):
+        match(r"\[K34-FULL\] 188 checkpoint headers on drive 4, 82432 experts cut into 4 piece\(s\)")
+    else:
+        match(rf"188 of 188 shard files.*cut into {ways} piece\(s\)")
     match(r"\[K3\] dense cache: \d+ matrices, [\d.]+ GB read from")
     match(r"\[K3-CUDA\] dense \(run\): [1-9]\d* matmuls")
     if "K3_MX_KERNEL" in cfg:
