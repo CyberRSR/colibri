@@ -45,7 +45,7 @@ static void k34_open_bank(Model *m,const char *snap,const char *root,int bank){
         const char *stage=getenv("K3_TILE_TEST_DIR");
         if(stage&&*stage) dir=stage;
         if(strlen(dir)>2000) goto bad;
-        const char *folder=bank?"r35-layers8":"r34-tile16";
+        const char *folder=k34_full_mode?"r35-full-tile16":bank?"r35-layers8":"r34-tile16";
         snprintf(path,sizeof path,"%s/%s/hot.idx",dir,folder);
         FILE *f=fopen(path,"rb");
         if(!f){ perror(path); exit(2); }
@@ -53,7 +53,7 @@ static void k34_open_bank(Model *m,const char *snap,const char *root,int bank){
         if(fread(head,1,16,f)!=16||memcmp(head,"K34T16V1",8)||head[2]<1||head[2]>82432||
            head[3]!=m->e_slot) goto bad;
         int n=(int)head[2];
-        if(bank&&n!=6993) goto bad;
+        if((bank&&n!=6993)||(k34_full_mode&&n!=82432)) goto bad;
         size_t bytes=48+n*sizeof(K34Entry);
         uint8_t *buf=malloc(bytes);
         rewind(f);
@@ -93,7 +93,10 @@ bad:
     exit(2);
 }
 static void k34_open(Model *m,const char *snap){
-    const char *root=getenv("K3_TILE_ROOT"),*extra=getenv("K3_TILE_EXTRA");
+    const char *root=getenv(k34_full_mode?"K3_TILE_FULL":"K3_TILE_ROOT"),*extra=getenv("K3_TILE_EXTRA");
+    if(k34_full_mode&&(!root||strcmp(root,"69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7"))){
+        fprintf(stderr,"K3_TILE_FULL does not match the verified K3.1 Pro index\n"); exit(2);
+    }
     k35_kernel=k31_option("K3_TILE_KERNEL",2);
     if(!root||!*root){
         if(k35_kernel||(extra&&*extra)){ fprintf(stderr,"r35 requires K3_TILE_ROOT\n"); exit(2); }

@@ -115,6 +115,41 @@ static int check_experts(int LT, int MI, float b1, float b2, const int *rs, int 
     }
     printf("experts %dx%d (SiTU %g, %g): %d experts, %d pairs, %zu outputs: %zu differ\n",
            LT, MI, b1, b2, ne, tot, (size_t)tot * LT, diff);
+#ifdef K31_ZEN4_KERNELS
+    if(LT==3584&&MI==3072){
+        uint8_t *tmp=malloc(eb);
+        if(!tmp) return 1;
+        for(int e=0;e<ne;e++){
+            k34_transform(tmp,slots[e].buf,LT,MI,16,0);
+            memcpy(slots[e].buf,tmp,eb);
+            slots[e].tile=16;
+        }
+        free(tmp);
+        float *yt=falloc((size_t)tot*LT);
+        k3_wave(m,wave,ne,sl,first,rs,XQ,XS,NULL,G,GQ,GS,yt);
+        if(memcmp(yt,Yc,(size_t)tot*LT*4)){ fprintf(stderr,"tile16 CPU prompt mismatch\n"); return 1; }
+        free(yt);
+        memset(Yg,0xff,(size_t)tot*LT*4);
+        if(!k3cu_moe_begin(zq,zs,nrows,LT,MI,b1,b2,eb,off,Yg,tot)) return 1;
+        int count=0;
+        for(int e=0;e<ne;e++){
+            if(k3cu_moe_tile16(slots[e].buf,pos+first[e],rs[e],first[e],e)!=1) return 1;
+            int k=k3cu_moe_poll(tags,64);
+            if(k<0) return 1;
+            count+=k;
+        }
+        while(count<ne){
+            if(k3cu_moe_wait()!=1) return 1;
+            int k=k3cu_moe_poll(tags,64);
+            if(k<=0) return 1;
+            count+=k;
+        }
+        if(!k3cu_moe_end()||count!=ne||memcmp(Yg,Yc,(size_t)tot*LT*4)){
+            fprintf(stderr,"tile16 CUDA prompt mismatch\n"); return 1;
+        }
+        printf("tile16 CPU and CUDA prompt vs native: %zu outputs identical\n",(size_t)tot*LT);
+    }
+#endif
     k3cu_host_free(Yg);
     for(int e = 0; e < ne; e++) free(slots[e].buf);
     free(slots); free(sl); free(z); free(zq); free(zs); free(first); free(pos); free(wave);

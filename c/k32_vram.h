@@ -289,6 +289,18 @@ static int k32_place(Model *m,W **list,int n,int limit,int automatic,int pack,do
                 groups[j].score=1;
             }
         }
+        /* In a full-bank run, keep the chains first, then fill complete
+         * shared triples before unrelated projections. Short timing noise
+         * in the startup probe should not switch off asynchronous overlap. */
+        if(k34_full_mode){
+            for(int i=first;i<count;i++){
+                if(groups[i].priority) groups[i].priority++;
+                else if(groups[i].n==3&&groups[i].measured){
+                    groups[i].priority=1;
+                    groups[i].score=1;
+                }
+            }
+        }
         qsort(groups+first,(size_t)(count-first),sizeof *groups,k32_compare);
     }
     int triples=0,skips=0;

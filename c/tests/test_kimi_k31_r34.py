@@ -60,6 +60,17 @@ class Bench34(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"Plan mismatch"):
                 b.main(again)
 
+    def test_full_bank_rejects_mixed_layout(self):
+        cfg=dict(r.profile("I",True),K3_TILE_ROOT="",K3_TILE_FULL=self.root)
+        log=(f"[K34-PAGES] large pages before GPU staging\n[K34-INDEX] root={self.root} records=82432 staged=0\n"
+             "[K34-LAYOUT] native=0 tiled=8 one=4 two=3 many=1 checked=1000\n")
+        row={"decode_experts":8,**{f"expert_rows_{i}":n for i,n in enumerate([4,3,1,0,0,0,0,0],1)}}
+        self.assertEqual(r.layout_stats(log,cfg,row)["layout_pct"],100)
+        for old,new in (("native=0 tiled=8","native=1 tiled=7"),("82432","4096"),
+                        ("staged=0","staged=1"),(self.root,"b"*64)):
+            with self.assertRaises(ValueError):
+                r.layout_stats(log.replace(old,new),cfg,row)
+
     def test_fallback(self):
         calls=[]
         def run(args):

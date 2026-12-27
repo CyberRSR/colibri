@@ -91,7 +91,7 @@ def check_tiles(args,chosen):
 def layout_stats(log,cfg,result):
     records=re.findall(r"\[K34-LAYOUT\] ([^\r\n]+)",log)
     index=re.findall(r"\[K34-INDEX\] ([^\r\n]+)",log)
-    root=cfg["K3_TILE_ROOT"]
+    root=cfg.get("K3_TILE_FULL") or cfg["K3_TILE_ROOT"]
     if (len(records)!=1 or len(index)!=int(bool(root)) or
             log.count("[K34-PAGES]")!=int(cfg["K3_EARLY_PAGES"])):
         raise ValueError("Missing or repeated r34 layout, page or index diagnostics")
@@ -105,6 +105,8 @@ def layout_stats(log,cfg,result):
         raise ValueError("Inconsistent r34 expert coverage")
     if root:
         head=fields(index[0])
+        if cfg.get("K3_TILE_FULL") and (head["records"]!="82432" or counts["native"]):
+            raise ValueError("Incomplete full bank or native expert reads")
         if (head["root"]!=root or head["staged"]!="0" or not counts["tiled"] or
                 not 0<counts["checked"]<=int(head["records"])+result.get("extension_records",0)):
             raise ValueError("Missing, staged or different tile records")

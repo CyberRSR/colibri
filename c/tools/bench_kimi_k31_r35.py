@@ -102,7 +102,8 @@ def layer_stats(log,cfg,result):
     if extra and (idx[0]["root"]!=cfg["K3_TILE_EXTRA"] or idx[0]["staged"]!="0" or
                   int(idx[0]["records"])!=EXTRA):
         raise ValueError("Staged or different r35 records")
-    if len(re.findall(r"\[K34-INDEX\] root=\w+ records=4096 staged=0\b",log))!=1:
+    expected=82432 if cfg.get("K3_TILE_FULL") else 4096
+    if len(re.findall(rf"\[K34-INDEX\] root=\w+ records={expected} staged=0\b",log))!=1:
         raise ValueError("Wrong baseline size or staged tiles")
     a=layers[0]
     calls,tiled,rows,waves=(int(a[k]) for k in ("calls","tiled","rows","waves"))
@@ -111,7 +112,7 @@ def layer_stats(log,cfg,result):
             not 0<=tiled<=calls<=int(result["decode_experts"]) or not 0<waves<=calls or
             not math.isfinite(seconds) or seconds<=0 or
             rows!=len(LAYERS)*16*(result["steps"]+result["proposed"]) or
-            not calls<=rows<=8*calls or (extra and not tiled)):
+            not calls<=rows<=8*calls or (extra and not tiled) or (cfg.get("K3_TILE_FULL") and tiled!=calls)):
         raise ValueError("Invalid r35 layer totals or wrong kernel")
     return dict(focus_calls=calls,focus_tiled=tiled,focus_rows=rows,focus_waves=waves,
                 focus_cpu_s=seconds,focus_pct=round(100*tiled/calls,4),

@@ -173,6 +173,8 @@ param(
     [ValidateRange(1,8192)][int]$ChainMB = 512,
     # r34. Empty uses original tensors. The benchmark pins the tested index.
     [ValidatePattern('^([0-9a-f]{64})?$')][string]$TileRoot = '',
+    # All routed experts. The last mirror still holds the original checkpoint.
+    [ValidatePattern('^([0-9a-f]{64})?$')][string]$TileFull = '',
     [ValidateSet(0,1)][int]$TileStats = 0,
     [ValidateSet(0,1)][int]$EarlyPages = 0,
     [ValidatePattern('^([0-9a-f]{64})?$')][string]$TileExtra = '',
@@ -228,6 +230,7 @@ if (!$engineText.Contains('dsa_config')) {
 $chainEngine = $engineText.Contains('K3_CHAIN_LAYERS')
 $tileEngine = $engineText.Contains('K3_TILE_ROOT')
 $r35Engine = $engineText.Contains('K3_TILE_EXTRA') -and $engineText.Contains('K3_DRAFT_CURVE')
+$fullEngine = $engineText.Contains('K3_TILE_FULL')
 Remove-Variable engineText
 if (!$Cpu -and !$CpuExperts -and !(Test-Path -LiteralPath (Join-Path $EngineDir 'coli_cuda_k3.dll') -PathType Leaf)) {
     Write-Warning "No coli_cuda_k3.dll in $EngineDir (c\build_k3_cuda.bat): a prompt's experts stay on the CPU"
@@ -246,6 +249,7 @@ if (!$Cpu -and !$CpuExperts) {
         $indexerOnGpu = $dllText.Contains('k3cu_dsa_mask')
         $chainDll = $dllText.Contains('k3cu_chain_ready') -and $dllText.Contains('k3cu_chain_mla') -and
             $dllText.Contains('k3cu_chain_pick') -and $dllText.Contains('k3cu_chain_kda') -and $dllText.Contains('k3cu_chain_route')
+        $fullCuda = $dllText.Contains('k3cu_moe_tile16')
         Remove-Variable dllText
     }
     if (!$indexerOnGpu -and !$AllowCpuIndexer) {
@@ -341,6 +345,12 @@ if ($useAutoI) {
     $VramAuto = 1
     $KdaCompact = 1
     $RouterBatch = 1
+    # r33.1 paired coding winner. Keep independent DSA and routing experiments explicit.
+    if ($chainEngine -and $chainDll -and !$PSBoundParameters.ContainsKey('ChainLayers') -and
+        !$PSBoundParameters.ContainsKey('ChainRoute') -and !$PSBoundParameters.ContainsKey('DsaMirror')) {
+        $ChainLayers = 48
+        if (!$PSBoundParameters.ContainsKey('NoFill')) { $NoFill = $true }
+    }
     if (!$PSBoundParameters.ContainsKey('VramStats')) { $VramStats = 1 }
 }
 if ($ChainLayers -and !$PSBoundParameters.ContainsKey('DsaMirror')) { $DsaMirror = 2 }
@@ -351,6 +361,27 @@ if ($DsaMirror) {
         !$indexerOnGpu -or !$chainDll -or !$chainEngine) {
         throw 'Use the r33 GPU package with VramAuto 1 and VramPack 1 for the decode chain'
     }
+}
+$env:K3_TILE_FULL = $TileFull.ToLowerInvariant()
+if ($TileFull) {
+    $NoFill = $true
+    if (!$fullEngine -or $TileRoot -or $TileExtra -or $NoMirror -or $shardDirs.Count -ne 3 -or $ReadAheadGB -or
+        $Cpu -or $CpuExperts -or !$indexerOnGpu -or !$fullCuda) {
+        throw 'TileFull requires the complete Windows GPU package, no partial banks, four drives and ReadAheadGB 0'
+    }
+    foreach ($dir in (@($ModelDir) + @($shardDirs))) {
+        $base = Join-Path $dir 'r35-full-tile16'
+        $idx = Get-Item -LiteralPath (Join-Path $base 'hot.idx')
+        $data = Get-Item -LiteralPath (Join-Path $base 'hot.bin')
+        if ($idx.Length -ne 1978416 -or $data.Length -ne 1446456066048 -or
+            (Get-FileHash -LiteralPath $idx.FullName -Algorithm SHA256).Hash -ne $TileFull) {
+            throw "Incomplete or different full tile bank in $dir"
+        }
+    }
+    if (@(Get-ChildItem -LiteralPath $shardDirs[2] -File -Filter '*.safetensors').Count -ne 188) {
+        throw 'TileFull needs all original model shards on the fourth drive'
+    }
+    Write-Host "Full tile16 on all four drives, 82432 experts. Index SHA256 $TileFull"
 }
 $env:K3_MIRROR = $(if ($NoMirror) { '0' } else { '1' })
 $env:K3_MIRROR_SPLIT = [string]$MirrorSplit
@@ -415,9 +446,10 @@ if (($TileRoot -or $EarlyPages -or $MxKernel -in 'J','K') -and !$tileEngine) {
     throw 'Use the r34 Kimi executable for the selected layout and CPU settings'
 }
 Remove-Item -LiteralPath Env:K3_TILE_TEST_DIR -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath Env:K3_TILE_EXTRA -ErrorAction SilentlyContinue
 $env:K3_TILE_ROOT = $TileRoot.ToLowerInvariant()
 if (($TileExtra -or $TileKernel -or $DraftCurve) -and !$r35Engine) { throw 'Use the r35 Kimi executable' }
-if (($TileExtra -or $TileKernel) -and !$TileRoot) { throw 'r35 tile settings require TileRoot' }
+if (($TileExtra -or $TileKernel) -and !$TileRoot -and !$TileFull) { throw 'r35 tile settings require TileRoot' }
 if ($DraftCurve -and (!$DraftCost -or !$draftDir)) { throw 'DraftCurve requires DSpark and DraftCost 1' }
 $env:K3_TILE_EXTRA = $TileExtra.ToLowerInvariant()
 $env:K3_TILE_KERNEL = [string]$TileKernel

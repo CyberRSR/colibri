@@ -50,7 +50,10 @@ def digest(path):
 
 
 def build(model,folder,exe,traces,n):
-    build_selected(model,folder,exe,hot(traces,n))
+    selected=hot(traces,n) if traces else [(l,e) for l in range(1,93) for e in range(896)]
+    if not traces and n!=82432:
+        raise ValueError("A trace is required for partial packs")
+    build_selected(model,folder,exe,selected)
 
 
 def build_selected(model,folder,exe,selected):

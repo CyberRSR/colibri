@@ -44,7 +44,7 @@ def package(exe, output, k3_cuda):
                  "tools/bench_kimi_k31_r31.py", "tools/k31_cache_replay.py",
                  "tools/bench_kimi_k31_r32.py", "tools/bench_kimi_k31_r33.py", "tools/bench_kimi_k31_r34.py",
                  "tools/k34_pack.py", "tools/k34_sample.py", "tools/k34_copy.py", "tools/k34_sync.py",
-                 "tools/k34_reads.py", "tools/k35_tiles.py", "tools/k35_replay.py",
+                 "tools/k34_reads.py", "tools/k34_full.py", "tools/k35_tiles.py", "tools/k35_replay.py",
                  "tools/bench_kimi_k31_r35.py", "openai_server.py"):
         files[name] = ROOT / "c" / name
     for name in ("docs/kimi_k3.md", "docs/kimi_k31_4090.md"):
@@ -89,11 +89,11 @@ def package(exe, output, k3_cuda):
                b"K3_VRAM_PACK", b"K3_VRAM_AUTO", b"K3_SHARED_LAYERS", b"K3_KDA_COMPACT",
                b"K3_ROUTER_BATCH", b"[K32-PROBE]", b"[K32-DENSE]", b"[K32-STATE]",
                b"K3_CHAIN_LAYERS", b"K3_CHAIN_ROUTE", b"K3_CHAIN_MB", b"K3_DSA_MIRROR", b"[K33-CHAIN]", b"[K33-KV]",
-               b"[K34-LAYOUT]", b"K3_TILE_ROOT", b"K3_EARLY_PAGES", b"K3_TILE_EXTRA", b"K3_TILE_KERNEL", b"K3_DRAFT_CURVE")
+               b"[K34-LAYOUT]", b"K3_TILE_FULL", b"K3_TILE_ROOT", b"K3_EARLY_PAGES", b"K3_TILE_EXTRA", b"K3_TILE_KERNEL", b"K3_DRAFT_CURVE")
     if any(key not in data["kimi_k3.exe"] for key in markers):
         raise SystemExit("The executable lacks current Kimi K3.1 features")
     if any(key not in data["coli_cuda_k3.dll"] for key in
-           (b"k3cu_shared_available", b"k3cu_shared_submit", b"k3cu_shared_finish", b"k3cu_dsa_mask",
+           (b"k3cu_moe_tile16", b"k3cu_shared_available", b"k3cu_shared_submit", b"k3cu_shared_finish", b"k3cu_dsa_mask",
             b"k3cu_draft_begin", b"k3cu_draft_hidden", b"k3cu_chain_kda", b"k3cu_chain_ready",
             b"k3cu_chain_mla", b"k3cu_chain_pick", b"k3cu_chain_route")):
         raise SystemExit("The K3 CUDA DLL lacks current Kimi K3.1 features")
@@ -109,7 +109,7 @@ def package(exe, output, k3_cuda):
                                             b"K3_SHARED_LAYERS", b"K3_ROUTER_BATCH", b"K3_KDA_COMPACT",
                                             b"K3_CHAIN_LAYERS", b"K3_CHAIN_ROUTE", b"K3_CHAIN_MB", b"K3_DSA_MIRROR",
                                             b"K3_IO_HYBRID", b"K3_READ_MIB", b"K3_IO_ALIGN64",
-                                            b"K3_TILE_ROOT", b"K3_EARLY_PAGES", b"K3_TILE_EXTRA", b"K3_TILE_KERNEL", b"K3_DRAFT_CURVE")):
+                                            b"K3_TILE_FULL", b"K3_TILE_ROOT", b"K3_EARLY_PAGES", b"K3_TILE_EXTRA", b"K3_TILE_KERNEL", b"K3_DRAFT_CURVE")):
         raise SystemExit("Wrong launcher")
     guide = data["docs/kimi_k31_4090.md"].replace(b"](kimi_k3.md)", b"](docs/kimi_k3.md)")
     guide = guide.replace(b"](../c/tools/bench_kimi_k31_r26.py)", b"](tools/bench_kimi_k31_r26.py)")
@@ -125,7 +125,7 @@ def package(exe, output, k3_cuda):
                  "tools/bench_kimi_k31_r32.py", "RUN-R32-TESTS.cmd", "RESUME-R32.cmd",
                  "tools/bench_kimi_k31_r33.py", "RUN-R33-TESTS.cmd", "RESUME-R33.cmd",
                  "tools/bench_kimi_k31_r34.py", "tools/k34_pack.py", "tools/k34_sample.py", "tools/k34_copy.py", "tools/k34_reads.py",
-                 "tools/k34_sync.py", "RUN-R34-TESTS.cmd", "RESUME-R34.cmd", "COPY-R34.cmd", "SYNC-R34-TILE16.cmd",
+                 "tools/k34_sync.py", "tools/k34_full.py", "RUN-R34-TESTS.cmd", "RESUME-R34.cmd", "COPY-R34.cmd", "SYNC-R34-TILE16.cmd",
                  "RUN-R35-TESTS.cmd", "RESUME-R35.cmd", "COPY-R35.cmd", "tools/k35_tiles.py",
                  "tools/k35_replay.py", "tools/bench_kimi_k31_r35.py",
                  "docs/experiments/kimi-k31-coding-r30/cpp.txt",
