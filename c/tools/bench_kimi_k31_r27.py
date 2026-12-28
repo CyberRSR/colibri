@@ -219,7 +219,7 @@ def reference(task, limit):
 def environment(args, profile, folder, dump):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("K3_", "COLI_", "OMP_", "ROUTE_", "KIMI_"))
-           and k not in ("SERVE", "SNAP", "KV_SLOTS", "LOGITS")}
+           and k not in ("SERVE", "SNAP", "KV_SLOTS", "LOGITS", "K36_EFC")}
     env.update(R25["DEFAULTS"])
     env.update(profile)
     env.pop("model_dir",None)
@@ -257,7 +257,7 @@ def preflight(args):
         raise ValueError(f"Provide {ways} different model folders")
     if getattr(args, "full_tiles", False):
         from k34_full import check_dirs
-        check_dirs(dirs)
+        check_dirs(dirs,drives=getattr(args,"tile_drives",4))
         return {p.name: digest(p) for p in binaries}
     shards = {p.name: p.stat().st_size for p in args.model.glob("*.safetensors")}
     if len(shards) != 188:
@@ -327,7 +327,7 @@ def parse(log, raw, cfg, task, limit, dump=None):
         raise ValueError("Incomplete generation")
     ways, readers = reader_team(cfg)
     if cfg.get("K3_TILE_FULL"):
-        match(r"\[K34-FULL\] 188 checkpoint headers on drive 4, 82432 experts cut into 4 piece\(s\)")
+        match(rf"\[K34-FULL\] 188 checkpoint headers on drive 4, 82432 experts cut into {ways} piece\(s\)")
     else:
         match(rf"188 of 188 shard files.*cut into {ways} piece\(s\)")
     match(r"\[K3\] dense cache: \d+ matrices, [\d.]+ GB read from")
@@ -506,6 +506,10 @@ def saved_result(folder, job, cfg, check_logits, earlier):
     parsed = parse(log.read_text(encoding="utf-8", errors="replace"),
                    log.with_suffix(".out").read_bytes(), cfg, task, limit)
     for key, value in parsed.items():
+        # Early r36 runs saved the enable request status only. Reconstruct
+        # the volume flags from that same checked engine log on resume.
+        if key in ("bypass_storage","bypass_flags") and key not in row:
+            row[key]=value
         if key != "logits_sha256" and row.get(key) != value:
             raise ValueError(f"Saved {key} disagrees with {log.name} or its output")
     if check_logits and task != "context" and "K3_CACHE_STATS" in cfg and digest(log.with_suffix(".routes")) != row.get("trace_sha256"):

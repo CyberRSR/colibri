@@ -1,5 +1,6 @@
 # Kimi K3.1 Pro on the RTX 4090 / 192 GiB RAM / four-NVMe machine (docs/kimi_k3.md, Kimi K3.1).
-# Converted full tile16 installations use four banks and never auto-fill native shards.
+# Converted installations can use the first three or all four tile banks.
+# The fourth root always supplies checkpoint metadata and non-routed weights.
 # K3.1 Pro is Kimi K3 post-trained, with a DSA lightning indexer on each of its 24 MLA layers
 # (dsa_config): past 2,048 positions a query row attends the 2,048 rows its layer's indexer
 # picks. kimi_k3.exe needs to be a build that reads dsa_config (checked below); the rest is K3's
@@ -179,7 +180,11 @@ param(
     [ValidateSet(0,1)][int]$TileStats = 0,
     [ValidateSet(0,1)][int]$EarlyPages = 0,
     [ValidatePattern('^([0-9a-f]{64})?$')][string]$TileExtra = '',
-    [ValidateRange(0,2)][int]$TileKernel = 0,
+    [ValidateRange(0,3)][int]$TileKernel = 0,
+    # Bit 0 selects the bias kernel for one row, bit 7 for eight rows.
+    [ValidateRange(0,255)][int]$TileMask,
+    [ValidateSet(0,1)][int]$TileBypass = 0,
+    [ValidateSet(3,4)][int]$TileDrives = 3,
     [ValidateRange(0,2)][int]$DraftCurve = 0,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
     [ValidateRange(0,1)][int]$DraftAdapt,
@@ -231,6 +236,9 @@ if (!$engineText.Contains('dsa_config')) {
 $chainEngine = $engineText.Contains('K3_CHAIN_LAYERS')
 $tileEngine = $engineText.Contains('K3_TILE_ROOT')
 $r35Engine = $engineText.Contains('K3_TILE_EXTRA') -and $engineText.Contains('K3_DRAFT_CURVE')
+$maskEngine = $engineText.Contains('K3_TILE_MASK')
+$bypassEngine = $engineText.Contains('K3_TILE_BYPASS')
+$threeEngine = $engineText.Contains('K36_EFC')
 $fullEngine = $engineText.Contains('K3_TILE_FULL')
 Remove-Variable engineText
 if (!$Cpu -and !$CpuExperts -and !(Test-Path -LiteralPath (Join-Path $EngineDir 'coli_cuda_k3.dll') -PathType Leaf)) {
@@ -374,15 +382,40 @@ if ($converted) {
     if (!$TileFull -and !$PSBoundParameters.ContainsKey('TileFull')) { $TileFull = $fullIndex }
     if (!$TileFull) { throw 'Use the full bank or point ModelDir at a native checkpoint' }
 }
+Remove-Item -LiteralPath Env:K36_EFC -ErrorAction SilentlyContinue
+if (!$TileFull -and $PSBoundParameters.ContainsKey('TileDrives')) { throw 'TileDrives requires the full tile16 layout' }
 if ($TileFull) {
     if ($TileFull -ne $fullIndex) { throw 'Unsupported full bank for this Kimi K3.1 Pro build' }
+    # A caller that supplies four drive overrides keeps the four-drive layout.
+    if (!$PSBoundParameters.ContainsKey('TileDrives')) {
+        foreach ($key in 'MirrorSplits','IoReaders','IoDepth') {
+            if ($PSBoundParameters.ContainsKey($key) -and ($PSBoundParameters[$key] -split '[;,]').Count -eq 4) {
+                $TileDrives = 4
+            }
+        }
+    }
+    if ($TileDrives -eq 3) {
+        if (!$threeEngine) { throw 'Use the r36 engine or pass -TileDrives 4' }
+        $env:K36_EFC = '1'
+        if (!$PSBoundParameters.ContainsKey('MirrorSplits')) { $MirrorSplits = '1.2;1.2;1.1' }
+    }
+    foreach ($key in 'MirrorSplits','IoReaders','IoDepth') {
+        if ($PSBoundParameters[$key] -and ($PSBoundParameters[$key] -split '[;,]').Count -ne $TileDrives) {
+            throw "$key requires one value per active tile drive ($TileDrives)"
+        }
+    }
+    if ($IoAlign64 -gt $TileDrives) { throw 'IoAlign64 exceeds active tile drive count' }
     if (!$PSBoundParameters.ContainsKey('EarlyPages') -and $useLp16) { $EarlyPages = 1 }
     if (!$PSBoundParameters.ContainsKey('TileStats')) { $TileStats = 1 }
-    if (!$PSBoundParameters.ContainsKey('PrefetchTop')) { $env:K3_PREFETCH_TOP = '8' }
-    if (!$PSBoundParameters.ContainsKey('IoReaders') -and $IoPerDrive -eq 4) { $IoReaders = '4;4;4;4' }
-    if (!$PSBoundParameters.ContainsKey('IoDepth') -and $IoReaders -eq '4;4;4;4') { $IoDepth = '4;4;4;4' }
+    if (!$PSBoundParameters.ContainsKey('PrefetchTop')) { $env:K3_PREFETCH_TOP = '2' }
+    $standardReaders = (@('4') * $TileDrives) -join ';'
+    if (!$PSBoundParameters.ContainsKey('IoReaders') -and $IoPerDrive -eq 4) { $IoReaders = $standardReaders }
+    if (!$PSBoundParameters.ContainsKey('IoDepth') -and $IoReaders -eq $standardReaders) { $IoDepth = $standardReaders }
     if (!$NoDenseCache -and !$DenseCache) { $DenseCache = Join-Path $ModelDir 'k3_dense_cache.bin' }
-    if (!$PSBoundParameters.ContainsKey('TileKernel')) { $TileKernel = 1 }
+    if (!$PSBoundParameters.ContainsKey('TileKernel')) {
+        $TileKernel = 3
+        if (!$PSBoundParameters.ContainsKey('TileMask')) { $TileMask = 239 }
+    }
     if ($draftDir -and $DraftCost -and !$PSBoundParameters.ContainsKey('DraftCurve')) { $DraftCurve = 1 }
 }
 $env:K3_TILE_FULL = $TileFull.ToLowerInvariant()
@@ -392,7 +425,8 @@ if ($TileFull) {
         $Cpu -or $CpuExperts -or !$indexerOnGpu -or !$fullCuda) {
         throw 'TileFull requires the complete Windows GPU package, no partial banks, four drives and ReadAheadGB 0'
     }
-    foreach ($dir in (@($ModelDir) + @($shardDirs))) {
+    $tileDirs = (@($ModelDir) + @($shardDirs))[0..($TileDrives-1)]
+    foreach ($dir in $tileDirs) {
         $base = Join-Path $dir 'r35-full-tile16'
         $idx = Get-Item -LiteralPath (Join-Path $base 'hot.idx')
         $data = Get-Item -LiteralPath (Join-Path $base 'hot.bin')
@@ -407,7 +441,7 @@ if ($TileFull) {
     if (@(Get-ChildItem -LiteralPath $shardDirs[2] -File -Filter '*.safetensors').Count -ne 188) {
         throw 'TileFull needs all original model shards on the fourth drive'
     }
-    Write-Host "Full tile16 on all four drives, 82432 experts. Kernel $TileKernel, draft curve $DraftCurve. Index SHA256 $TileFull"
+    Write-Host "Full tile16 on $TileDrives drives, 82432 experts. Index SHA256 $TileFull"
 }
 $env:K3_MIRROR = $(if ($NoMirror) { '0' } else { '1' })
 $env:K3_MIRROR_SPLIT = [string]$MirrorSplit
@@ -474,12 +508,28 @@ if (($TileRoot -or $EarlyPages -or $MxKernel -in 'J','K') -and !$tileEngine) {
 Remove-Item -LiteralPath Env:K3_TILE_TEST_DIR -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath Env:K3_TILE_EXTRA -ErrorAction SilentlyContinue
 $env:K3_TILE_ROOT = $TileRoot.ToLowerInvariant()
+Remove-Item -LiteralPath Env:K3_TILE_MASK -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath Env:K3_TILE_BYPASS -ErrorAction SilentlyContinue
+if ($TileBypass) {
+    if (!$TileFull -or !$bypassEngine) { throw 'TileBypass requires r36 and TileFull' }
+    $env:K3_TILE_BYPASS = '1'
+}
+if ($PSBoundParameters.ContainsKey('TileMask') -or ($TileFull -and !$PSBoundParameters.ContainsKey('TileKernel'))) {
+    if (!$maskEngine) { throw 'TileMask requires the r36 Kimi executable' }
+    if ($PSBoundParameters.ContainsKey('TileKernel') -and $TileKernel -ne 3) { throw 'TileMask requires TileKernel 3' }
+    $TileKernel = 3
+    $env:K3_TILE_MASK = [string]$TileMask
+    Write-Host "r36 tile16 row mask $TileMask"
+} elseif ($TileKernel -eq 3) {
+    throw 'TileKernel 3 requires TileMask'
+}
 if (($TileExtra -or $TileKernel -or $DraftCurve) -and !$r35Engine) { throw 'Use the r35 Kimi executable' }
 if (($TileExtra -or $TileKernel) -and !$TileRoot -and !$TileFull) { throw 'r35 tile settings require TileRoot' }
 if ($DraftCurve -and (!$DraftCost -or !$draftDir)) { throw 'DraftCurve requires DSpark and DraftCost 1' }
 $env:K3_TILE_EXTRA = $TileExtra.ToLowerInvariant()
 $env:K3_TILE_KERNEL = [string]$TileKernel
 $env:K3_DRAFT_CURVE = [string]$DraftCurve
+if ($TileFull) { Write-Host "Tile kernel $TileKernel, draft curve $DraftCurve, Windows BypassIO request $TileBypass" }
 $env:K3_TILE_STATS = [string]$TileStats
 $env:K3_EARLY_PAGES = [string]$EarlyPages
 if ($TileRoot) {
@@ -541,7 +591,11 @@ foreach ($key in @('K3_LAYERS', 'K3_TRACE', 'K3_LOGITS', 'K3_X0', 'K3_MMAP', 'K3
                    'K3_MIRROR_ANY')) {
     Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
 }
-Write-Host "Kimi K3.1 Pro: $ModelDir$(if ($shardDirs.Count) { '; experts also from ' + ($shardDirs -join '; ') })"
+if ($TileFull) {
+    Write-Host "Kimi K3.1 Pro tile reads from $($tileDirs -join '; '), checkpoint on $($shardDirs[2])"
+} else {
+    Write-Host "Kimi K3.1 Pro: $ModelDir$(if ($shardDirs.Count) { '; experts also from ' + ($shardDirs -join '; ') })"
+}
 if ($shardDirs.Count) {
     Write-Host "Files on the drives: $(if ($NoMirror) { 'each read from one drive (-NoMirror)' } elseif ($MirrorSplits) { "an expert read cut across the drives at initial weights $MirrorSplits" } else { "an expert read $([math]::Round(100 * $MirrorSplit))% from the model folder, the rest from the copy" }); $(if ($NoFill) { 'nothing copied at the start (-NoFill)' } else { "what $ModelDir lacks of them copied there at the start (keeping $fillKeep GB free)" })"
 }

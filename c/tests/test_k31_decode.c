@@ -352,6 +352,8 @@ static int stream_read(void){
 #include "k35_replay.h"
 int main(int argc,char **argv){
 #if defined(K31_ZEN4_KERNELS) && defined(__x86_64__)
+    if(argc==3&&!strcmp(argv[1],"replay36")) return k35_replay(argv[2],NULL);
+    if(k36_dispatch_check()) return 1;
     if(argc==4&&!strcmp(argv[1],"layout")) return k34_sample(argv[2],atoi(argv[3]));
     if(argc==4&&!strcmp(argv[1],"replay35")) return k35_replay(argv[2],argv[3]);
     if(argc==2&&!strcmp(argv[1],"pack16")) return k34_pack(NULL);

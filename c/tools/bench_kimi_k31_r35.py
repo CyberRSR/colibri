@@ -106,6 +106,25 @@ def layer_stats(log,cfg,result):
     if len(re.findall(rf"\[K34-INDEX\] root=\w+ records={expected} staged=0\b",log))!=1:
         raise ValueError("Wrong baseline size or staged tiles")
     a=layers[0]
+    masks=re.findall(r"\[K36-TILE\] mask=(\d+)\b",log)
+    if cfg["K3_TILE_KERNEL"]=="3":
+        if (len(masks)!=1 or masks[0]!=cfg.get("K3_TILE_MASK") or int(masks[0])>255):
+            raise ValueError("Missing or different r36 tile mask")
+    elif masks or "K3_TILE_MASK" in cfg:
+        raise ValueError("Unexpected r36 tile mask")
+    io=re.findall(r"\[K36-IO\] drive=(\d+) unbuffered=1 accepted=([01]) flags=(\d+) status=(\d+) error=(\d+)",log)
+    if cfg.get("K3_TILE_BYPASS")=="1":
+        if ([x[0] for x in io]!=list("012" if cfg.get("K36_EFC")=="1" else "0123") or
+                any(int(ok)!=int(status==error=="0") for _,ok,_,status,error in io)):
+            raise ValueError("Missing or invalid Windows BypassIO results")
+        # A handle can be accepted with volume bypass paused (e.g. dynamic
+        # volumes). Keep request status separate from storage support.
+        result["bypass_drives"]="".join(x[1] for x in io)
+        result["bypass_flags"]="/".join(x[2] for x in io)
+        result["bypass_storage"]="".join(
+            "1" if ok=="1" and (int(flags)&15)==8 else "0" for _,ok,flags,_,_ in io)
+    elif io:
+        raise ValueError("Unexpected Windows BypassIO")
     calls,tiled,rows,waves=(int(a[k]) for k in ("calls","tiled","rows","waves"))
     seconds=float(a["cpu_s"])
     if (int(a["extra"])!=extra or a["kernel"]!=cfg["K3_TILE_KERNEL"] or

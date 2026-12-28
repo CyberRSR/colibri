@@ -134,7 +134,9 @@ static DWORD CALLBACK k3m_progress(LARGE_INTEGER total, LARGE_INTEGER done, LARG
 
 /* src -> dst through dst.k3fill: 1 when dst is the whole copy */
 static int k3m_copy(const char *src, const char *dst, const char *name){
-    char tmp[2100]; snprintf(tmp,sizeof tmp,"%s.k3fill",dst);
+    char tmp[2100+sizeof ".k3fill"];
+    int len=snprintf(tmp,sizeof tmp,"%s.k3fill",dst);
+    if(len<0||(size_t)len>=sizeof tmp) return 0;
 #ifdef _WIN32
     K3mProg p={name,now_s(),now_s()};
     if(!CopyFileExA(src,tmp,k3m_progress,&p,NULL,COPY_FILE_NO_BUFFERING)){
@@ -287,7 +289,8 @@ static int k34_full_setup(Model *m,const char *snap,int segment){
        (getenv("K3_TILE_ROOT")&&*getenv("K3_TILE_ROOT"))||
        (getenv("K3_TILE_EXTRA")&&*getenv("K3_TILE_EXTRA"))||
        (getenv("K3_TILE_TEST_DIR")&&*getenv("K3_TILE_TEST_DIR"))) goto bad;
-    for(int k=0;k<4;k++){
+    const int drives=getenv("K36_EFC") && !strcmp(getenv("K36_EFC"),"1") ? 3 : 4;
+    for(int k=0;k<drives;k++){
         snprintf(k34_paths[k],sizeof k34_paths[k],"%s/r35-full-tile16/hot.bin",k?dirs[k-1]:snap);
         if(stat(k34_paths[k],vol+k)) goto bad;
         for(int j=0;j<k;j++) if(vol[k].st_dev==vol[j].st_dev) goto bad;
@@ -295,13 +298,13 @@ static int k34_full_setup(Model *m,const char *snap,int segment){
     st_init(&m->S,dirs[2]);
     if(m->S.nfd!=188||m->S.nrep) goto bad;
     for(int i=0;i<m->S.nfd;i++){
-        g_k3_mnrep[i]=3;
-        for(int j=0;j<3;j++) g_k3_mdir[j][i]=j+1;
+        g_k3_mnrep[i]=drives-1;
+        for(int j=0;j<drives-1;j++) g_k3_mdir[j][i]=j+1;
     }
     g_k3_mirror_on=k34_full_mode=1;
-    g_k3_mnway=4;
+    g_k3_mnway=drives;
     k3_mirror_weights();
-    fprintf(stderr,"[K34-FULL] 188 checkpoint headers on drive 4, 82432 experts cut into 4 piece(s)\n");
+    fprintf(stderr,"[K34-FULL] 188 checkpoint headers on drive 4, 82432 experts cut into %d piece(s)\n",drives);
     return 1;
 bad:
 #endif

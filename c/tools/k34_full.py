@@ -16,23 +16,31 @@ FOLDER = "r35-full-tile16"
 COUNT = 82432
 ROOT = "69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7"
 HAS_BIAS = (Path(__file__).parent/"bench_kimi_k31_r35.py").is_file()
+HAS_MASK = (Path(__file__).parent/"bench_kimi_k31_r36.py").is_file()
 
 
-def check_dirs(paths, full=False):
+def check_dirs(paths, full=False, drives=4):
+    if drives not in (3,4):
+        raise ValueError("Use three or four complete tile banks")
     if len(paths)!=4 or len(set(p.drive.upper() for p in paths))!=4:
         raise ValueError("Four distinct drives required")
     if len(list(paths[-1].glob("*.safetensors")))!=188:
         raise ValueError("Missing original shards on the last drive")
-    for p in paths:
+    for p in paths[:drives]:
         if pack.validate(p/FOLDER,ROOT,full)!=COUNT:
             raise ValueError("Incomplete expert index")
 
 
-def configuration(engine, mode, quality=False, cap=None, model=None, mirrors=None):
+def three_drives(cfg):
+    cfg.update(K36_EFC="1",K3_IO_READERS="4;4;4",K3_IO_DEPTH="4;4;4",
+               K3_MIRROR_SPLITS="1.2;1.2;1.1")
+
+
+def configuration(engine, mode, quality=False, cap=None, model=None, mirrors=None, drives=4):
     name="stock"
     if mode=="r34":
         suite=r34
-    elif mode=="bias8" and HAS_BIAS:
+    elif mode in ("bias8","r36") and HAS_BIAS:
         import bench_kimi_k31_r35 as suite
     else:
         raise ValueError("Unknown version")
@@ -42,10 +50,19 @@ def configuration(engine, mode, quality=False, cap=None, model=None, mirrors=Non
     if quality: opts+=["--check-logits"]
     args=suite.options(opts)
     args.full_tiles=True
+    args.tile_drives=drives
     cfg=b.profiles(args)[name]
     cfg.update(K3_TILE_ROOT="",K3_TILE_FULL=ROOT)
-    if mode=="bias8":
+    if mode in ("bias8","r36"):
         cfg.update(K3_TILE_EXTRA="",K3_TILE_KERNEL="1",K3_DRAFT_CURVE="1")
+    if mode=="r36":
+        if not HAS_MASK or b"K3_TILE_MASK" not in args.exe.read_bytes():
+            raise ValueError("Use the r36 build for row masks")
+        cfg.update(K3_TILE_KERNEL="3",K3_TILE_MASK="239",K3_PREFETCH_TOP="2")
+    if drives==3:
+        if mode=="r34" or b"K36_EFC" not in args.exe.read_bytes():
+            raise ValueError("Three banks require the r36 host and bias8 or r36 settings")
+        three_drives(cfg)
     if cap is not None:
         cfg["K3_CUDA_DENSE_GB"]=str(cap)
     hashes=b.preflight(args)
@@ -61,13 +78,16 @@ def main():
     parser.add_argument("--model",type=Path,default=Path(r"E:\AI\Kimi-K3.1-Pro"))
     parser.add_argument("--mirrors",default=b.MIRRORS)
     parser.add_argument("--exe",type=Path,default=b.ENGINE/"kimi_k3.exe")
-    parser.add_argument("--mode",choices=("r34","bias8") if HAS_BIAS else ("r34",),
-                        default="bias8" if HAS_BIAS else "r34")
+    modes=("r34","bias8","r36") if HAS_MASK else ("r34","bias8") if HAS_BIAS else ("r34",)
+    parser.add_argument("--mode",choices=modes,default=modes[-1])
+    parser.add_argument("--tile-drives",type=int,choices=(3,4),help="Benchmark only. Checkpoint remains on drive four")
     parser.add_argument("--limit",type=int,choices=(32,320,1536,2048))
     parser.add_argument("--dense-gb",type=float,choices=(17.3697,20.0),help="17.3697 for the matched 48-layer test")
     parser.add_argument("--dry-run",action="store_true",help="Validate files and settings only")
     parser.add_argument("--check-logits",action="store_true")
     args=parser.parse_args()
+    if args.tile_drives and args.action in ("pack","verify"):
+        parser.error("--tile-drives applies to cpp and py only")
     paths=[args.model.resolve()]+[Path(p).resolve() for p in args.mirrors.split(";")]
     if len(paths)!=4: raise ValueError("Expected three mirror paths")
     if args.dry_run and args.action in ("pack","verify"):
@@ -90,10 +110,11 @@ def main():
         limit=args.limit or (320 if task=="cpp" else 1536)
         if limit not in ((32,320,2048) if task=="cpp" else (32,1536)):
             parser.error("Use 32/320/2048 on C++ or 32/1536 on Python")
+        drives=args.tile_drives or (3 if args.mode=="r36" else 4)
         a,c,h=configuration(args.exe,args.mode,args.check_logits,cap=args.dense_gb,
-                            model=args.model,mirrors=args.mirrors)
+                            model=args.model,mirrors=args.mirrors,drives=drives)
         if args.dry_run:
-            print(f"Verified files for {args.mode} {task} limit {limit}, 4 mirrors, {COUNT} experts per mirror")
+            print(f"Verified files for {args.mode} {task} limit {limit}, {drives} banks, {COUNT} experts per bank")
             return
         out=b.ENGINE/"bench-full"/datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         out.mkdir(parents=True)

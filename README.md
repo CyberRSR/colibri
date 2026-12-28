@@ -15,12 +15,42 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r35 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r35)**
-· [r34 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r34)
-· [All 22 runs and hashes](docs/experiments/kimi-k31-coding-r35/r35-full-comparison.csv)
+**[Download r36 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r36)**
+· [r35 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r35)
+· [Timed runs and hashes](docs/experiments/kimi-k31-coding-r36/speed.csv)
 · [Setup and tuning](docs/kimi_k31_4090.md)
 
 ### Latest Kimi K3.1 speed results
+
+**r36 defaults to three SSDs for routed experts.** The original checkpoint
+stays on D. The [release build comparison](docs/experiments/kimi-k31-coding-r36/ssd.csv)
+measured 1.66615 tok/s on C++ and 1.73493 tok/s on Python with E/F/C.
+Across one full run of each task this was 1.22% faster than E/F/C/D.
+Use `-TileDrives 4` to restore D for expert reads.
+
+**On the same four SSDs, r36 read 14.71% fewer bytes during decode and
+generated 4.01% more tokens per second than r35 bias8.** This earlier
+comparison used the r36 tuning build before adding three-drive support.
+Both builds ran twice per task with reversed order on pass two.
+All runs used 48 attention layers and 58 shared experts on the RTX 4090.
+The r35 baseline was measured again in this session.
+
+| Coding task | Output tokens per build | r35 tok/s | r36 tok/s | Change |
+|---|---:|---:|---:|---:|
+| C++20 order book | 3,180 | 1.58139 | 1.65558 | +4.69% |
+| Python page ranges | 1,672 | 1.65551 | 1.69996 | +2.69% |
+| Combined decode | 4,852 | 1.60617 | 1.67061 | +4.01% |
+
+Two predicted candidates per row reduced unused reads by 92.45%.
+The target still evaluates all 16 routed experts. The launcher selects
+the CPU kernel by row count. The same 82,432 packed experts work without
+repacking. Prefill plus decode fell from 3,240.15 to 3,124.83 seconds.
+Output bytes and [separate FP32 checks](docs/experiments/kimi-k31-coding-r36/ssd-quality.csv)
+matched the references. See [measurements and test instructions](docs/experiments/kimi-k31-coding-r36/README.md).
+
+### Earlier r35 vs r34 runs
+
+See the [22 earlier runs](docs/experiments/kimi-k31-coding-r35/r35-full-comparison.csv).
 
 **r35 bias8 reached 1.53185 tok/s on C++ and 1.57778 tok/s on Python.**
 The two releases read the same 82,432 lossless tile16 experts across four

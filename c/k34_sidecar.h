@@ -24,11 +24,33 @@ static struct {
 #include "evidence_digest.h"
 typedef struct { uint32_t layer,expert,raw_crc,tile_crc; int64_t offset; } K34Entry;
 _Static_assert(sizeof(K34Entry)==24,"K34 index entry");
+
+/* Windows 11 FSCTL_MANAGE_BYPASS_IO, per open, read only. MinGW headers
+ * may lack the SDK structs. Use the fixed 24-byte input, 352-byte output
+ * and check both the Win32 result and the operation status. No system
+ * settings change. An unsupported volume retains unbuffered ReadFile. */
+static void k36_bypass(HANDLE h,int drive){
+    const DWORD ctl=(9u<<16)|(274u<<2);
+    uint32_t in[6]={1},out[88]={0};
+    OVERLAPPED ov={0};
+    ov.hEvent=CreateEventA(NULL,TRUE,FALSE,NULL);
+    DWORD got=0,err=0;
+    if(!ov.hEvent) err=GetLastError();
+    else{
+        BOOL ok=DeviceIoControl(h,ctl,in,sizeof in,out,sizeof out,&got,&ov);
+        if(!ok&&GetLastError()==ERROR_IO_PENDING) ok=GetOverlappedResult(h,&ov,&got,TRUE);
+        if(!ok) err=GetLastError();
+        else if(got<sizeof out||out[0]!=1) err=ERROR_INVALID_DATA;
+        CloseHandle(ov.hEvent);
+    }
+    fprintf(stderr,"[K36-IO] drive=%d unbuffered=1 accepted=%d flags=%lu status=%lu error=%lu\n",
+            drive,!err&&!out[6],(unsigned long)out[1],(unsigned long)out[6],(unsigned long)err);
+}
 static void k34_open_bank(Model *m,const char *snap,const char *root,int bank){
     if(strlen(root)!=64||!m->c.index_hd||m->gx||m->c.latent!=3584||m->c.moe_inter!=3072||
        m->c.n_layers!=93||m->c.n_experts!=896||m->e_slot!=17547264||g_k3_mux_slots!=1||
        !g_k3_idot||!g_k31_mx_decode||!g_k3_pipe||!k3_waves_on()||k3_ra_gb()!=0||
-       !m->cache_ctl||!g_k3_mirror_on||g_k3_mnway!=4
+       !m->cache_ctl||!g_k3_mirror_on||(g_k3_mnway!=4&&!(k34_full_mode&&g_k3_mnway==3))
 #ifdef COLI_K3_CUDA
        ||(g_k3g_on&&g_k3g_min_rows<=8)
 #endif
@@ -38,7 +60,7 @@ static void k34_open_bank(Model *m,const char *snap,const char *root,int bank){
     }
     char dirs[3][1024],path[2100];
     if(k3m_dirs(getenv("K3_DIRS"),dirs,3)!=3) goto bad;
-    for(int r=0;r<4;r++){
+    for(int r=0;r<g_k3_mnway;r++){
         const char *dir=r?dirs[r-1]:snap;
         /* Short correctness tests can exercise every piece from the one
          * staged copy. Speed runs reject this diagnostic mode. */
@@ -69,9 +91,9 @@ static void k34_open_bank(Model *m,const char *snap,const char *root,int bank){
             if(bank&&!k34.layer[l]) goto bad;
             ERef *er=&m->eref[l*896+e];
             int fi=er->fi[0];
-            if(!er->contig||fi<0||fi>=ST_MAX_SHARDS||er->off[0]!=entry.offset||g_k3_mnrep[fi]!=3)
+            if(!er->contig||fi<0||fi>=ST_MAX_SHARDS||er->off[0]!=entry.offset||g_k3_mnrep[fi]!=g_k3_mnway-1)
                 goto bad;
-            for(int j=0;j<3;j++) if(g_k3_mdir[j][fi]!=j+1) goto bad;
+            for(int j=0;j<g_k3_mnway-1;j++) if(g_k3_mdir[j][fi]!=j+1) goto bad;
             k34.ordinal[l][e]=i+1;
             k34.bank[l][e]=(unsigned char)bank;
             k34.crc[l][e]=entry.tile_crc;
@@ -82,6 +104,7 @@ static void k34_open_bank(Model *m,const char *snap,const char *root,int bank){
                              FILE_FLAG_OVERLAPPED|FILE_FLAG_NO_BUFFERING,NULL);
         LARGE_INTEGER size;
         if(h==INVALID_HANDLE_VALUE||!GetFileSizeEx(h,&size)||size.QuadPart!=n*m->e_slot) goto bad;
+        if(k34_full_mode&&k31_option("K3_TILE_BYPASS",1)) k36_bypass(h,r);
         k34.file[bank][r]=h;
         if(!r) fprintf(stderr,"%s root=%s records=%d staged=%d\n",
                        bank?"[K35-INDEX]":"[K34-INDEX]",actual,n,!!(stage&&*stage));
@@ -97,7 +120,13 @@ static void k34_open(Model *m,const char *snap){
     if(k34_full_mode&&(!root||strcmp(root,"69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7"))){
         fprintf(stderr,"K3_TILE_FULL does not match the verified K3.1 Pro index\n"); exit(2);
     }
-    k35_kernel=k31_option("K3_TILE_KERNEL",2);
+    k35_kernel=k31_option("K3_TILE_KERNEL",3);
+    const char *mask=getenv("K3_TILE_MASK");
+    if((k35_kernel==3)!=!!(mask&&*mask)){
+        fprintf(stderr,"K3_TILE_MASK requires K3_TILE_KERNEL=3 and vice versa\n"); exit(2);
+    }
+    k36_mask=(unsigned)k31_option("K3_TILE_MASK",255);
+    if(k35_kernel==3) fprintf(stderr,"[K36-TILE] mask=%u\n",k36_mask);
     if(!root||!*root){
         if(k35_kernel||(extra&&*extra)){ fprintf(stderr,"r35 requires K3_TILE_ROOT\n"); exit(2); }
         return;
@@ -124,7 +153,8 @@ static void k34_check(Slot *s,int l,int e){
 #else
 static void k34_open(Model *m,const char *snap){
     if((getenv("K3_TILE_ROOT")&&*getenv("K3_TILE_ROOT"))||
-       (getenv("K3_TILE_EXTRA")&&*getenv("K3_TILE_EXTRA"))||k31_option("K3_TILE_KERNEL",2)){
+       (getenv("K3_TILE_EXTRA")&&*getenv("K3_TILE_EXTRA"))||k31_option("K3_TILE_KERNEL",3)||
+       (getenv("K3_TILE_MASK")&&*getenv("K3_TILE_MASK"))){
         fprintf(stderr,"K3_TILE_ROOT requires the Windows Zen 4 build\n"); exit(2);
     }
 }

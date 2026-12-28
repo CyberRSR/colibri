@@ -6,6 +6,14 @@
 #define K34_LAYOUT_H
 #ifdef K31_ZEN4_KERNELS
 static int k35_kernel;
+/* Kernel 3 chooses independently for the number of input rows USING this
+ * expert. Bit 0 selects bias for one row, bit 7 for eight rows. */
+static unsigned k36_mask;
+static inline int k36_bias(int rows){
+    if(k35_kernel==3)
+        return rows>=1&&rows<=8&&((k36_mask>>(rows-1))&1u);
+    return k35_kernel==1||(k35_kernel==2&&rows==1);
+}
 #ifdef __x86_64__
 /* Four independent CRC32C streams over whole records, then fold. */
 static unsigned k34_crc(const uint8_t *bytes,size_t size){

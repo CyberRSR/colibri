@@ -802,7 +802,9 @@ static int g_k31_i4_rows=4;
 static int k3_dsa_indexer_on(void){ return g_k3_dsa_on; }
 static unsigned long long g_k3_dsa_rows, g_k3_dsa_pos;   /* rows selected for, positions scored */
 static unsigned long long g_k3_dsa_gpu_rows;             /* of them on the GPU (k3cu_dsa_mask) */
+#ifdef COLI_K3_CUDA
 static int g_k3_mla_sel=1;                               /* K3_MLA_SEL=0: the GPU's selecting rows against every position */
+#endif
 static double g_k3_dsa_t;                  /* seconds: the indexer's projections, scores and picks */
 
 /* ---- the conversation's rows, taken as it needs them (K3_KV_GROW) ----------------
@@ -4245,7 +4247,7 @@ static void expert_read_h0(Model *m, int li, int eid, Slot *s, K3Own *own, int p
     if(part&&s->tile){
         int copy=part>=100?part-100:part-1;
         int64_t pos=(k34.ordinal[li][eid]-1)*m->e_slot;
-        if(!own||pos<0||copy<0||copy>=4||lo<0||nb<=0||lo+nb>m->e_slot||
+        if(!own||pos<0||copy<0||copy>=g_k3_mnway||lo<0||nb<=0||lo+nb>m->e_slot||
            ((lo|nb|(intptr_t)s->base)&4095)){
             fprintf(stderr,"[K34] invalid aligned piece\n"); fflush(stderr); _exit(2);
         }
@@ -4602,7 +4604,7 @@ static void k3_io_start(Model *m){
     for(int i=0;i<(K3_MIRROR_MAX+1)*ST_MAX_SHARDS;i++){   /* the shards' files, then each copy on other drives */
         const int fi=i%ST_MAX_SHARDS, rep=i/ST_MAX_SHARDS;   /* rep 0: the model folder's file; 1..: its copies */
         if(fi>=m->S.nfd){ if(rep) g_io.mdrive_of[rep-1][fi]=-1; continue; }
-        if(k34_full_mode&&rep>3) continue;
+        if(k34_full_mode&&rep>=g_k3_mnway) continue;
         const char *path=k34_full_mode?k34_paths[rep]:(rep?g_k3_mpath[rep-1][fi]:m->S.paths[fi]);
         if(rep&&!g_k3_mnrep[fi]){ g_io.mdrive_of[rep-1][fi]=-1; continue; }
         if(!path){ if(rep) g_io.mdrive_of[rep-1][fi]=-1; continue; }
@@ -4647,7 +4649,7 @@ static void k3_io_start(Model *m){
     }
     for(int d=0;d<g_io.ndrive;d++)
         if(g_io.depth[d]>g_io.speed[d].readers) g_io.depth[d]=g_io.speed[d].readers;
-    if(k34_full_mode&&(g_io.ndrive!=4||g_io.nth<4||!g_k3_mirror_full)){
+    if(k34_full_mode&&(g_io.ndrive!=g_k3_mnway||g_io.nth<g_k3_mnway||!g_k3_mirror_full)){
         fprintf(stderr,"[K34-FULL] four active reader queues required\n"); exit(2);
     }
     atexit(k3_io_stop);
@@ -4813,7 +4815,7 @@ static void k3_io_submit_left(Model *m, Slot *s, int li, int eid, int prefetch,i
     for(int r=0;r<nrep;r++) drv[r+1]=g_io.mdrive_of[r][fi];
     int64_t a0=0, pad=0, dlen=0, want=0;
 #if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
-    if(k34.enabled&&(k34.decode||k34_full_mode)&&nrep==3&&k34.ordinal[li][eid]){
+    if(k34.enabled&&(k34.decode||k34_full_mode)&&nrep==g_k3_mnway-1&&k34.ordinal[li][eid]){
         s->tile=16;
         a0=(k34.ordinal[li][eid]-1)*m->e_slot;
         dlen=want=m->e_slot;

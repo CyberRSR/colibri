@@ -25,7 +25,7 @@ static inline void k31_up_task(const K31Wave *a,int w,int blk){
     int width=a->sl[j]->tile;
     if(width){
         const uint8_t *t=w1+off/32*34;
-        if(width==16&&lt<=3584&&k35_kernel&&(k35_kernel==1||r==1))
+        if(width==16&&lt<=3584&&k36_bias(r))
             k35_block(sg,su,rows,a->xq+x,a->xs+x/32,t,r,lt,rows);
         else{
             k34_block(sg,rows,a->xq+x,a->xs+x/32,t,r,lt,rows,width,2);
@@ -53,7 +53,7 @@ static inline void k31_down_task(const K31Wave *a,int w,int blk,int early){
     int width=a->sl[j]->tile;
     if(width){
         const uint8_t *t=a->sl[j]->buf+2*(a->m->e_w1p+a->m->e_w1s)+off/32*17;
-        if(width==16&&mi<=3584&&k35_kernel&&(k35_kernel==1||r==1))
+        if(width==16&&mi<=3584&&k36_bias(r))
             k35_block(a->y+(size_t)a->first[j]*lt+o,NULL,lt,a->gq+g,a->gs+g/32,t,r,mi,rows);
         else k34_block(a->y+(size_t)a->first[j]*lt+o,lt,a->gq+g,a->gs+g/32,t,r,mi,rows,width,1);
     }else

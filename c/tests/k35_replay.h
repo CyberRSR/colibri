@@ -4,9 +4,21 @@
 #if defined(K31_ZEN4_KERNELS) && defined(__x86_64__)
 static int k35_replay(const char *base,const char *extra){
     enum { LT=3584,MI=3072,N=128,S=LT*MI/32*17*3 };
+    /* r36 uses a single complete bank and explicit policies from stdin.
+     * The old two-bank stdin format and mode order remain unchanged. */
+    int full=extra==NULL,count=5,repeats=5,sweep=0,mask[16]={0},block[16]={0};
+    if(full){
+        if(scanf("%d%d%d",&count,&repeats,&sweep)!=3||count<2||count>16||
+           repeats<1||repeats>50||(unsigned)sweep>1) return 1;
+        for(int i=0;i<count;i++){
+            if(scanf("%d%d",mask+i,block+i)!=2||mask[i]<-3||mask[i]>255||
+               (block[i]!=32&&block[i]!=64&&block[i]!=128&&block[i]!=256)) return 1;
+        }
+        if(mask[0]!=-3) return 1; /* independent native I reference */
+    }
     static Model m;
-    FILE *f[2]={fopen(base,"rb"),fopen(extra,"rb")};
-    if(!f[0]||!f[1]) return 1;
+    FILE *f[2]={fopen(base,"rb"),extra?fopen(extra,"rb"):NULL};
+    if(!f[0]||(!full&&!f[1])) return 1;
     k31_cpu_init(); k31_cpu_phase(1);
     k31_cpu.block=128; k31_cpu.mode=1; k31_variant='I';
     m.c.latent=LT; m.c.moe_inter=MI; m.c.index_hd=128;
@@ -25,7 +37,7 @@ static int k35_replay(const char *base,const char *extra){
         wave[j]=j; first[j]=8*j; sl[j]=slots+j;
         if(posix_memalign((void**)&raw[j],4096,S+4096)||posix_memalign((void**)&tile[j],4096,S)) return 1;
     }
-    puts("wave,experts,rows,variant,repeat,ms");
+    puts(full?"wave,experts,rows,batch,variant,repeat,ms":"wave,experts,rows,variant,repeat,ms");
     int n,w=0;
     while(scanf("%d",&n)==1){
         if(n<1||n>N) return 1;
@@ -33,7 +45,7 @@ static int k35_replay(const char *base,const char *extra){
         for(int j=0;j<n;j++){
             int id,pad; unsigned crc,orig;
             if(scanf("%d%d%d%d%x%x",bank+j,&id,cnt+j,&pad,&crc,&orig)!=6||
-               (unsigned)bank[j]>1||(unsigned)id>=82432||(unsigned)pad>4095||
+               (unsigned)bank[j]>(unsigned)!full||(unsigned)id>=82432||(unsigned)pad>4095||
                cnt[j]<1||cnt[j]>8) return 1;
             rows+=cnt[j];
             FILE *src=f[bank[j]];
@@ -45,31 +57,61 @@ static int k35_replay(const char *base,const char *extra){
         }
         for(int i=0;i<n*8*LT;i++) xq[i]=(int8_t)((int)(next_bits()%255)-127);
         for(int i=0;i<n*8*LT/32;i++) xs[i]=(next_bits()%1000+1)*1e-5f;
-        /* native, r34 mix, all tiled, all with bias, singles with bias */
-        for(int repeat=-1;repeat<5;repeat++) for(int p=0;p<5;p++){
-            int mode=repeat<0?p:(w+repeat+p)%5;
-            k35_kernel=mode<3?0:mode-2;
-            for(int j=0;j<n;j++){
-                sl[j]->tile=(mode>=2||(mode==1&&!bank[j]))?16:0;
-                sl[j]->buf=sl[j]->tile?tile[j]:sl[j]->base;
+        for(int batch=sweep;batch<=(sweep?8:0);batch++){
+            if(batch){
+                for(int j=0;j<n;j++) cnt[j]=batch;
+                rows=n*batch;
             }
-            size_t bytes=n*8*LT*sizeof(float);
-            memset(out,0xa5,bytes);
-            double t=now_s();
-            k3_wave(&m,wave,n,sl,first,cnt,xq,xs,NULL,NULL,gq,gs,out);
-            double ms=(now_s()-t)*1e3;
-            if(repeat<0&&!p) memcpy(ref,out,bytes);
-            else if(memcmp(ref,out,bytes)){
-                fprintf(stderr,"K35 output mismatch wave=%d mode=%d\n",w,mode);
-                return 4;
+            for(int repeat=-1;repeat<repeats;repeat++) for(int p=0;p<count;p++){
+                int mode=repeat<0?p:(w+repeat+p)%count;
+                if(full){
+                    /* -3 native I, -2 r34, -1 r35, 0..255 custom. */
+                    k35_kernel=mask[mode]<-1?0:mask[mode]<0?1:3;
+                    k36_mask=k35_kernel==3?(unsigned)mask[mode]:0;
+                    k31_cpu.block=block[mode];
+                }else k35_kernel=mode<3?0:mode-2;
+                for(int j=0;j<n;j++){
+                    int tiled=full?mask[mode]!=-3:(mode>=2||(mode==1&&!bank[j]));
+                    sl[j]->tile=tiled?16:0;
+                    sl[j]->buf=sl[j]->tile?tile[j]:sl[j]->base;
+                }
+                size_t bytes=n*8*LT*sizeof(float);
+                memset(out,0xa5,bytes);
+                if(full){
+                    memset(gq,0x55,n*8*MI);
+                    memset(gs,0xff,n*8*MI/32*sizeof(float));
+                }
+                double t=now_s();
+                k3_wave(&m,wave,n,sl,first,cnt,xq,xs,NULL,NULL,gq,gs,out);
+                double ms=(now_s()-t)*1e3;
+                if(repeat<0&&!p) memcpy(ref,out,bytes);
+                else if(memcmp(ref,out,bytes)){
+                    fprintf(stderr,"K35 output mismatch wave=%d mode=%d\n",w,mode);
+                    return 4;
+                }
+                if(repeat>=0){
+                    if(full) printf("%d,%d,%d,%d,%d,%d,%.6f\n",w,n,rows,batch,mode,repeat,ms);
+                    else printf("%d,%d,%d,%d,%d,%.6f\n",w,n,rows,mode,repeat,ms);
+                }
             }
-            if(repeat>=0) printf("%d,%d,%d,%d,%d,%.6f\n",w,n,rows,mode,repeat,ms);
         }
         w++; fflush(stdout);
     }
     for(int j=0;j<N;j++){ compat_aligned_free(raw[j]); compat_aligned_free(tile[j]); }
     free(xq); free(gq); free(xs); free(gs); free(out); free(ref);
-    fclose(f[0]); fclose(f[1]);
+    fclose(f[0]); if(f[1]) fclose(f[1]);
     return !w||!feof(stdin)||ferror(stdin);
+}
+static int k36_dispatch_check(void){
+    for(int k=0;k<4;k++) for(unsigned m=0;m<256;m++){
+        k35_kernel=k;
+        k36_mask=m;
+        for(int i=0;i<8;i++){
+            int want=k==3?(int)((m>>i)&1):k==1||(k==2&&i==0);
+            if(k36_bias(i+1)!=want) return 1;
+        }
+    }
+    k35_kernel=k36_mask=0;
+    return 0;
 }
 #endif
