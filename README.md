@@ -15,12 +15,28 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r36 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r36)**
+**[Download r36.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r36.1)**
 · [r35 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r35)
 · [Timed runs and hashes](docs/experiments/kimi-k31-coding-r36/speed.csv)
 · [Setup and tuning](docs/kimi_k31_4090.md)
 
 ### Latest Kimi K3.1 speed results
+
+**r36.1 enables Windows BypassIO by default for full tile16 banks.**
+In [two paired C++ runs](docs/experiments/kimi-k31-coding-r36/bypass.csv)
+on E/F/C, generation rose **1.20%** with identical output and expert routes.
+The fastest run reached **1.62007 tok/s**.
+
+| 320 output tokens per run | Off | On |
+|---|---:|---:|
+| Pair 1, tok/s | 1.59433 | 1.60140 |
+| Pair 2, tok/s | 1.58873 | 1.62007 |
+| Combined, tok/s | 1.59153 | 1.61068 |
+| Total prefill + decode, seconds | 517.430 | 512.947 |
+
+Only BypassIO changed. These short tests used the r36 executable.
+The longer r36 measurements below used BypassIO off.
+Use `START-KIMI-K31-PRO.cmd -TileBypass 0` to restore that setting.
 
 **r36 defaults to three SSDs for routed experts.** The original checkpoint
 stays on D. The [release build comparison](docs/experiments/kimi-k31-coding-r36/ssd.csv)

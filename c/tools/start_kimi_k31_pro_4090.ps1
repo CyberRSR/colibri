@@ -510,6 +510,7 @@ Remove-Item -LiteralPath Env:K3_TILE_EXTRA -ErrorAction SilentlyContinue
 $env:K3_TILE_ROOT = $TileRoot.ToLowerInvariant()
 Remove-Item -LiteralPath Env:K3_TILE_MASK -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath Env:K3_TILE_BYPASS -ErrorAction SilentlyContinue
+if ($TileFull -and $bypassEngine -and !$PSBoundParameters.ContainsKey('TileBypass')) { $TileBypass = 1 }
 if ($TileBypass) {
     if (!$TileFull -or !$bypassEngine) { throw 'TileBypass requires r36 and TileFull' }
     $env:K3_TILE_BYPASS = '1'

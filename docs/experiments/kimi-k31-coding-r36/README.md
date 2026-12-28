@@ -1,5 +1,32 @@
 # Kimi K3.1 Pro r36 on Windows and RTX 4090
 
+## r36.1 launcher update
+
+**r36.1 enables Windows BypassIO by default for full tile16 banks.**
+In [two paired C++ runs](bypass.csv)
+on E/F/C, generation rose **1.20%** with identical output and expert routes.
+The fastest run reached **1.62007 tok/s**.
+
+| 320 output tokens per run | Off | On |
+|---|---:|---:|
+| Pair 1, tok/s | 1.59433 | 1.60140 |
+| Pair 2, tok/s | 1.58873 | 1.62007 |
+| Combined, tok/s | 1.59153 | 1.61068 |
+| Total prefill + decode, seconds | 517.430 | 512.947 |
+
+Only BypassIO changed. These short tests used the r36 executable.
+The longer r36 measurements below used BypassIO off.
+Use `START-KIMI-K31-PRO.cmd -TileBypass 0` to restore that setting.
+
+Order was off/on/on/off with PrefetchTop 2, mask 239, 48 attention
+layers and 58 shared experts on CUDA. All three handles returned flags 8.
+Total prefill plus decode fell 0.87%. The speed runs checked output bytes
+and routes only. Long-answer and Python gains remain unmeasured.
+
+~~~powershell
+python -B tools\bench_kimi_k31_r36.py bypass-pairs --phase screen --repeat 2 --profiles normal:2:239:128:efc bypass:2:239:128:efc:bpio
+~~~
+
 ## Release settings and the fourth drive
 
 Use the existing full banks. The launcher defaults to `-TileDrives 3`,
