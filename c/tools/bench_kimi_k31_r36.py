@@ -93,11 +93,11 @@ def report(rows):
                    f"reads {sum(r['read_gb_tok']*r['tokens'] for r in group)/n:.3f} GB/tok")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(suite=None):
+    parser = argparse.ArgumentParser(description=suite.__doc__ if suite else __doc__)
     parser.add_argument("folder",type=Path)
     parser.add_argument("--phase",choices=["screen","smoke","speed","quality"],default="screen")
-    parser.add_argument("--profiles",nargs="+",default=[CONTROL,"r36:2:239:128:efc"])
+    parser.add_argument("--profiles",nargs="+",default=suite.DEFAULT if suite else [CONTROL,"r36:2:239:128:efc"])
     parser.add_argument("--exe",type=Path,default=b.ENGINE/"kimi_k3.exe")
     parser.add_argument("--baseline-exe",type=Path)
     parser.add_argument("--repeat",type=int,default=1)
@@ -110,7 +110,8 @@ def main():
     opt = parser.parse_args()
     folder = opt.folder.resolve()
     checks = opt.phase in ("quality","smoke")
-    profiles = dict(settings(spec) for spec in opt.profiles)
+    profile = suite.settings if suite else settings
+    profiles = dict(profile(spec) for spec in opt.profiles)
     if len(set(name.casefold() for name in profiles))!=len(opt.profiles) or not 1<=opt.repeat<=10:
         parser.error("Use distinct names and 1..10 repeats")
     schedule = list(jobs(list(profiles),opt.phase,opt.repeat))
@@ -119,13 +120,20 @@ def main():
                 profiles={},hashes={},prompts={t:hashlib.sha256(b.prompt_bytes(t)).hexdigest()
                 for _,_,t,_,_ in schedule})
     for name,opts in profiles.items():
-        exe = opt.baseline_exe if name=="r35" and opt.baseline_exe else opt.exe
+        exe = opt.baseline_exe if name==("r361" if suite else "r35") and opt.baseline_exe else opt.exe
         args,cfg,hashes = full.configuration(exe.resolve(),"bias8",checks,cap=opt.dense_gb,
                                             model=opt.model,mirrors=opt.mirrors,
                                             drives=3 if "K36_EFC" in opts else 4)
         for flag in ("K3_TILE_MASK","K3_TILE_BYPASS"):
             if flag in opts and flag.encode() not in args.exe.read_bytes():
                 raise ValueError("Use the r36 engine for "+flag)
+        if suite and name!="r361" and b"K3_TILE_FAST" not in args.exe.read_bytes():
+            raise ValueError("Use the r37 engine")
+        if suite and "K3_VRAM_EXTRA_MB" in opts and (opt.dense_gb==17.3697 or
+                b"K3_VRAM_EXTRA_MB" not in args.exe.read_bytes()):
+            raise ValueError("Extra VRAM requires the r37 engine and 20 GiB dense limit")
+        if suite and int(opts.get("K3_TILE_FAST","0"))>=16 and b"[K37-PAIR]" not in args.exe.read_bytes():
+            raise ValueError("Use the r37 engine with the S=1/2 kernels")
         cfg.update(opts)
         plan["profiles"][name] = cfg
         plan["hashes"][name] = hashes
@@ -183,13 +191,17 @@ def main():
             if (dump.stat().st_size!=655360*(row["prompt"]+row["tokens"]-row["eos"]) or
                     b.digest(dump)!=row["logits_sha256"]):
                 raise ValueError("FP32 verification failed for "+tag)
+        if suite:
+            suite.check_run(folder,row)
         rows.append(row)
         if not opt.verify_only:
-            export(folder,"results",rows,COLUMNS)
+            export(folder,"results",rows,suite.COLUMNS if suite else COLUMNS)
         log(f"OK {tag} {row['tok_s']} tok/s CPU {row['cpu_experts_ms']} ms/tok "
             f"reads {row['read_gb_tok']} GB/tok shared {row['shared_layers']} "
             +("text and FP32" if checks else "text"))
     summary = "\n".join(report(rows))
+    if suite:
+        summary += "\n" + suite.comparison(rows,checks)
     if not opt.verify_only:
         (folder/"summary.log").write_text(opt.phase+"\n"+summary+"\n",encoding="utf-8")
     log(summary)

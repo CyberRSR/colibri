@@ -57,6 +57,17 @@ class Bench32(unittest.TestCase):
         def parse(log):
             return r.placement_stats(log,cfg,dict(steps=8,kept=24,tokens=32,eos=0))
         data=parse(meta)
+        gpu=dict(cfg,K3_VRAM_EXTRA_MB="384")
+        request="[K37-VRAM] requested_mb=384 granted_mb=384 initial_free=22000000000\n"
+        boosted=meta.replace("reserve=2147483648","reserve=1744830464")
+        for text,expected in [(request+boosted,384),(request.replace("granted_mb=384","granted_mb=0")+meta,0)]:
+            row=dict(steps=8,kept=24,tokens=32,eos=0)
+            r.placement_stats(text,gpu,row)
+            self.assertEqual(row["vram_granted_mb"],expected)
+        for text in (meta,request+meta,request+request+boosted,
+                     request.replace("22000000000","12000000000")+boosted):
+            with self.assertRaises(ValueError):
+                r.placement_stats(text,gpu,dict(steps=8,kept=24,tokens=32,eos=0))
         self.assertFalse(data["vram_ineligible"])
         self.assertEqual(data["overlap_calls"],256)
         self.assertEqual(data["gpu_dense_gb"],7)

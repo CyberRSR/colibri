@@ -350,12 +350,108 @@ static int stream_read(void){
 
 #include "k34_sample.h"
 #include "k35_replay.h"
+#ifdef K37_SITU8
+/* Shared, permuted source rows. Poison every gathered copy that must be skipped. */
+static int k37_pair_check(void){
+    enum { LT=3584,MI=3072,N=3,PAIRS=6,BYTES=LT*MI/32*17*3 };
+    static Model m;
+    m.c.latent=LT; m.c.moe_inter=MI; m.c.index_hd=128;
+    m.c.situ_b1=4; m.c.situ_b2=25;
+    m.e_w1p=m.e_w2p=LT*MI/2;
+    m.e_w1s=m.e_w2s=LT*MI/32;
+    m.e_slot=BYTES;
+    int wave[]={2,1,0},first[]={3,4,0},cnt[]={1,2,3},pos[]={2,1,0,1,2,0};
+    uint8_t *raw=malloc(BYTES),*tile=malloc(BYTES);
+    float *out=falloc(PAIRS*LT),*ref=falloc(PAIRS*LT);
+    int8_t *x=malloc(PAIRS*LT),*g=malloc(PAIRS*MI);
+    float *xs=falloc(PAIRS*LT/32),*gs=falloc(PAIRS*MI/32);
+    int32_t *down=malloc(PAIRS*MI);
+    if(!raw||!tile||!x||!g||!down) return 1;
+    for(int i=0;i<3;i++){
+        uint8_t *base=raw+i*(BYTES/3);
+        for(int k=0;k<LT*MI/2;k++) base[k]=(uint8_t)next_bits();
+        for(int k=0;k<LT*MI/32;k++) base[LT*MI/2+k]=117+next_bits()%16;
+    }
+    k34_transform(tile,raw,LT,MI,16,0);
+    Slot s={.buf=tile,.tile=16}, *sl[]={&s,&s,&s};
+    int8_t source[3*LT];
+    int32_t bias[3*LT/4];
+    float scale[3*LT/32];
+    for(int i=0;i<3*LT;i++) source[i]=(int8_t)(next_bits()%255-127);
+    for(int i=0;i<3*LT/32;i++) scale[i]=(1+next_bits()%1000)*1e-5f;
+    for(int i=0;i<PAIRS;i++){
+        memcpy(x+i*LT,source+pos[i]*LT,LT);
+        memcpy(xs+i*LT/32,scale+pos[i]*LT/32,LT/8);
+    }
+    k37_correct(bias,source,3*LT/32);
+    K37Inputs direct={pos,source,scale,bias,down};
+    k35_kernel=3; k36_mask=239; k37_fast=0;
+    k3_wave(&m,wave,N,sl,first,cnt,x,xs,NULL,NULL,g,gs,ref);
+    for(int mode=0;mode<=2;mode++) for(int br=32;br<=256;br*=2) for(int mask=0;mask<4;mask++){
+        k31_cpu.mode=mode; k31_cpu.block=br; k36_mask=236+mask; k37_fast=21;
+        for(int i=3;i<PAIRS;i++){
+            int skip=mask&(i==3?1:2);
+            if(skip){ memset(x+i*LT,0x55,LT); memset(xs+i*LT/32,0xff,LT/8); }
+            else{
+                memcpy(x+i*LT,source+pos[i]*LT,LT);
+                memcpy(xs+i*LT/32,scale+pos[i]*LT/32,LT/8);
+            }
+        }
+        memset(down,0x55,PAIRS*MI); memset(out,0xff,PAIRS*LT*4);
+        k3_wave_inputs(&m,wave,N,sl,first,cnt,x,xs,NULL,NULL,g,gs,out,&direct);
+        if(memcmp(ref,out,PAIRS*LT*4)){
+            fprintf(stderr,"K37 S1/S2 mismatch mode=%d br=%d mask=%d\n",mode,br,mask); return 1;
+        }
+    }
+    k31_cpu.mode=k31_cpu.block=k35_kernel=k36_mask=k37_fast=0;
+    free(raw); free(tile); free(out); free(ref); free(x); free(g); free(xs); free(gs); free(down);
+    puts("r37 S1/S2 direct input: 48 wave comparisons identical");
+    return 0;
+}
+/* All binary32 inputs including both signed zeros, infinities and NaNs.
+ * The default test subsamples the domain and checks mixed activation rows. */
+static int k37_check(int full){
+    uint64_t blocks=full?1ULL<<29:1ULL<<15;
+    long long bad=0;
+    #pragma omp parallel for reduction(+:bad) schedule(static)
+    for(int64_t b=0;b<(int64_t)blocks;b++){
+        float src[8],out[8];
+        for(unsigned i=0;i<8;i++){
+            uint32_t bits=(uint32_t)(8*b+i)*(full?1u:2654435761u);
+            memcpy(src+i,&bits,4);
+        }
+        _mm256_storeu_ps(out,k37_tanh8(_mm256_loadu_ps(src)));
+        for(int i=0;i<8;i++){
+            float ref=tanhf(src[i]);
+            if(memcmp(&ref,out+i,4)) bad++;
+        }
+    }
+    printf("r37 tanhf inputs=%llu mismatches=%lld\n",(unsigned long long)blocks*8,bad);
+    for(int t=0;t<256;t++){
+        float g[260],u[260],ref[260];
+        int n=251+t%8;
+        for(int i=0;i<n;i++){
+            g[i]=(int32_t)next_bits()*5e-8f;
+            u[i]=(int32_t)next_bits()*1e-8f;
+            ref[i]=situf_(g[i],u[i],4,25);
+        }
+        k37_activate(g,g,u,n,4,25);
+        if(memcmp(g,ref,n*sizeof(float))) return 1;
+    }
+    return bad!=0;
+}
+#endif
 int main(int argc,char **argv){
 #if defined(K31_ZEN4_KERNELS) && defined(__x86_64__)
-    if(argc==3&&!strcmp(argv[1],"replay36")) return k35_replay(argv[2],NULL);
+    if(argc==3&&!strcmp(argv[1],"replay36")) return k35_replay(argv[2],NULL,0);
+#ifdef K37_SITU8
+    if(argc==3&&!strcmp(argv[1],"replay37")) return k35_replay(argv[2],NULL,1);
+    if(argc==2&&!strcmp(argv[1],"situ37")) return k37_check(1);
+    if(argc==1&&(k37_check(0)||k37_pair_check())) return 1;
+#endif
     if(k36_dispatch_check()) return 1;
     if(argc==4&&!strcmp(argv[1],"layout")) return k34_sample(argv[2],atoi(argv[3]));
-    if(argc==4&&!strcmp(argv[1],"replay35")) return k35_replay(argv[2],argv[3]);
+    if(argc==4&&!strcmp(argv[1],"replay35")) return k35_replay(argv[2],argv[3],0);
     if(argc==2&&!strcmp(argv[1],"pack16")) return k34_pack(NULL);
     if(argc==3&&!strcmp(argv[1],"verify16")) return k34_pack(argv[2]);
 #endif

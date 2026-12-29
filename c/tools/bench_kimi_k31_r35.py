@@ -106,6 +106,10 @@ def layer_stats(log,cfg,result):
     if len(re.findall(rf"\[K34-INDEX\] root=\w+ records={expected} staged=0\b",log))!=1:
         raise ValueError("Wrong baseline size or staged tiles")
     a=layers[0]
+    fast=re.findall(r"\[K37-TILE\] fast=(\d+)\b",log)
+    requested=cfg.get("K3_TILE_FAST","0")
+    if fast!=([requested] if requested!="0" else []):
+        raise ValueError("Missing or different r37 tile mode")
     masks=re.findall(r"\[K36-TILE\] mask=(\d+)\b",log)
     if cfg["K3_TILE_KERNEL"]=="3":
         if (len(masks)!=1 or masks[0]!=cfg.get("K3_TILE_MASK") or int(masks[0])>255):

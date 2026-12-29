@@ -2,15 +2,16 @@
  * synthetic inputs and complete wave outputs are used for each variant.
  * Loading and reversible unpacking are outside the timed region. */
 #if defined(K31_ZEN4_KERNELS) && defined(__x86_64__)
-static int k35_replay(const char *base,const char *extra){
+static int k35_replay(const char *base,const char *extra,int r37){
     enum { LT=3584,MI=3072,N=128,S=LT*MI/32*17*3 };
     /* r36 uses a single complete bank and explicit policies from stdin.
      * The old two-bank stdin format and mode order remain unchanged. */
-    int full=extra==NULL,count=5,repeats=5,sweep=0,mask[16]={0},block[16]={0};
+    int full=extra==NULL,count=5,repeats=5,sweep=0,mask[16]={0},block[16]={0},fast[16]={0};
     if(full){
         if(scanf("%d%d%d",&count,&repeats,&sweep)!=3||count<2||count>16||
            repeats<1||repeats>50||(unsigned)sweep>1) return 1;
         for(int i=0;i<count;i++){
+            if(r37&&(scanf("%d",fast+i)!=1||(unsigned)fast[i]>31||(!i&&fast[i]))) return 1;
             if(scanf("%d%d",mask+i,block+i)!=2||mask[i]<-3||mask[i]>255||
                (block[i]!=32&&block[i]!=64&&block[i]!=128&&block[i]!=256)) return 1;
         }
@@ -37,6 +38,13 @@ static int k35_replay(const char *base,const char *extra){
         wave[j]=j; first[j]=8*j; sl[j]=slots+j;
         if(posix_memalign((void**)&raw[j],4096,S+4096)||posix_memalign((void**)&tile[j],4096,S)) return 1;
     }
+#ifdef K37_SITU8
+    int pos[N*8];
+    int32_t *bias=malloc(N*8*LT),*down=malloc(N*8*MI);
+    if(!bias||!down) return 1;
+    for(int i=0;i<N*8;i++) pos[i]=i;
+    K37Inputs direct={pos,xq,xs,bias,down};
+#endif
     puts(full?"wave,experts,rows,batch,variant,repeat,ms":"wave,experts,rows,variant,repeat,ms");
     int n,w=0;
     while(scanf("%d",&n)==1){
@@ -68,6 +76,7 @@ static int k35_replay(const char *base,const char *extra){
                     /* -3 native I, -2 r34, -1 r35, 0..255 custom. */
                     k35_kernel=mask[mode]<-1?0:mask[mode]<0?1:3;
                     k36_mask=k35_kernel==3?(unsigned)mask[mode]:0;
+                    k37_fast=fast[mode];
                     k31_cpu.block=block[mode];
                 }else k35_kernel=mode<3?0:mode-2;
                 for(int j=0;j<n;j++){
@@ -82,7 +91,14 @@ static int k35_replay(const char *base,const char *extra){
                     memset(gs,0xff,n*8*MI/32*sizeof(float));
                 }
                 double t=now_s();
-                k3_wave(&m,wave,n,sl,first,cnt,xq,xs,NULL,NULL,gq,gs,out);
+#ifdef K37_SITU8
+                if(k37_fast&16){
+                    for(int j=0;j<n;j++) if(k37_pair_enabled(cnt[j]))
+                        k37_correct(bias+first[j]*LT/4,xq+first[j]*LT,cnt[j]*LT/32);
+                    k3_wave_inputs(&m,wave,n,sl,first,cnt,xq,xs,NULL,NULL,gq,gs,out,&direct);
+                }else
+#endif
+                    k3_wave(&m,wave,n,sl,first,cnt,xq,xs,NULL,NULL,gq,gs,out);
                 double ms=(now_s()-t)*1e3;
                 if(repeat<0&&!p) memcpy(ref,out,bytes);
                 else if(memcmp(ref,out,bytes)){
@@ -98,6 +114,9 @@ static int k35_replay(const char *base,const char *extra){
         w++; fflush(stdout);
     }
     for(int j=0;j<N;j++){ compat_aligned_free(raw[j]); compat_aligned_free(tile[j]); }
+#ifdef K37_SITU8
+    free(bias); free(down);
+#endif
     free(xq); free(gq); free(xs); free(gs); free(out); free(ref);
     fclose(f[0]); if(f[1]) fclose(f[1]);
     return !w||!feof(stdin)||ferror(stdin);

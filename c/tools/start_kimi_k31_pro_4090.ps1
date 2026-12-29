@@ -16,12 +16,13 @@
 param(
     # The engine's model folder (config, tokenizer, and its share of every layer's experts -- or all of them)
     [string]$ModelDir = 'E:\AI\Kimi-K3.1-Pro',
-    # Additional drives' folders, ';'-separated (K3_DIRS); "" for a model in one folder.
+    # Two additional tile banks on F and C. CheckpointDir supplies the fourth root.
+    # An explicit three-entry ShardDir keeps the legacy order, including D.
     # For a split layout on 3-4 drives, list every additional folder and pass -NoMirror -NoFill
-    [string]$ShardDir = 'F:\AI\Kimi-K3.1-Pro;C:\AI\Kimi-K3.1-Pro;D:\AI\Models\Kimi-K3.1-Pro',
+    [string]$ShardDir = 'F:\AI\Kimi-K3.1-Pro;C:\AI\Kimi-K3.1-Pro',
     # The model name the API answers to
     [string]$ModelId = 'kimi-k3.1-pro',
-    # The whole process's RAM ceiling, GB: the expert cache gets what the rest leaves
+    # Whole process ceiling in decimal GB. Full r37 raises it to 180 on an idle 192 GiB host.
     [ValidateRange(16,190)][double]$RamGB = 174,
     # r29.1 lp16 on the 7950X3D. One worker per core, readers on the SMT siblings.
     [ValidateRange(1,32)][int]$Threads = 16,
@@ -57,7 +58,8 @@ param(
     [switch]$NoMirror,
     [ValidateRange(0.05,0.95)][double]$MirrorSplit = 0.5,
     # The drives' shares of a mirrored read, ';'-separated weights (the model folder, then each
-    # -ShardDir folder in order). E and F get 1.2 each, C gets 1.1 and D gets 0.5.
+    # -ShardDir folder in order). This list is for four drives. The converted
+    # E/F/C profile below uses the three weights from TileSplits.
     # Overrules -MirrorSplit (which is the 2-drive shorthand).
     [string]$MirrorSplits = '1.2;1.2;1.1;0.5',
     # At every start the engine copies to -ModelDir each model file of -ShardDir it lacks (K3_FILL:
@@ -154,7 +156,8 @@ param(
     [ValidateRange(0,1)][int]$ReadAheadCache = 0,
     # Fixed budgets (0), reuse (1), or reuse weighted by SSD waits (2).
     [ValidateRange(0,2)][int]$CacheBalance = 2,
-    [ValidateRange(0,1)][int]$CachePolicy = 0,
+    # Full r37 banks select 2 (decayed row count). Pass 0 for oldest-first replacement.
+    [ValidateRange(0,2)][int]$CachePolicy = 0,
     [ValidateRange(0,1)][int]$CacheStats = 1,
     # Skip the r32.1 autoI preset, keeping r31.1 defaults for short replies.
     [switch]$NoAutoI,
@@ -183,7 +186,12 @@ param(
     [ValidateRange(0,3)][int]$TileKernel = 0,
     # Bit 0 selects the bias kernel for one row, bit 7 for eight rows.
     [ValidateRange(0,255)][int]$TileMask,
-    [ValidateSet(0,1)][int]$TileBypass = 0,
+    # Full bank defaults are assigned after engine and checkpoint detection below.
+    # BypassIO defaults to 1 with a compatible full bank. Pass 0 to opt out.
+    [ValidateSet(0,1)][int]$TileBypass,
+    # Bits 1/2/4/8 select vector SiTU, sequential tiles, reuse and prefetch.
+    # Add 16 for dedicated S=1/2 projections and 32 for direct prompt output.
+    [ValidateRange(0,63)][int]$TileFast,
     [ValidateSet(3,4)][int]$TileDrives = 3,
     [ValidateRange(0,2)][int]$DraftCurve = 0,
     # Adjust the DSpark block size after target verification, up to -DraftMax.
@@ -199,7 +207,13 @@ param(
     [ValidateRange(0,1)][int]$IoAdapt = 1,
     # D/8 remains the baseline outside the r32.1 coding preset.
     [ValidateSet('A','B','C','D','E','F','G','H','I','J','K')][string]$MxKernel = 'D',
-    [ValidateSet(4,8)][int]$I4Rows = 8
+    [ValidateSet(4,8)][int]$I4Rows = 8,
+    # Original 188 shards. Three-drive tile reads exclude this directory.
+    [string]$CheckpointDir = 'D:\AI\Models\Kimi-K3.1-Pro',
+    # r37 three-bank initial weights for E, F, C. Explicit MirrorSplits wins.
+    [string]$TileSplits = '1.1;1.1;0.8',
+    # Optional additional dense capacity from the 2 GiB reserve, in MiB.
+    [ValidateRange(0,384)][int]$VramExtraMB = 0
 )
 $ErrorActionPreference = 'Stop'
 # Keep the tested combination together. Avoid enabling split28 implicitly when
@@ -238,6 +252,8 @@ $tileEngine = $engineText.Contains('K3_TILE_ROOT')
 $r35Engine = $engineText.Contains('K3_TILE_EXTRA') -and $engineText.Contains('K3_DRAFT_CURVE')
 $maskEngine = $engineText.Contains('K3_TILE_MASK')
 $bypassEngine = $engineText.Contains('K3_TILE_BYPASS')
+$r37Engine = $engineText.Contains('K3_TILE_FAST') -and $engineText.Contains('[K37-TILE]')
+$pairEngine = $engineText.Contains('[K37-PAIR]') -and $engineText.Contains('K3_VRAM_EXTRA_MB')
 $threeEngine = $engineText.Contains('K36_EFC')
 $fullEngine = $engineText.Contains('K3_TILE_FULL')
 Remove-Variable engineText
@@ -270,7 +286,29 @@ foreach ($file in @('config.json', 'tokenizer.json')) {
         throw "Missing $file in $ModelDir (tools/download_kimi_k31_pro_4090.ps1 fetches the model and writes tokenizer.json)"
     }
 }
+# A converted installation keeps the native checkpoint on the last drive.
+# Protect it from K3_FILL even if only part of a migration is visible.
+$fullDir = Join-Path $ModelDir 'r35-full-tile16'
+$fullIndex = '69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7'
+$converted = (Test-Path -LiteralPath $fullDir -PathType Container) -and
+    !(Test-Path -LiteralPath (Join-Path $ModelDir 'model-00002-of-000096.safetensors'))
+if ($converted) {
+    $NoFill = $true
+    if (!$TileFull -and !$PSBoundParameters.ContainsKey('TileFull')) { $TileFull = $fullIndex }
+    if (!$TileFull) { throw 'Use the full bank or point ModelDir at a native checkpoint' }
+}
 $shardDirs = @($ShardDir -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+# Append the separate checkpoint before selecting the cache and GPU profiles.
+# A legacy three-entry ShardDir already includes the checkpoint. Preserve
+# explicit native layouts with fewer mirrors and the native four-drive default.
+if ($shardDirs.Count -eq 2 -and ($TileFull -or !$PSBoundParameters.ContainsKey('ShardDir'))) {
+    if (!$CheckpointDir -or $CheckpointDir.Contains(';') -or $CheckpointDir -in (@($ModelDir) + $shardDirs)) {
+        throw 'Use a separate checkpoint directory for the original shards'
+    }
+    $shardDirs += $CheckpointDir
+} elseif ($PSBoundParameters.ContainsKey('CheckpointDir')) {
+    throw 'Pass CheckpointDir with the two extra tile directories in ShardDir'
+}
 foreach ($dir in $shardDirs) {
     if (!(Test-Path -LiteralPath $dir -PathType Container)) { throw "Missing shard directory: $dir" }
 }
@@ -341,7 +379,7 @@ if (!$useWait0) {
 # Apply the measured profile as a unit. Explicit r32 experiments keep their
 # original meaning, including a fixed layer cap without automatic ranking.
 $useAutoI = !$NoAutoI -and $useWait0 -and $useLp16 -and $draftDir -and $indexerOnGpu -and
-    $DenseGB -eq 20 -and $ReserveGB -eq 2 -and $CacheBalance -eq 2 -and $CachePolicy -eq 0 -and
+    $DenseGB -eq 20 -and $ReserveGB -eq 2 -and $CacheBalance -eq 2 -and $CachePolicy -in 0,2 -and
     !$ReadAheadCache -and $DraftCost -and $DraftMax -eq 7 -and $I4Rows -eq 8 -and
     [string]::IsNullOrEmpty($env:K3_SHARED_DECODE)
 foreach ($key in @('MxKernel','SharedDecode','SharedLayers','VramPack','VramAuto','KdaCompact','RouterBatch')) {
@@ -371,17 +409,6 @@ if ($DsaMirror) {
         throw 'Use the r33 GPU package with VramAuto 1 and VramPack 1 for the decode chain'
     }
 }
-# A converted installation keeps the native checkpoint on the last drive.
-# Protect it from K3_FILL even if only part of a migration is visible.
-$fullDir = Join-Path $ModelDir 'r35-full-tile16'
-$fullIndex = '69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7'
-$converted = (Test-Path -LiteralPath $fullDir -PathType Container) -and
-    !(Test-Path -LiteralPath (Join-Path $ModelDir 'model-00002-of-000096.safetensors'))
-if ($converted) {
-    $NoFill = $true
-    if (!$TileFull -and !$PSBoundParameters.ContainsKey('TileFull')) { $TileFull = $fullIndex }
-    if (!$TileFull) { throw 'Use the full bank or point ModelDir at a native checkpoint' }
-}
 Remove-Item -LiteralPath Env:K36_EFC -ErrorAction SilentlyContinue
 if (!$TileFull -and $PSBoundParameters.ContainsKey('TileDrives')) { throw 'TileDrives requires the full tile16 layout' }
 if ($TileFull) {
@@ -397,7 +424,13 @@ if ($TileFull) {
     if ($TileDrives -eq 3) {
         if (!$threeEngine) { throw 'Use the r36 engine or pass -TileDrives 4' }
         $env:K36_EFC = '1'
-        if (!$PSBoundParameters.ContainsKey('MirrorSplits')) { $MirrorSplits = '1.2;1.2;1.1' }
+        if (!$PSBoundParameters.ContainsKey('MirrorSplits')) {
+            $MirrorSplits = $TileSplits
+            $shares = $MirrorSplits -split '[;,]'
+            if ($shares.Count -ne 3 -or @($shares | Where-Object { $_ -notmatch '^[0-9]+(\.[0-9]+)?$' -or [double]$_ -le 0 }).Count) {
+                throw 'TileSplits needs three positive weights for E/F/C'
+            }
+        }
     }
     foreach ($key in 'MirrorSplits','IoReaders','IoDepth') {
         if ($PSBoundParameters[$key] -and ($PSBoundParameters[$key] -split '[;,]').Count -ne $TileDrives) {
@@ -407,6 +440,25 @@ if ($TileFull) {
     if ($IoAlign64 -gt $TileDrives) { throw 'IoAlign64 exceeds active tile drive count' }
     if (!$PSBoundParameters.ContainsKey('EarlyPages') -and $useLp16) { $EarlyPages = 1 }
     if (!$PSBoundParameters.ContainsKey('TileStats')) { $TileStats = 1 }
+    if ($r37Engine) {
+        # This machine has 192 GiB physical RAM. Preserve the native ceiling on smaller hosts.
+        if (!$PSBoundParameters.ContainsKey('RamGB') -and $useLp16) {
+            try {
+                $memory = Get-CimInstance -ClassName Win32_OperatingSystem -Property TotalVisibleMemorySize,FreePhysicalMemory
+                # Win32_OperatingSystem reports KiB. 180 decimal GB leaves room for Windows.
+                if ($memory.TotalVisibleMemorySize * 1KB -ge 190GB -and $memory.FreePhysicalMemory * 1KB -ge 170GB) {
+                    $RamGB = 180
+                }
+            } catch {
+                Write-Verbose 'Memory query unavailable. Keeping the original RAM ceiling.'
+            }
+        }
+        if (!$PSBoundParameters.ContainsKey('TileFast')) { $TileFast = $(if ($pairEngine) { 37 } else { 5 }) }
+        if ($pairEngine -and $useAutoI -and !$PSBoundParameters.ContainsKey('VramExtraMB')) {
+            $VramExtraMB = 384
+        }
+        if (!$PSBoundParameters.ContainsKey('CachePolicy')) { $CachePolicy = 2 }
+    }
     if (!$PSBoundParameters.ContainsKey('PrefetchTop')) { $env:K3_PREFETCH_TOP = '2' }
     $standardReaders = (@('4') * $TileDrives) -join ';'
     if (!$PSBoundParameters.ContainsKey('IoReaders') -and $IoPerDrive -eq 4) { $IoReaders = $standardReaders }
@@ -462,6 +514,7 @@ $env:K3_CUDA = '0'                     # no VRAM tier: a decode step's experts o
 $env:K3_GPU_EXPERTS = $(if ($Cpu -or $CpuExperts) { '0' } else { '1' })
 $env:K3_READAHEAD_GB = $(if ($Cpu -or $CpuExperts) { '0' } else { $ReadAheadGB.ToString([Globalization.CultureInfo]::InvariantCulture) })
 $env:K3_CACHE_BALANCE = [string]$CacheBalance
+if ($CachePolicy -eq 2 -and !$r37Engine) { throw 'CachePolicy 2 requires r37' }
 $env:K3_CACHE_POLICY = [string]$CachePolicy
 $env:K3_CACHE_STATS = [string]$CacheStats
 $env:K3_CUDA_DENSE = $(if ($Cpu -or $DenseGB -le 0) { '0' } else { '1' })
@@ -509,6 +562,21 @@ Remove-Item -LiteralPath Env:K3_TILE_TEST_DIR -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath Env:K3_TILE_EXTRA -ErrorAction SilentlyContinue
 $env:K3_TILE_ROOT = $TileRoot.ToLowerInvariant()
 Remove-Item -LiteralPath Env:K3_TILE_MASK -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath Env:K3_VRAM_EXTRA_MB -ErrorAction SilentlyContinue
+if ($TileFast -ge 16 -and !$pairEngine) { throw 'Use the r37 full-bank S=1/2 build' }
+if ($VramExtraMB) {
+    if (!$TileFull -or !$pairEngine -or !$VramPack -or !$VramAuto -or $ReserveGB -ne 2 -or $DenseGB -ne 20) {
+        throw 'VramExtraMB needs r37 full banks, VramPack 1, VramAuto 1, DenseGB 20 and ReserveGB 2'
+    }
+    $env:K3_VRAM_EXTRA_MB = [string]$VramExtraMB
+    Write-Host "Additional VRAM requested for dense weights $VramExtraMB MiB"
+}
+Remove-Item -LiteralPath Env:K3_TILE_FAST -ErrorAction SilentlyContinue
+if ($TileFast -and (!$TileFull -or !$r37Engine)) { throw 'TileFast requires r37 and TileFull' }
+if ($TileFull -and $r37Engine) {
+    $env:K3_TILE_FAST = [string]$TileFast
+    Write-Host "r37 tile16 fast mode $TileFast"
+}
 Remove-Item -LiteralPath Env:K3_TILE_BYPASS -ErrorAction SilentlyContinue
 if ($TileFull -and $bypassEngine -and !$PSBoundParameters.ContainsKey('TileBypass')) { $TileBypass = 1 }
 if ($TileBypass) {

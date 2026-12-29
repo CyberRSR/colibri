@@ -9,7 +9,7 @@ static struct {
     unsigned long long focus,packed,focus_rows,waves;
     double seconds;
     unsigned char layer[93];
-    unsigned long long native,tiled,one,two,many;
+    unsigned long long native,tiled,one,two,many,direct[2],fused_rows;
     _Atomic unsigned long long checked;
 #if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
     HANDLE file[2][4];
@@ -120,6 +120,14 @@ static void k34_open(Model *m,const char *snap){
     if(k34_full_mode&&(!root||strcmp(root,"69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7"))){
         fprintf(stderr,"K3_TILE_FULL does not match the verified K3.1 Pro index\n"); exit(2);
     }
+    k37_fast=k31_option("K3_TILE_FAST",63);
+    if(k37_fast){
+        if(!k34_full_mode){ fprintf(stderr,"K3_TILE_FAST requires the full bank\n"); exit(2); }
+#ifndef EXP_F8
+        if(k37_fast&49){ fprintf(stderr,"Vector SiTU needs the MinGW msvcrt build\n"); exit(2); }
+#endif
+        fprintf(stderr,"[K37-TILE] fast=%d\n",k37_fast);
+    }
     k35_kernel=k31_option("K3_TILE_KERNEL",3);
     const char *mask=getenv("K3_TILE_MASK");
     if((k35_kernel==3)!=!!(mask&&*mask)){
@@ -153,7 +161,7 @@ static void k34_check(Slot *s,int l,int e){
 #else
 static void k34_open(Model *m,const char *snap){
     if((getenv("K3_TILE_ROOT")&&*getenv("K3_TILE_ROOT"))||
-       (getenv("K3_TILE_EXTRA")&&*getenv("K3_TILE_EXTRA"))||k31_option("K3_TILE_KERNEL",3)||
+       (getenv("K3_TILE_EXTRA")&&*getenv("K3_TILE_EXTRA"))||k31_option("K3_TILE_KERNEL",3)||k31_option("K3_TILE_FAST",63)||
        (getenv("K3_TILE_MASK")&&*getenv("K3_TILE_MASK"))){
         fprintf(stderr,"K3_TILE_ROOT requires the Windows Zen 4 build\n"); exit(2);
     }
@@ -164,12 +172,22 @@ static void k34_begin(void){
     k34.focus=k34.packed=k34.focus_rows=k34.waves=0;
     k34.seconds=0;
     k34.native=k34.tiled=k34.one=k34.two=k34.many=0;
+    k34.direct[0]=k34.direct[1]=0;
+#if defined(K31_ZEN4_KERNELS) && defined(EXP_F8)
+    if(k37_fast&32)
+        fprintf(stderr,"[K37-FUSE] rows=%llu scratch_copy_bytes_saved=%llu\n",
+                k34.fused_rows,k34.fused_rows*(3072+3584)*4ULL);
+    k34.fused_rows=0;
+#endif
     k34.stats=k34.enabled||k31_option("K3_TILE_STATS",1);
     k34.decode=1;
 }
 static void k34_end(void){
     k34.decode=0;
 #if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
+    if(k37_fast&16)
+        fprintf(stderr,"[K37-PAIR] s1=%llu s2=%llu input_copy_bytes_saved=%llu\n",
+                k34.direct[0],k34.direct[1],(k34.direct[0]+2*k34.direct[1])*4032ULL);
     if(k34.enabled)
         fprintf(stderr,"[K35-LAYERS] extra=%d kernel=%d calls=%llu tiled=%llu rows=%llu waves=%llu cpu_s=%.9f\n",
                 k34.extra,k35_kernel,k34.focus,k34.packed,k34.focus_rows,k34.waves,k34.seconds);

@@ -15,12 +15,38 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r36.1 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r36.1)**
-· [r35 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r35)
-· [Timed runs and hashes](docs/experiments/kimi-k31-coding-r36/speed.csv)
+**[Download r37 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r37)**
+· [r36.1 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r36.1)
+· [Timed runs and hashes](docs/experiments/kimi-k31-coding-r37/long.csv)
 · [Setup and tuning](docs/kimi_k31_4090.md)
 
 ### Latest Kimi K3.1 speed results
+
+**r37 reached 1.70135 tok/s on complete C++ and Python answers** on a
+Ryzen 9 7950X3D, 192 GiB DDR5 and one RTX 4090. With Windows BypassIO
+enabled on E/F/C, decode throughput rose **3.44%** over r36.1 and SSD
+reads fell **7.28%**. Prefill plus decode took 52.69 seconds less across
+the two answers.
+
+| Task | Output tokens per profile | r36.1 BypassIO on | r37 default, on | r37 off |
+|---|---:|---:|---:|---:|
+| C++20 order book | 1,590 | 1.61130 | 1.66322 | 1.68992 |
+| Python page ranges | 836 | 1.71229 | 1.77891 | 1.77412 |
+| **Combined tok/s** | **2,426** | **1.64473** | **1.70135** | **1.71802** |
+
+Each profile ran once per task. The fastest combined run had BypassIO
+off (+0.98% over r37 on). Python was slightly faster with it on.
+This small difference needs repeats. All six timed answers matched the
+reference bytes and expert routes. The separate [FP32 checks](docs/experiments/kimi-k31-coding-r37/long-quality.csv)
+matched all 6,428 rows across C++, Python and a longer C++ prompt.
+
+Use `START-KIMI-K31-PRO.cmd` for the default profile or
+`START-KIMI-K31-PRO-NO-BYPASS.cmd` to try the fastest combined run.
+Keep the full banks on E/F/C and the original checkpoint on D.
+See the [r37 report and tests](docs/experiments/kimi-k31-coding-r37/README.md)
+for the CPU kernels, cache policy and additional GPU memory.
+
+### Previous Kimi K3.1 results
 
 **r36.1 enables Windows BypassIO by default for full tile16 banks.**
 In [two paired C++ runs](docs/experiments/kimi-k31-coding-r36/bypass.csv)

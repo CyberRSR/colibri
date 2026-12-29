@@ -128,6 +128,19 @@ static int check_experts(int LT, int MI, float b1, float b2, const int *rs, int 
         float *yt=falloc((size_t)tot*LT);
         k3_wave(m,wave,ne,sl,first,rs,XQ,XS,NULL,G,GQ,GS,yt);
         if(memcmp(yt,Yc,(size_t)tot*LT*4)){ fprintf(stderr,"tile16 CPU prompt mismatch\n"); return 1; }
+#ifdef K37_SITU8
+        k34_full_mode=1; k37_fast=33;
+        memset(yt,0xff,(size_t)tot*LT*4);
+        memset(GQ,0x55,(size_t)tot*MI);
+        memset(GS,0xff,(size_t)tot*MI/32*4);
+        k3_wave(m,wave,ne,sl,first,rs,XQ,XS,NULL,G,GQ,GS,yt);
+        if(k34.fused_rows!=(unsigned long long)tot||memcmp(yt,Yc,(size_t)tot*LT*4)){
+            fprintf(stderr,"r37 fused CPU prompt mismatch\n"); return 1;
+        }
+        printf("r37 fused CPU prompt: %zu outputs identical\n",(size_t)tot*LT);
+        k34_full_mode=k37_fast=0;
+        k34.fused_rows=0;
+#endif
         free(yt);
         memset(Yg,0xff,(size_t)tot*LT*4);
         if(!k3cu_moe_begin(zq,zs,nrows,LT,MI,b1,b2,eb,off,Yg,tot)) return 1;

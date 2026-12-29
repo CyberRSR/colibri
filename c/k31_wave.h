@@ -10,6 +10,7 @@ typedef struct {
     int8_t *gq;
     float *gs,*y;
     int lt,mi,br,up,dn,sample;
+    const K37Inputs *direct;
 } K31Wave;
 
 static inline void k31_up_task(const K31Wave *a,int w,int blk){
@@ -20,13 +21,22 @@ static inline void k31_up_task(const K31Wave *a,int w,int blk){
     int o=blk*a->br,rows=mi-o<a->br?mi-o:a->br;
     const uint8_t *w1=a->sl[j]->buf,*s1=w1+m->e_w1p,*w3=s1+m->e_w1s+m->e_w2p+m->e_w2s,*s3=w3+m->e_w1p;
     const size_t x=(size_t)a->first[j]*lt, off=(size_t)o*lt;
+#ifdef K37_SITU8
+    if(a->direct&&k37_pair_enabled(r)){
+        const uint8_t *tiled=w1+off/32*34;
+        if(r==1) k37_gate_s1(a->direct,a->first[j],tiled,rows,o,a->gq,a->gs,m->c.situ_b1,m->c.situ_b2);
+        else k37_gate_s2(a->direct,a->first[j],tiled,rows,o,a->gq,a->gs,m->c.situ_b1,m->c.situ_b2);
+        if(a->sample) k31_task_time(t,2ULL*rows*lt*r,0);
+        return;
+    }
+#endif
     float *sg=k3_task_scratch((size_t)2*r*rows), *su=sg+(size_t)r*rows;
 #ifdef K31_ZEN4_KERNELS
     int width=a->sl[j]->tile;
     if(width){
         const uint8_t *t=w1+off/32*34;
         if(width==16&&lt<=3584&&k36_bias(r))
-            k35_block(sg,su,rows,a->xq+x,a->xs+x/32,t,r,lt,rows);
+            k37_dispatch(sg,su,rows,a->xq+x,a->xs+x/32,t,r,lt,rows);
         else{
             k34_block(sg,rows,a->xq+x,a->xs+x/32,t,r,lt,rows,width,2);
             k34_block(su,rows,a->xq+x,a->xs+x/32,t+width*(lt/32)*17,r,lt,rows,width,2);
@@ -36,7 +46,12 @@ static inline void k31_up_task(const K31Wave *a,int w,int blk){
     k31_gate_up(sg,su,a->xq+x,a->xs+x/32,w1+off/2,s1+off/32,w3+off/2,s3+off/32,r,lt,rows);
     for(int i=0;i<r;i++){
         float *g=sg+(size_t)i*rows;
-        for(int k=0;k<rows;k++) g[k]=situf_(g[k],su[(size_t)i*rows+k],m->c.situ_b1,m->c.situ_b2);
+#ifdef K37_SITU8
+        if((k37_fast&1)&&width==16)
+            k37_activate(g,g,su+(size_t)i*rows,rows,m->c.situ_b1,m->c.situ_b2);
+        else
+#endif
+            for(int k=0;k<rows;k++) g[k]=situf_(g[k],su[(size_t)i*rows+k],m->c.situ_b1,m->c.situ_b2);
         const size_t at=(size_t)(a->first[j]+i)*mi+o;
         mxfp4_qx(g,1,rows,a->gq+at,a->gs+at/32);
     }
@@ -53,8 +68,15 @@ static inline void k31_down_task(const K31Wave *a,int w,int blk,int early){
     int width=a->sl[j]->tile;
     if(width){
         const uint8_t *t=a->sl[j]->buf+2*(a->m->e_w1p+a->m->e_w1s)+off/32*17;
+#ifdef K37_SITU8
+        if(a->direct&&k37_pair_enabled(r)){
+            float *out=a->y+(size_t)a->first[j]*lt+o;
+            if(r==1) k37_down_s1(out,a->gq+g,a->gs+g/32,a->direct->down+g/4,t,rows);
+            else k37_down_s2(out,a->gq+g,a->gs+g/32,a->direct->down+g/4,t,rows);
+        }else
+#endif
         if(width==16&&mi<=3584&&k36_bias(r))
-            k35_block(a->y+(size_t)a->first[j]*lt+o,NULL,lt,a->gq+g,a->gs+g/32,t,r,mi,rows);
+            k37_dispatch(a->y+(size_t)a->first[j]*lt+o,NULL,lt,a->gq+g,a->gs+g/32,t,r,mi,rows);
         else k34_block(a->y+(size_t)a->first[j]*lt+o,lt,a->gq+g,a->gs+g/32,t,r,mi,rows,width,1);
     }else
 #endif

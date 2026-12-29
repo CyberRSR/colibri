@@ -293,10 +293,32 @@ static void check_cache_balance(void){
     unsigned char heat[16]={0};
     K31CacheLayer *p=&a->layer[0];
     p->stack=history; p->last=last; p->heat=heat;
-    a->step=1; k31_cache_history(a,p,4,16,4,ids);
-    a->step=2; k31_cache_history(a,p,4,16,4,next);
+    a->step=1; k31_cache_history(a,p,4,16,4,ids,NULL);
+    a->step=2; k31_cache_history(a,p,4,16,4,next,NULL);
     CHECK(p->near_hits==2&&p->nstack==6&&heat[2]==1&&!heat[4]&&history[4]==0&&history[5]==1,
           "batch reuse distances or frequency");
+    a->policy=2;
+    int rows[]={1,8,2,3};
+    memset(heat,0,sizeof heat);
+    a->step=3; k31_cache_history(a,p,4,16,4,ids,rows);
+    CHECK(heat[1]==8&&heat[0]==1,"r37 routed row score");
+    heat[2]=126;
+    a->step=4; k31_cache_history(a,p,4,16,4,ids,rows);
+    CHECK(heat[1]==16&&heat[2]==127,"r37 history saturation");
+    a->step=12; k31_cache_history(a,p,4,16,4,ids,rows);
+    CHECK(heat[1]==16&&heat[2]==65&&!k37_heat(127,56),"r37 decay");
+    Slot pair[2]={{.eid=0,.used=20},{.eid=1,.used=19}};
+    LCache test={.s=pair,.n=2,.cap=2};
+    Model mock={.ecache=&test,.cache_ctl=a,.clock=21};
+    last[1]=11; a->step=13;
+    CHECK(k31_heat_victim(&mock,0)==pair,"r37 lost frequent expert");
+    pair[0].pref=1;
+    CHECK(k31_heat_victim(&mock,0)==pair+1,"r37 touched prefetch");
+    pair[1].busy=1;
+    CHECK(!k31_heat_victim(&mock,0),"r37 touched busy slot");
+    pair[0].pref=pair[1].busy=0;
+    pair[1].used=0;
+    CHECK(k31_heat_victim(&mock,0)==pair+1,"r37 retained an unused prediction");
     free(a);
 }
 

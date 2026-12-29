@@ -111,7 +111,9 @@
  *   K3_DENSE_CACHE_RO=1  require an existing compatible dense cache and never replace it
  *   K3_RA_CACHE=0|1      use idle prompt read-ahead slots for evicted K3.1 experts (opt in)
  *   K3_CACHE_BALANCE=0..2  K3.1 decode: fixed, reuse, or wait-weighted reuse
- *   K3_CACHE_POLICY=0|1    oldest step or bounded frequency/recency
+ *   K3_CACHE_POLICY=0..2   oldest step, recent frequency, or decayed routed rows
+ *   K3_TILE_FAST=0..63     tile16: SiTU, streaming, reuse, prefetch, fixed S=1/2, fused prompt
+ *   K3_VRAM_EXTRA_MB=N    use up to 384 MiB of the default 2 GiB reserve for full banks
  *   K3_CACHE_STATS=1       per-layer decode cache measurements
  *   K3_CACHE_TRACE=path    CLI decode unions including rejected draft rows
  *   K3_IO_ADAPT=1        K3.1 split reads by measured drive service time and bound prefetch queues
@@ -2079,6 +2081,22 @@ static void k3_cuda_dense_place(Model *m){
     int release=getenv("K3_CUDA_RELEASE_HOST")&&atoi(getenv("K3_CUDA_RELEASE_HOST"));
     size_t fr=0, tot=0;
     coli_cuda_mem_info(g_k3_cuda_dev,&fr,&tot);
+#ifdef COLI_K3_CUDA
+    /* An explicit, bounded trade of the stock reserve for more complete
+     * shared triples. Keep the WDDM staging margin and post-upload check.
+     * Skip on smaller GPUs or when the desktop has taken more VRAM. */
+    int extra=k31_option("K3_VRAM_EXTRA_MB",384);
+    if(extra){
+        if(!k34_full_mode||!g_k3_cuda_exact||reserve!=2.0||want!=20.0||
+           !k31_option("K3_VRAM_AUTO",1)||!k31_option("K3_VRAM_PACK",1)){
+            fprintf(stderr,"K3_VRAM_EXTRA_MB requires full banks, exact auto packing, 20/2 GiB\n");
+            exit(2);
+        }
+        int granted=(tot>=(23ULL<<30)&&fr>=(20ULL<<30))?extra:0;
+        reserve-=granted/1024.0;
+        fprintf(stderr,"[K37-VRAM] requested_mb=%d granted_mb=%d initial_free=%zu\n",extra,granted,fr);
+    }
+#endif
     double budget=want*1073741824.0, room=(double)fr-reserve*1073741824.0;
     if(room<budget) budget=room;
     int cap=m->c.n_layers*13+1;
@@ -5467,14 +5485,16 @@ static int k31_small_wave(const Model *m, const int *cnt, int nu){
     return 0;
 #endif
 }
+#include "k37_situ.h"
+#include "k37_pair.h"
 #include "k31_wave.h"
 /* One wave: the experts wave[0..nw) of the step (union indices), resident in sl[], over
  * their pairs [first[j], first[j]+cnt[j]). XQ/XS: the pairs' quantized inputs (K3_IDOT),
  * else XF their float inputs; G [pairs][MI] the SiTU products (NULL when quantized in
  * the producing task), GQ/GS their quantization; Y [pairs][LT] the experts' outputs. */
-static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const int *first, const int *cnt,
+static void k3_wave_inputs(Model *m, const int *wave, int nw, Slot *const *sl, const int *first, const int *cnt,
                     const int8_t *XQ, const float *XS, const float *XF,
-                    float *G, int8_t *GQ, float *GS, float *Y){
+                    float *G, int8_t *GQ, float *GS, float *Y,const K37Inputs *direct){
     Cfg *c=&m->c;
     int LT=c->latent, MI=c->moe_inter;
     int threads=1;
@@ -5497,7 +5517,7 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
                 if(cnt[j]==1) k34.one++; else if(cnt[j]==2) k34.two++; else k34.many++;
             }
         }
-        const K31Wave a={m,wave,first,cnt,sl,XQ,XS,GQ,GS,Y,LT,MI,BR,upb,dnb,sample};
+        const K31Wave a={m,wave,first,cnt,sl,XQ,XS,GQ,GS,Y,LT,MI,BR,upb,dnb,sample,direct};
         k31_small_run(&a,nw,k31_cpu.mode);
         if(stats) k31_wave_end(start,threads,nw,1,sample,m->e_slot);
         return;
@@ -5505,6 +5525,16 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
 #endif
     int rb1=LT/2, gb1=LT/32, rb2=MI/2, gb2=MI/32;
     float b1=c->situ_b1, b2=c->situ_b2;
+    /* Full banks have a uniform layout. The quantization groups are
+     * independent and the implicit gate barrier publishes every block. */
+    int fused=0;
+#ifdef K37_SITU8
+    fused=(k37_fast&32)&&k34_full_mode&&GQ&&GS&&XQ&&XS&&MI==3072&&LT==3584;
+    if(fused){
+        for(int i=0;i<nw;i++) if(sl[wave[i]]->tile!=16){ fused=0; break; }
+        if(fused) for(int i=0;i<nw;i++) k34.fused_rows+=cnt[wave[i]];
+    }
+#endif
     #pragma omp parallel for schedule(dynamic,1)
     for(int task=0;task<nw*upb;task++){
         double t=sample?now_s():0;
@@ -5531,12 +5561,19 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
             matmul_mxfp4(su,XF+(size_t)first[j]*LT,w3p+(size_t)o0*rb1,w3s+(size_t)o0*gb1,r,LT,rows);
         }
         for(int i=0;i<r;i++){
-            float *dst=G+(size_t)(first[j]+i)*MI+o0;
-            for(int k=0;k<rows;k++) dst[k]=situf_(sg[(size_t)i*rows+k],su[(size_t)i*rows+k],b1,b2);
+            size_t at=(size_t)(first[j]+i)*MI+o0;
+            float *dst=fused?sg+(size_t)i*rows:G+at;
+#ifdef K37_SITU8
+            if((k37_fast&1)&&sl[j]->tile==16)
+                k37_activate(dst,sg+(size_t)i*rows,su+(size_t)i*rows,rows,b1,b2);
+            else
+#endif
+                for(int k=0;k<rows;k++) dst[k]=situf_(sg[(size_t)i*rows+k],su[(size_t)i*rows+k],b1,b2);
+            if(fused) mxfp4_qx(dst,1,rows,GQ+at,GS+at/32);
         }
         if(sample) k31_task_time(t,2ULL*rows*LT*r,0);
     }
-    if(GQ&&G){   /* a small wave quantized each block in its producing task */
+    if(GQ&&G&&!fused){   /* fused waves quantized each block in its producing task */
         int np=0; for(int w=0;w<nw;w++) np+=cnt[wave[w]];
         #pragma omp parallel for schedule(static)
         for(int q=0;q<np;q++){
@@ -5556,20 +5593,24 @@ static void k3_wave(Model *m, const int *wave, int nw, Slot *const *sl, const in
         if(!r) continue;
         int o0=blk*BR, rows=LT-o0<BR?LT-o0:BR;
         const uint8_t *w2p=sl[j]->buf+m->e_w1p+m->e_w1s, *w2s=w2p+m->e_w2p;
-        float *sy=k3_task_scratch((size_t)r*rows);
+        float *sy=fused?Y+(size_t)first[j]*LT+o0:k3_task_scratch((size_t)r*rows);
 #ifdef K31_ZEN4_KERNELS
         if(sl[j]->tile){
             const uint8_t *t=sl[j]->buf+2*(m->e_w1p+m->e_w1s)+(size_t)o0*gb2*17;
-            k34_block(sy,rows,GQ+(size_t)first[j]*MI,GS+(size_t)first[j]*gb2,t,r,MI,rows,16,1);
+            k34_block(sy,fused?LT:rows,GQ+(size_t)first[j]*MI,GS+(size_t)first[j]*gb2,t,r,MI,rows,16,1);
         }else
 #endif
         if(GQ) matmul_mxfp4_i8_pre(sy,GQ+(size_t)first[j]*MI,GS+(size_t)first[j]*gb2,w2p+(size_t)o0*rb2,w2s+(size_t)o0*gb2,r,MI,rows);
         else   matmul_mxfp4(sy,G+(size_t)first[j]*MI,w2p+(size_t)o0*rb2,w2s+(size_t)o0*gb2,r,MI,rows);
-        for(int i=0;i<r;i++)
+        if(!fused) for(int i=0;i<r;i++)
             memcpy(Y+(size_t)(first[j]+i)*LT+o0,sy+(size_t)i*rows,(size_t)rows*sizeof(float));
         if(sample) k31_task_time(t,(uint64_t)rows*MI*r,0);
     }
     if(stats) k31_wave_end(start,threads,nw,0,sample,m->e_slot);
+}
+static void k3_wave(Model *m,const int *wave,int nw,Slot *const *sl,const int *first,const int *cnt,
+                    const int8_t *xq,const float *xs,const float *xf,float *g,int8_t *gq,float *gs,float *y){
+    k3_wave_inputs(m,wave,nw,sl,first,cnt,xq,xs,xf,g,gq,gs,y,NULL);
 }
 /* A slot of layer li for a miss of the step: a new one while the layer has room, else the
  * least recently used that the step does not need, not pinned, not loading, not a
@@ -6082,6 +6123,7 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
     int idot=g_k3_idot&&LT%32==0&&MI%32==0;
     /* the pairs' inputs, gathered in the pairs' order (an expert's rows contiguous) */
     int8_t *XQ=NULL, *GQ=NULL; float *XS=NULL, *XF=NULL, *GS=NULL;
+    K37Inputs direct={0};
 #ifdef COLI_K3_CUDA
     int gpu=0; int8_t *zq_gpu=NULL; float *zs_gpu=NULL;
 #endif
@@ -6102,11 +6144,34 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
         if(!gpu)
 #endif
         {
-            for(int e=0;e<tot;e++){
-                memcpy(XQ+(size_t)e*LT,zq+(size_t)poslist[e]*LT,(size_t)LT);
-                memcpy(XS+(size_t)e*gb1,zs+(size_t)poslist[e]*gb1,(size_t)gb1*sizeof(float));
+#ifdef K37_SITU8
+            if((k37_fast&16)&&k34_full_mode&&k34.decode&&LT==3584&&MI==3072&&
+               maxt<8&&tot>0&&tot<=128&&k31_small_wave(m,pcnt,nu)){
+                /* Quantized input rows remain live through the last CPU
+                 * wave. Only the generic experts require gathered copies. */
+                int32_t *bias=k3_balloc_bytes((size_t)(maxt+1)*LT);
+                k37_correct(bias,zq,(maxt+1)*gb1);
+                direct=(K37Inputs){poslist,zq,zs,bias,k3_balloc_bytes((size_t)tot*MI)};
+                for(int j=0;j<nu;j++){
+                    if(k37_pair_enabled(pcnt[j])){
+                        k34.direct[pcnt[j]-1]++;
+                        continue;
+                    }
+                    for(int i=0;i<pcnt[j];i++){
+                        int e=pfirst[j]+i;
+                        memcpy(XQ+(size_t)e*LT,zq+(size_t)poslist[e]*LT,(size_t)LT);
+                        memcpy(XS+(size_t)e*gb1,zs+(size_t)poslist[e]*gb1,(size_t)gb1*sizeof(float));
+                    }
+                }
+            }else
+#endif
+            {
+                for(int e=0;e<tot;e++){
+                    memcpy(XQ+(size_t)e*LT,zq+(size_t)poslist[e]*LT,(size_t)LT);
+                    memcpy(XS+(size_t)e*gb1,zs+(size_t)poslist[e]*gb1,(size_t)gb1*sizeof(float));
+                }
+                k3_bfree(zq); k3_bfree(zs);
             }
-            k3_bfree(zq); k3_bfree(zs);
         }
         m->t_qx+=now_s()-tq;
     } else {
@@ -6140,7 +6205,7 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
         }
         double t0=now_s();
         for(int a=0;a<nw;a++) k3_ck_slot(m,w->sl[w->wave[a]],li,w->uids[w->wave[a]],w->wave[a],"cpu takes");
-        k3_wave(m,w->wave,nw,w->sl,pfirst,pcnt,XQ,XS,XF,G,GQ,GS,Y);
+        k3_wave_inputs(m,w->wave,nw,w->sl,pfirst,pcnt,XQ,XS,XF,G,GQ,GS,Y,direct.pos?&direct:NULL);
         const double wave_time=now_s()-t0;
         if(k34.enabled&&k34.decode&&k34.layer[li]){
             k34.waves++; k34.seconds+=wave_time;
@@ -6212,6 +6277,10 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
     }
     k3_bfree(ro); k3_bfree(re);
     m->t_wsum+=now_s()-tws;
+    if(direct.pos){
+        k3_bfree((void *)direct.q); k3_bfree((void *)direct.sc);
+        k3_bfree((void *)direct.bias); k3_bfree(direct.down);
+    }
     k3_bfree(XQ); k3_bfree(XS); k3_bfree(XF); k3_bfree(GQ); k3_bfree(GS); k3_bfree(G);
 #ifdef COLI_K3_CUDA
     if(Y!=g_k3g_Y)

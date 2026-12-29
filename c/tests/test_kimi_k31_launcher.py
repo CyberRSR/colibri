@@ -22,12 +22,34 @@ class LauncherTests(unittest.TestCase):
             (root / "kimi_k3.exe").write_bytes(b"dsa_config K3_CHAIN_LAYERS K3_TILE_ROOT K3_TILE_EXTRA K3_DRAFT_CURVE K3_TILE_MASK")
             (root / "coli_cuda_k3.dll").write_bytes(b"k3cu_dsa_mask k3cu_draft_begin k3cu_chain_ready "
                 b"k3cu_chain_kda k3cu_chain_mla k3cu_chain_pick k3cu_chain_route")
+            if "TEST_K37" in overrides:
+                import hashlib
+                for file,markers in (("kimi_k3.exe",b" K3_TILE_FAST [K37-TILE] [K37-PAIR] K3_VRAM_EXTRA_MB K3_TILE_BYPASS K36_EFC K3_TILE_FULL"),
+                                     ("coli_cuda_k3.dll",b" k3cu_moe_tile16")):
+                    with (root/file).open("ab") as out:
+                        out.write(markers)
+                # Tiny fixture with the release script's other guards intact.
+                stub=root/"tools"/SCRIPT.name
+                script=stub.read_text(encoding="utf-8-sig")
+                script=script.replace("69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7",
+                                      hashlib.sha256(b"idx").hexdigest())
+                script=script.replace("1978416","3").replace("1446456066048","4")
+                stub.write_text(script,encoding="utf-8-sig")
             (root / "coli_cuda.dll").touch()
             (root / "coli").touch()
             (root / "model").mkdir()
             shards = [f"shard{i}" for i in range(mirrors)]
             for shard in shards:
                 (root / shard).mkdir()
+            if "TEST_K37" in overrides:
+                (root/"origin").mkdir()
+                for i in range(188):
+                    (root/"origin"/f"{i}.safetensors").touch()
+                for d in ["model",*shards,"origin"]:
+                    folder=root/d/"r35-full-tile16"
+                    folder.mkdir()
+                    (folder/"hot.idx").write_bytes(b"idx")
+                    (folder/"hot.bin").write_bytes(b"bank")
             if "TEST_K34" in overrides:
                 for d in ["model",*shards]:
                     folder=root/d/"r34-tile16"
@@ -43,8 +65,15 @@ class LauncherTests(unittest.TestCase):
             probe = r"""
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
 function python {
+    if ($env:TEST_K37) {
+        @($env:K3_DIRS,$env:K3_MIRROR_SPLITS,$env:K3_TILE_FAST,$env:K3_CACHE_POLICY,
+          [string]$env:K3_TILE_BYPASS,[string]$env:K36_EFC,$env:K3_PREFETCH_TOP,
+          $env:K3_TILE_MASK,$env:K3_FILL,[string]$env:K3_VRAM_EXTRA_MB) | ConvertTo-Json -Compress
+        $global:LASTEXITCODE = 0
+        return
+    }
     if ($env:TEST_K36) {
-        if ($env:K36_EFC -or $env:K3_TILE_BYPASS) { throw 'Inherited stale full-bank settings' }
+        if ($env:K36_EFC -or $env:K3_TILE_BYPASS -or $env:K3_TILE_FAST) { throw 'Inherited stale full-bank settings' }
         @($env:K3_TILE_KERNEL,[string]$env:K3_TILE_MASK) | ConvertTo-Json -Compress
         $global:LASTEXITCODE = 0
         return
@@ -146,12 +175,27 @@ function python {
         opts = "-CacheBalance 2 -CachePolicy 1 -CacheStats 1 -ReadAheadGB 8.5 -ReadAheadCache 0"
         self.assertEqual(self.launch(opts,TEST_K31_CACHE="1"),["2","1","1","8.5","0"])
 
+    def test_r37_full(self):
+        def launch(extra):
+            return self.launch("-CheckpointDir origin -ReadAheadGB 0 "+extra,mirrors=2,
+                               TEST_K37="1",K3_TILE_FAST="12",K3_TILE_BYPASS="1",K3_CACHE_POLICY="1",K3_VRAM_EXTRA_MB="111")
+        dirs="shard0;shard1;origin"
+        vram="384" if self.launch(cpu=True)[2]=="1" else ""
+        self.assertEqual(launch(""),[dirs,"1.1;1.1;0.8","37","2","1","1","2","239","0",vram])
+        self.assertEqual(launch("-TileFast 0 -CachePolicy 0 -TileBypass 0 -VramExtraMB 0 -MirrorSplits '1;2;3'"),
+                         [dirs,"1;2;3","0","0","","1","2","239","0",""])
+        self.assertEqual(launch("-TileDrives 4 -TileFast 15 -PrefetchTop 3"),
+                         [dirs,"1.2;1.2;1.1;0.5","15","2","1","","3","239","0",vram])
+
+        self.assertEqual(launch("-TileFast 53 -VramPack 1 -VramAuto 1 -VramExtraMB 384"),
+                         [dirs,"1.1;1.1;0.8","53","2","1","1","2","239","0","384"])
+
     def test_r36(self):
         import hashlib
         flags="-TileRoot " + hashlib.sha256(b"test").hexdigest()
         def run(s):
             return self.launch(s,mirrors=3,TEST_K36="1",TEST_K34="1",K3_TILE_MASK="17",
-                               K36_EFC="1",K3_TILE_BYPASS="1")
+                               K36_EFC="1",K3_TILE_BYPASS="1",K3_TILE_FAST="15")
         for mask in (0,1,127,255):
             self.assertEqual(run(f"{flags} -TileMask {mask}"),["3",str(mask)])
         self.assertEqual(run(flags+" -TileKernel 1"),["1",""])

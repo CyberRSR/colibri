@@ -6,6 +6,10 @@
 #define K34_LAYOUT_H
 #ifdef K31_ZEN4_KERNELS
 static int k35_kernel;
+/* K3_TILE_FAST bits: 1 vector SiTU, 2 stream one/two rows, 4 reuse
+ * the current tile across row pairs, 8 software prefetch, 16 fixed S=1/2,
+ * 32 quantize and store directly in CPU prompt waves. */
+static int k37_fast;
 /* Kernel 3 chooses independently for the number of input rows USING this
  * expert. Bit 0 selects bias for one row, bit 7 for eight rows. */
 static unsigned k36_mask;
@@ -70,7 +74,7 @@ static void k34_transform(uint8_t *tiles,uint8_t *raw,int lt,int mi,int width,in
  * apply hsum256's exact tree lane by lane to a vector of outputs. */
 static inline __attribute__((always_inline)) void k34_rows(float *out,int stride,
         const int8_t *xq,const float *xs,const uint8_t *t,int groups,int width,int n,int rows,int step,
-        const int32_t *bias){
+        const int32_t *bias,int ahead){
     const __m512i table=_mm512_broadcast_i32x4(
         _mm_setr_epi8(12,13,14,15,16,18,20,24,12,11,10,9,8,6,4,0));
     const __mmask16 mask=(1u<<width)-1;
@@ -79,6 +83,10 @@ static inline __attribute__((always_inline)) void k34_rows(float *out,int stride
         __m512 acc[2][8];
         for(int r=0;r<n;r++) for(int k=0;k<8;k++) acc[r][k]=_mm512_setzero_ps();
         for(int g=0;g<groups;g++){
+            if(ahead&&g+ahead<groups){
+                const uint8_t *next=t+16*width*(g+ahead);
+                for(int line=0;line<4;line++) _mm_prefetch((const char *)next+64*line,_MM_HINT_T0);
+            }
             const __m128i e=_mm_maskz_loadu_epi8(mask,ex+g*width);
             const __m512 sw=_mm512_mul_ps(_mm512_set1_ps(.5f),
                   _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(e),23)));
@@ -130,8 +138,8 @@ static void k35_block(float *y,float *up,int stride,const int8_t *xq,const float
         for(int p=0;p<=(up!=NULL);p++){
             const uint8_t *t=tile+p*16*groups*17;
             float *out=(p?up:y)+r*stride;
-            if(nr==1) k34_rows(out,stride,x,s,t,groups,16,1,rows,up?2:1,bias);
-            else k34_rows(out,stride,x,s,t,groups,16,2,rows,up?2:1,bias);
+            if(nr==1) k34_rows(out,stride,x,s,t,groups,16,1,rows,up?2:1,bias,0);
+            else k34_rows(out,stride,x,s,t,groups,16,2,rows,up?2:1,bias,0);
         }
     }
 }
@@ -142,13 +150,42 @@ static void k34_block(float *y,int stride,const int8_t *xq,const float *xs,const
         float *out=y+r*stride;
         const int8_t *x=xq+r*I;
         const float *s=xs+r*(I/32);
-#define K34_RUN(W) if(n-r==1) k34_rows(out,stride,x,s,tile,I/32,W,1,rows,step,NULL); \
-                   else k34_rows(out,stride,x,s,tile,I/32,W,2,rows,step,NULL)
+#define K34_RUN(W) if(n-r==1) k34_rows(out,stride,x,s,tile,I/32,W,1,rows,step,NULL,0); \
+                   else k34_rows(out,stride,x,s,tile,I/32,W,2,rows,step,NULL,0)
         if(width==16){ K34_RUN(16); }
         else if(width==8){ K34_RUN(8); }
         else { K34_RUN(4); }
 #undef K34_RUN
     }
+}
+/* Visit consecutive gate/up tiles in storage order. At 3..8 rows
+ * finish all pairs on this 25.5/29.75 KiB tile before advancing.
+ * The old order revisited the entire 128-output block for each pair. */
+static void k37_block(float *y,float *up,int stride,const int8_t *xq,const float *xs,
+                      const uint8_t *tile,int n,int I,int rows){
+    const int groups=I/32;
+    int32_t bias[8*112*8];
+    for(int i=0;i<groups*n;i++){
+        __m256i v=_mm256_loadu_si256((const __m256i *)(xq+32*i));
+        __m256i b=_mm256_dpbusd_epi32(_mm256_setzero_si256(),_mm256_set1_epi8(12),v);
+        _mm256_storeu_si256((__m256i *)(bias+8*i),_mm256_sub_epi32(_mm256_setzero_si256(),b));
+    }
+    for(int o=0;o<rows;o+=16) for(int p=0;p<=(up!=NULL);p++,tile+=16*groups*17){
+        for(int r=0;r<n;r+=2){
+            float *out=(p?up:y)+r*stride+o;
+            const int8_t *x=xq+r*I;
+            const float *s=xs+r*groups;
+            const int32_t *b=bias+8*r*groups;
+            int ahead=(k37_fast&8)&&!r?8:0;
+            if(n-r==1) k34_rows(out,stride,x,s,tile,groups,16,1,16,1,b,ahead);
+            else k34_rows(out,stride,x,s,tile,groups,16,2,16,1,b,ahead);
+        }
+    }
+}
+static inline void k37_dispatch(float *y,float *up,int stride,const int8_t *xq,const float *xs,
+                                const uint8_t *tile,int n,int I,int rows){
+    if(n<=8&&(k37_fast&(n<=2?2:4))) k37_block(y,up,stride,xq,xs,tile,n,I,rows);
+    else k35_block(y,up,stride,xq,xs,tile,n,I,rows);
 }
 #endif
 #endif

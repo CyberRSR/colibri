@@ -87,8 +87,20 @@ def placement_stats(log, cfg, result):
     limit, auto, pack, compact, router = (int(cfg[k]) for k in (
         "K3_SHARED_LAYERS","K3_VRAM_AUTO","K3_VRAM_PACK","K3_KDA_COMPACT","K3_ROUTER_BATCH"))
     budget, reserve, used, free = (int(meta[k]) for k in ("budget","reserve","used","free"))
+    extra = int(cfg.get("K3_VRAM_EXTRA_MB",0))
+    granted = 0
+    if extra:
+        v = re.findall(r"\[K37-VRAM\] requested_mb=(\d+) granted_mb=(\d+) initial_free=(\d+)",log)
+        if len(v)!=1 or int(v[0][0])!=extra or int(v[0][1]) not in (0,extra) or not 1<=extra<=384:
+            raise ValueError("Invalid r37 VRAM grant")
+        granted = int(v[0][1])
+        if granted and int(v[0][2])<20*2**30:
+            raise ValueError("VRAM grant without sufficient initial space")
+        result["vram_granted_mb"]=granted
+    elif "[K37-VRAM]" in log:
+        raise ValueError("Unexpected r37 VRAM allocation")
     if (meta["head"]!="1" or meta["exact"]!="1" or not 0<used<=budget<=20*2**30
-            or reserve!=2*2**30 or min(free,end)<0 or sum(int(p["resident"]) for p in loc)!=used):
+            or reserve!=2*2**30-granted*2**20 or min(free,end)<0 or sum(int(p["resident"]) for p in loc)!=used):
         raise ValueError("Invalid dense capacity, CUDA arithmetic or missing DSpark head")
     partial,replayed,calls,wide = (int(state[k]) for k in ("partial","replayed","calls","wide"))
     steps = result["steps"]

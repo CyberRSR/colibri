@@ -3,6 +3,7 @@
  * stays at the same address for the lifetime of every outstanding read. */
 #ifndef K31_CACHE_H
 #define K31_CACHE_H
+#include <limits.h>
 static int k3_waves_on(void);
 
 typedef struct {
@@ -24,7 +25,7 @@ typedef struct K31Cache {
 } K31Cache;
 
 static int k31_cache_init(Model *m,int cap){
-    int mode=k31_option("K3_CACHE_BALANCE",2), policy=k31_option("K3_CACHE_POLICY",1);
+    int mode=k31_option("K3_CACHE_BALANCE",2), policy=k31_option("K3_CACHE_POLICY",2);
     int stats=k31_option("K3_CACHE_STATS",1);
     const char *path=getenv("K3_CACHE_TRACE");
     if(!mode&&!policy&&!stats&&(!path||!*path)) return cap;
@@ -50,21 +51,33 @@ static int k31_cache_init(Model *m,int cap){
     return a->ceiling;
 }
 
-/* Hits within the last few verification blocks earn up to three extra
- * blocks of residence. An unused prefetch never inherits a bonus. */
+/* Policy 2 counts actual routed rows, including hits outside the cache.
+ * Forget half of the stored score per eight idle verification blocks.
+ * The bounded score is only used to choose among replaceable slots. */
+static inline unsigned k37_heat(unsigned score,unsigned age){
+    return age>=56?0:score>>(age/8);
+}
+
+/* Policy 1 grants up to three extra blocks of residence. An unused
+ * prefetch never inherits a bonus under either policy. */
 static Slot *k31_heat_victim(Model *m,int li){
     K31Cache *a=m->cache_ctl;
     K31CacheLayer *p=&a->layer[li];
     LCache *lc=&m->ecache[li];
     Slot *v=NULL;
-    int best=-100;
+    int best=INT_MIN;
     for(int i=0;i<lc->n;i++){
         Slot *s=&lc->s[i];
         if(s->busy||s->pinned||s->pref||!slot_ready(s)) continue;
         if(!s->used||s->eid<0) return s;
         const int e=s->eid;
         unsigned age=s->used==m->clock?0:a->step-p->last[e];
-        int cold=(int)(age>32?32:age)-(age<=6?p->heat[e]:0);
+        int cold;
+        if(a->policy==2){
+            /* A completed slot from this wave can be recycled only
+             * when the layer has no older unprotected slots left. */
+            cold=!age?-512:4*(int)(age>128?128:age)-3*(int)k37_heat(p->heat[e],age);
+        }else cold=(int)(age>32?32:age)-(age<=6?p->heat[e]:0);
         if(!v||cold>best||(cold==best&&s->used<v->used)){ v=s; best=cold; }
     }
     return v;
@@ -110,11 +123,14 @@ static int k31_transfer(Model *m,int src,int dst){
  * smooths the marginal value of another slot over groups of experts that
  * are always looked up together. Compare against the previous block's
  * stack before inserting the entire union, including rejected drafts. */
-static void k31_cache_history(K31Cache *a,K31CacheLayer *p,int live,int E,int n,const int *ids){
+static void k31_cache_history(K31Cache *a,K31CacheLayer *p,int live,int E,int n,const int *ids,const int *count){
     for(int j=0;j<n;j++){
         int id=ids[j];
         unsigned last=p->last[id];
-        if(p->heat) p->heat[id]=last&&a->step-last<=6?(p->heat[id]<3?p->heat[id]+1:3):0;
+        if(a->policy==2){
+            unsigned h=k37_heat(p->heat[id],a->step-last)+(unsigned)count[j];
+            p->heat[id]=(unsigned char)(h>127?127:h);
+        }else if(p->heat) p->heat[id]=last&&a->step-last<=6?(p->heat[id]<3?p->heat[id]+1:3):0;
         p->last[id]=a->step;
     }
     if(!p->stack) return;
@@ -201,7 +217,7 @@ static void k31_cache_note(Model *m,int li,int n,const int *ids,const int *count
     K31Cache *a=m->cache_ctl;
     K31CacheLayer *p=&a->layer[li];
     const int live=m->ecache[li].cap-m->ecache[li].gone;
-    if(p->last) k31_cache_history(a,p,live,m->c.n_experts,n,ids);
+    if(p->last) k31_cache_history(a,p,live,m->c.n_experts,n,ids,count);
     if(a->balance){ p->reads+=misses; p->stall+=wait; }
     p->lookups+=n; p->misses+=misses; p->spare+=spare; p->wait+=wait;
     if(a->trace){
