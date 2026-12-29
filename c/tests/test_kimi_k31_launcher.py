@@ -14,7 +14,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "start_kimi_k31_pro_409
 
 @unittest.skipUnless(SHELL, "requires PowerShell")
 class LauncherTests(unittest.TestCase):
-    def launch(self, flags="", cpu=False, mirrors=0, **overrides):
+    def launch(self, flags="", cpu=False, mirrors=0, edits=None, **overrides):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tools").mkdir()
@@ -34,6 +34,12 @@ class LauncherTests(unittest.TestCase):
                 script=script.replace("69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7",
                                       hashlib.sha256(b"idx").hexdigest())
                 script=script.replace("1978416","3").replace("1446456066048","4")
+                if edits:
+                    header, body = script.split("\n)\n", 1)
+                    for old, new in edits.items():
+                        self.assertEqual(header.count(old), 1)
+                        header = header.replace(old, new)
+                    script = header + "\n)\n" + body
                 stub.write_text(script,encoding="utf-8-sig")
             (root / "coli_cuda.dll").touch()
             (root / "coli").touch()
@@ -64,7 +70,20 @@ class LauncherTests(unittest.TestCase):
             # Intercept the last command and capture the environment passed to the gateway.
             probe = r"""
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
+if ($env:TEST_FREE_GIB) {
+    function Get-CimInstance {
+        [pscustomobject]@{ TotalVisibleMemorySize = 192 * 1MB; FreePhysicalMemory = [int]$env:TEST_FREE_GIB * 1MB }
+    }
+}
 function python {
+    if ($env:TEST_PREVIEW) { throw 'Preview attempted to start the gateway' }
+    if ($env:TEST_PROFILE) {
+        @([string]$args[($args.IndexOf('--ram') + 1)], $env:K3_TILE_KERNEL, [string]$env:K3_TILE_MASK,
+          $env:K3_TILE_FAST, [string]$env:K3_TILE_BYPASS, $env:K3_CACHE_POLICY,
+          $env:K3_MIRROR_SPLITS, $env:K3_IO_READERS, $env:K3_IO_DEPTH) | ConvertTo-Json -Compress
+        $global:LASTEXITCODE = 0
+        return
+    }
     if ($env:TEST_K37) {
         @($env:K3_DIRS,$env:K3_MIRROR_SPLITS,$env:K3_TILE_FAST,$env:K3_CACHE_POLICY,
           [string]$env:K3_TILE_BYPASS,[string]$env:K36_EFC,$env:K3_PREFETCH_TOP,
@@ -141,6 +160,8 @@ function python {
             out = subprocess.check_output(
                 [SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", probe],
                 cwd=root, env={**env, "COLI_CLIENT_BLOB_DIRS": "none", **overrides}, timeout=30)
+            if "TEST_PREVIEW" in overrides:
+                return out.decode("ascii", errors="replace").splitlines()
             return json.loads(out.splitlines()[-1])
 
     def test_coding_defaults(self):
@@ -189,6 +210,33 @@ function python {
 
         self.assertEqual(launch("-TileFast 53 -VramPack 1 -VramAuto 1 -VramExtraMB 384"),
                          [dirs,"1.1;1.1;0.8","53","2","1","1","2","239","0","384"])
+
+    def test_r37_editable_profile(self):
+        edits = {"$RamGB = 180,": "$RamGB = 160,", "$TileKernel = 3,": "$TileKernel = 1,",
+                 "$TileFast = 37,": "$TileFast = 5,", "$TileBypass = 1,": "$TileBypass = 0,",
+                 "$CachePolicy = 2,": "$CachePolicy = 0,", "$IoPerDrive = 4,": "$IoPerDrive = 3,",
+                 "$TileSplits = '1.1;1.1;0.8',": "$TileSplits = '2;2;1',"}
+        def run(flags):
+            return self.launch("-CheckpointDir origin " + flags, mirrors=2, edits=edits,
+                               TEST_K37="1", TEST_PROFILE="1", K3_TILE_MASK="127", K3_TILE_BYPASS="1")
+        self.assertEqual(run(""), ["160","1","","5","","0","2;2;1","3;3;3","3;3;3"])
+        self.assertEqual(run("-TileKernel 3 -TileMask 0 -RamGB 172 -TileBypass 1 -TileFast 0"),
+                         ["172","3","0","0","1","0","2;2;1","3;3;3","3;3;3"])
+
+    def test_r37_preview_and_ram_guard(self):
+        def preview(free, flags=""):
+            return self.launch("-CheckpointDir origin -ShowSettings " + flags, mirrors=2, TEST_K37="1",
+                               TEST_PREVIEW="1", TEST_FREE_GIB=str(free), K3_TILE_BYPASS="1")
+        low = preview(169)
+        self.assertIn("K3_TILE_BYPASS=1", low)
+        self.assertIn("K3_MIRROR_SPLITS=1.1;1.1;0.8", low)
+        self.assertTrue(any("--ram 174 " in line for line in low))
+        manual = preview(169, "-RamGB 176 -TileBypass 0 -VramExtraMB 0 -IoReaders '4;4;3;2'")
+        self.assertIn("K3_MIRROR_SPLITS=1.2;1.2;1.1;0.5", manual)
+        self.assertFalse(any(line.startswith(("K3_TILE_BYPASS=", "K3_VRAM_EXTRA_MB=")) for line in manual))
+        self.assertTrue(any("--ram 176 " in line for line in manual))
+        budget = "180" if self.launch(cpu=True)[2] == "1" else "174"
+        self.assertTrue(any(f"--ram {budget} " in line for line in preview(170)))
 
     def test_r36(self):
         import hashlib
