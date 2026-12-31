@@ -203,10 +203,10 @@ static inline void k31_task_time(double t,uint64_t work,int early){
     p->work[group]+=work; p->tasks++; p->early+=early;
     p->busy+=now_s()-t;
 }
-static void k31_wave_end(double start,int n,int nw,int fast,int sample,int64_t slot){
+static void k31_wave_end(double start,int n,int nw,int fast,int sample,int64_t bytes){
     K31Phase *p=&k31_phase;
     double dt=now_s()-start;
-    p->wall+=dt; p->waves++; p->fast+=fast; p->experts+=nw; p->bytes+=nw*slot;
+    p->wall+=dt; p->waves++; p->fast+=fast; p->experts+=nw; p->bytes+=bytes;
     if(!sample) return;
     p->samples++;
     p->capacity+=dt*n;

@@ -1,0 +1,3 @@
+profile,task,rep,prompt,tokens,eos,output_sha256,logits_sha256,disk_prefill_route,disk_decode_route,accepted_route,steps,kept,proposed,decode_experts,scale2_calls,scale4_calls,prefill_kv_cap,decode_kv_cap,decode_lent
+legacy,cpp38,1,138,320,0,ac6211f17d5be04be64b893e40ec966ef64c4fc15003e42741c2322c68385f59,545212f0d9e26e1522162a8d1fa95481c58069f05ada77784c3da83c267e6938,d2fc1bb0c7ac6e52,f28fd6df02ca6ab6,,196,124,155,427275,,,1162,1162,0
+compact-bias-c5,cpp38,1,138,320,0,ac6211f17d5be04be64b893e40ec966ef64c4fc15003e42741c2322c68385f59,545212f0d9e26e1522162a8d1fa95481c58069f05ada77784c3da83c267e6938,d2fc1bb0c7ac6e52,63f5df14d0a219b2,69afb29307afcc9d,191,129,162,423849,360325,63524,1162,1162,0

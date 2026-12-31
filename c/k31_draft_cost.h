@@ -8,7 +8,7 @@
 
 #define K31_LOOKBACK 8192
 typedef struct {
-    unsigned long long steps, kept, rejected, experts, context, queue, samples;
+    unsigned long long steps, kept, rejected, experts, context, queue, samples, misses;
     double propose, verify, rollback, read, wait;
 } K31Depth;
 
@@ -18,7 +18,8 @@ typedef struct {
     double back, back_w, head, head_w;
     double brier_p, brier_h, lookup_time;
     int scored, lookups, matches, chosen, cold, probes;
-    int src,curve;
+    int src,curve,probe,position;
+    double miss_fraction;
     float p[7], conf[7], estimate[7];
 } K31Cost;
 
@@ -26,6 +27,7 @@ static inline void k31_cost_init(K31Cost *a){
     memset(a,0,sizeof *a);
     spec_gate_init(&a->gate,0);
     a->gate.rho=0.65;
+    a->miss_fraction=.52;
     /* Kimi's coding probabilities are concentrated close to one. The
      * transformed bins keep 0.90, 0.98 and 0.999 separate. */
     for(int s=0;s<SPEC_NSRC;s++) for(int b=0;b<SPEC_PBINS;b++){
@@ -70,6 +72,26 @@ static inline double k31_forward_cost(const SpecGate *g,int k){
 static inline double k35_forward(const K31Cost *a,int k){
     if(!a->curve) return k31_forward_cost(&a->gate,k);
     static const double sec[8]={.955,1.397,1.865,2.296,2.815,3.406,3.772,4.163};
+    /* 3: smoothed verification curve (including k=5). 4: add
+     * request-local CPU/memory pressure and attention context.
+     * 5: also shrink each depth's observed time towards the prior. */
+    if(a->curve>=3){
+        static const double cost[8]={.910,1.346,1.771,2.172,2.602,3.012,3.430,3.856};
+        double x=cost[k];
+        if(a->curve>=4){
+            double pressure=fmax(-.15,fmin(.15,a->miss_fraction-.52));
+            x+=.12*pressure*k+fmin(4.0,a->position/8192.)*.012*(k+1);
+        }
+        if(a->curve==5){
+            const K31Depth *b=&a->depth[k];
+            if(b->steps){
+                double observed=b->verify/b->steps;
+                double change=fmax(-.06,fmin(.06,observed/x-1.0));
+                x*=1+change*b->steps/(b->steps+24.);
+            }
+        }
+        return x;
+    }
     return a->curve==2?sec[0]+.92*(sec[k]-sec[0]):sec[k];
 }
 static inline int k31_best(const K31Cost *a,int src,const float *p,int n,
@@ -97,6 +119,43 @@ static inline int k31_lookup(const int *fed,int pos,int tk,int room,int *out){
     memcpy(history,fed+(pos-n),(size_t)n*sizeof *fed);
     history[n]=tk;
     return spec_lookup(history,n+1,5,12,room,out);
+}
+
+/* Bounded suffix search. Construct only the one path matching
+ * the current tail, count its continuation branches, then discard it.
+ * The search never reads the unverified suffix in the KV buffer. */
+static inline int k38_suffix(const int *fed,int pos,int tk,int room,int *out){
+    if(!fed||pos<8||room<1) return 0;
+    int start=pos>K31_LOOKBACK?pos-K31_LOOKBACK:0;
+    int best=7,ends[64],count=0;
+    for(int i=pos-1;i>=start+7;i--){
+        if(fed[i]!=tk) continue;
+        int n=1;
+        while(n<64&&i-n>=start&&fed[i-n]==fed[pos-n]) n++;
+        if(n<best||n<8) continue;
+        if(n>best){ best=n; count=0; }
+        if(count<64) ends[count++]=i+1;
+    }
+    if(!count||(count<2&&best<16)) return 0;
+    int used=0;
+    while(used<room&&used<7&&count){
+        int bin[64],freq[64],n=0,win=0;
+        for(int i=0;i<count;i++){
+            int at=ends[i]+used;
+            if(at>=pos) continue;
+            int k=0;
+            while(k<n&&bin[k]!=fed[at]) k++;
+            if(k==n){ bin[n]=fed[at]; freq[n++]=0; }
+            if(++freq[k]>freq[win]) win=k;
+        }
+        if(!n||freq[win]*4<3*count||bin[win]<0) break;
+        out[used]=bin[win];
+        int keep=0;
+        for(int i=0;i<count;i++)
+            if(ends[i]+used<pos&&fed[ends[i]+used]==bin[win]) ends[keep++]=ends[i];
+        count=keep; used++;
+    }
+    return used;
 }
 
 static inline void k31_cost_result(K31Cost *a,int n,int kept,int mismatch,double seconds){

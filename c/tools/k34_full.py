@@ -19,7 +19,7 @@ HAS_BIAS = (Path(__file__).parent/"bench_kimi_k31_r35.py").is_file()
 HAS_MASK = (Path(__file__).parent/"bench_kimi_k31_r36.py").is_file()
 
 
-def check_dirs(paths, full=False, drives=4):
+def check_dirs(paths, full=False, drives=4, compact=False):
     if drives not in (3,4):
         raise ValueError("Use three or four complete tile banks")
     if len(paths)!=4 or len(set(p.drive.upper() for p in paths))!=4:
@@ -27,7 +27,10 @@ def check_dirs(paths, full=False, drives=4):
     if len(list(paths[-1].glob("*.safetensors")))!=188:
         raise ValueError("Missing original shards on the last drive")
     for p in paths[:drives]:
-        if pack.validate(p/FOLDER,ROOT,full)!=COUNT:
+        if compact:
+            import k38_pack
+            k38_pack.validate(p/k38_pack.FOLDER,full=full)
+        elif pack.validate(p/FOLDER,ROOT,full)!=COUNT:
             raise ValueError("Incomplete expert index")
 
 
@@ -36,7 +39,7 @@ def three_drives(cfg):
                K3_MIRROR_SPLITS="1.2;1.2;1.1")
 
 
-def configuration(engine, mode, quality=False, cap=None, model=None, mirrors=None, drives=4):
+def configuration(engine, mode, quality=False, cap=None, model=None, mirrors=None, drives=4, compact=False):
     name="stock"
     if mode=="r34":
         suite=r34
@@ -50,6 +53,7 @@ def configuration(engine, mode, quality=False, cap=None, model=None, mirrors=Non
     if quality: opts+=["--check-logits"]
     args=suite.options(opts)
     args.full_tiles=True
+    args.compact=compact
     args.tile_drives=drives
     cfg=b.profiles(args)[name]
     cfg.update(K3_TILE_ROOT="",K3_TILE_FULL=ROOT)
@@ -65,6 +69,11 @@ def configuration(engine, mode, quality=False, cap=None, model=None, mirrors=Non
         three_drives(cfg)
     if cap is not None:
         cfg["K3_CUDA_DENSE_GB"]=str(cap)
+    if compact:
+        import k38_pack
+        cfg["K3_TILE_FULL"]=k38_pack.ROOT
+        if b"K38-BANK" not in args.exe.read_bytes() or b"k3cu_moe_scale24" not in args.exe.with_name("coli_cuda_k3.dll").read_bytes():
+            raise ValueError("Compact scales require the r38 host and CUDA DLL")
     hashes=b.preflight(args)
     if (b"K3_TILE_FULL" not in args.exe.read_bytes() or
             b"k3cu_moe_tile16" not in args.exe.with_name("coli_cuda_k3.dll").read_bytes()):

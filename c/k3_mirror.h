@@ -273,6 +273,18 @@ static void k3_mirror_weights(void){
  * Keep the original checkpoint on the fourth drive for tensor metadata,
  * non-routed weights and dense-cache identity. Do not copy it back. */
 static int k34_full_mode;
+static int k38_compact;
+static size_t k38_capacity(const Model *m){
+    return k38_compact?K38_BYTES(4):(size_t)m->e_slot+8192;
+}
+static double k38_stream_bytes(const Model *m){
+    /* Exact bank average, used only for the throughput estimate.
+     * Scheduling a specific read always uses its indexed length. */
+    return k38_compact?1385637765120.0/K38_COUNT:(double)m->e_slot;
+}
+static size_t k38_length(const Model *m,const Slot *s){
+    return s->scale_bits?(size_t)K38_BYTES(s->scale_bits):(size_t)m->e_slot;
+}
 static char k34_paths[4][2100];
 static int k34_full_setup(Model *m,const char *snap,int segment){
     const char *root=getenv("K3_TILE_FULL");
@@ -290,8 +302,11 @@ static int k34_full_setup(Model *m,const char *snap,int segment){
        (getenv("K3_TILE_EXTRA")&&*getenv("K3_TILE_EXTRA"))||
        (getenv("K3_TILE_TEST_DIR")&&*getenv("K3_TILE_TEST_DIR"))) goto bad;
     const int drives=getenv("K36_EFC") && !strcmp(getenv("K36_EFC"),"1") ? 3 : 4;
+    k38_compact=!strcmp(root,K38_ROOT);
+    if(!k38_compact&&strcmp(root,K38_PARENT)) goto bad;
     for(int k=0;k<drives;k++){
-        snprintf(k34_paths[k],sizeof k34_paths[k],"%s/r35-full-tile16/hot.bin",k?dirs[k-1]:snap);
+        snprintf(k34_paths[k],sizeof k34_paths[k],"%s/%s/hot.bin",k?dirs[k-1]:snap,
+                 k38_compact?K38_FOLDER:"r35-full-tile16");
         if(stat(k34_paths[k],vol+k)) goto bad;
         for(int j=0;j<k;j++) if(vol[k].st_dev==vol[j].st_dev) goto bad;
     }

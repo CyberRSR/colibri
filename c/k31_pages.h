@@ -56,6 +56,7 @@ static double k31_pages_init(size_t bytes){
 static int k31_large_slot(Slot *s){
 #ifdef _WIN32
     if(!k31_lp.limit||s->pin_ok!=1||atomic_load(&k31_lp.error)) return 0;
+    if(k38_compact&&s->scale_bits!=2) return 0;
     size_t n=atomic_load(&k31_lp.live);
     do{
         if(n>=k31_lp.limit) return 0;
@@ -70,7 +71,9 @@ static int k31_large_slot(Slot *s){
     if(!s->base){
         atomic_fetch_sub(&k31_lp.live,1);
         if(!atomic_exchange(&k31_lp.error,(int)(err?err:ERROR_NOT_ENOUGH_MEMORY)))
-            fprintf(stderr,"[K31-PAGES] ordinary allocation fallback, error %lu\n",(unsigned long)err);
+            fprintf(stderr,"[K31-PAGES] ordinary allocation fallback, error %lu live=%llu free_mib=%llu\n",
+                    (unsigned long)err,(unsigned long long)atomic_load(&k31_lp.live),
+                    (unsigned long long)(mem.ullAvailPhys>>20));
         return 0;
     }
     s->large=1;

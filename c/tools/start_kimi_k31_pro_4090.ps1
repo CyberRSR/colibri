@@ -116,13 +116,19 @@ param(
     # 8 — предвыборка, 16 — отдельные ядра S=1/2, 32 — объединённая обработка промпта.
     [ValidateRange(0,63)][int]$TileFast = 37,
     [ValidateSet(3,4)][int]$TileDrives = 3,
+    # r38. Кэш поправок VNNI, контрольные 95 слотов и отключение EcoQoS у процесса.
+    # Кэш компактных экспертов в памяти Windows. Не направлять чтения SSD в cudaHostAlloc.
+    [ValidateSet(0,1)][int]$ScaleBias = 1,
+    [ValidateSet(0,1)][int]$ScaleFixedCache = 0,
+    [ValidateSet(0,1)][int]$NoEco = 0,
 
     # DSpark. При DraftAdapt = $null используется K3_DRAFT_ADAPT, если задана.
-    [ValidateRange(0,2)][int]$DraftCurve = 1,
+    # 1 — контроль r37, 3 — новая кривая, 4 — поправка на контекст и промахи, 5 — онлайн-калибровка.
+    [ValidateRange(0,5)][int]$DraftCurve = 5,
     [ValidateRange(0,1)][Nullable[int]]$DraftAdapt = $null,
     [ValidateRange(0,1)][int]$DraftCost = 1,
     [ValidateRange(0,1)][int]$DraftHead = 0,
-    [ValidateRange(0,1)][int]$DraftLookup = 0,
+    [ValidateRange(0,2)][int]$DraftLookup = 0,
     [ValidateRange(0,1)][int]$DraftStats = 1,
     [ValidateRange(0,1)][int]$DraftRestore = 1,
 
@@ -134,7 +140,7 @@ param(
     # Пути и веса tile16. D хранит 188 исходных файлов. При TileDrives = 3 эксперты читаются с E/F/C.
     [string]$CheckpointDir = 'D:\AI\Models\Kimi-K3.1-Pro',
     # Начальные веса чтения с трёх SSD в порядке E/F/C.
-    [string]$TileSplits = '1.1;1.1;0.8',
+    [string]$TileSplits = '1.1;1.1;1.0',
     # Дополнительная VRAM для весов в МиБ. Движок проверяет доступную память видеокарты.
     [ValidateRange(0,384)][int]$VramExtraMB = 384,
 
@@ -148,6 +154,7 @@ $minFreeRam = 170GB
 $fallbackRamGB = 174
 $fallbackMxKernel = 'D'
 $legacyTileFast = 5
+$legacyDraftCurve = 1
 $legacyReadAheadGB = 20
 $fixedDraftP = 0.90
 $diskMarginGB = 64
@@ -221,6 +228,7 @@ $bypassEngine = $engineText.Contains('K3_TILE_BYPASS')
 $r37Engine = $engineText.Contains('K3_TILE_FAST') -and $engineText.Contains('[K37-TILE]')
 $pairEngine = $engineText.Contains('[K37-PAIR]') -and $engineText.Contains('K3_VRAM_EXTRA_MB')
 $threeEngine = $engineText.Contains('K36_EFC')
+$scaleEngine = $engineText.Contains('[K38-BANK]') -and $engineText.Contains('K3_SCALE_BIAS')
 $fullEngine = $engineText.Contains('K3_TILE_FULL')
 Remove-Variable engineText
 
@@ -233,6 +241,7 @@ $hasDraft = $dllText.Contains('k3cu_draft_begin')
 $indexerOnGpu = !$CpuExperts -and $dllText.Contains('k3cu_dsa_mask')
 $chainDll = !$CpuExperts -and $dllText.Contains('k3cu_chain_ready') -and $dllText.Contains('k3cu_chain_mla') -and
     $dllText.Contains('k3cu_chain_pick') -and $dllText.Contains('k3cu_chain_kda') -and $dllText.Contains('k3cu_chain_route')
+$scaleCuda = $dllText.Contains('k3cu_moe_scale24')
 $fullCuda = $dllText.Contains('k3cu_moe_tile16')
 Remove-Variable dllText
 if (!$Cpu -and !$CpuExperts -and !$indexerOnGpu -and !$AllowCpuIndexer) {
@@ -247,7 +256,10 @@ foreach ($file in @('config.json', 'tokenizer.json')) {
 }
 $fullDir = Join-Path $ModelDir 'r35-full-tile16'
 $fullIndex = '69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7'
-$converted = (Test-Path -LiteralPath $fullDir -PathType Container) -and
+$scaleIndex = 'e968e1b889b18ad6ecd3d584cf8fd3d07be24d5f4e3f538a5fa619532d25d9b8'
+$scaleDir = Join-Path $ModelDir 'r38-scale24'
+$converted = ((Test-Path -LiteralPath $fullDir -PathType Container) -or
+              (Test-Path -LiteralPath $scaleDir -PathType Container)) -and
     !(Test-Path -LiteralPath (Join-Path $ModelDir 'model-00002-of-000096.safetensors'))
 $bank = if ($converted -and !$TileFull -and !$explicit.ContainsKey('TileFull')) { $fullIndex } else { $TileFull }
 if ($converted -and !$bank) { throw 'Use the full bank or point ModelDir at a native checkpoint' }
@@ -354,8 +366,30 @@ $splits = if ($efc -and !$explicit.ContainsKey('MirrorSplits')) { $TileSplits } 
 $uniform = if ($bank -and $IoPerDrive) { (@([string]$IoPerDrive) * $drives) -join ';' }
 $readers = if ($IoReaders -or $explicit.ContainsKey('IoReaders')) { $IoReaders } else { $uniform }
 $depth = if ($IoDepth -or $explicit.ContainsKey('IoDepth')) { $IoDepth } elseif ($readers -eq $uniform) { $uniform }
+$compact = $false
 if ($bank) {
-    if ($bank -ne $fullIndex) { throw 'Unsupported full bank for this Kimi K3.1 Pro build' }
+    $tileDirs = (@($ModelDir) + @($shardDirs))[0..($drives-1)]
+    # Выбрать общий формат до открытия файлов. Явное указание банка исключает откат.
+    if (!$TileFull -and $scaleEngine -and $scaleCuda -and (Test-Path -LiteralPath $scaleDir -PathType Container)) {
+        $complete = $true
+        foreach ($dir in $tileDirs) {
+            $candidateDir = Join-Path $dir 'r38-scale24'
+            $candidateIdx = Join-Path $candidateDir 'hot.idx'
+            $candidateBin = Join-Path $candidateDir 'hot.bin'
+            if (!(Test-Path -LiteralPath $candidateIdx -PathType Leaf) -or
+                !(Test-Path -LiteralPath $candidateBin -PathType Leaf) -or
+                (Get-Item -LiteralPath $candidateBin).Length -ne 1385637765120 -or
+                (Get-TileIndexHash $candidateIdx) -ne $scaleIndex) {
+                $complete = $false
+                break
+            }
+        }
+        if ($complete) { $bank = $scaleIndex }
+        else { Write-Warning 'Incomplete or unknown r38 bank. Checking all legacy copies.' }
+    }
+    $compact = $bank -eq $scaleIndex
+    if ($compact -and (!$scaleEngine -or !$scaleCuda)) { throw 'Compact scales require the r38 host and CUDA DLL' }
+    if (!$compact -and $bank -ne $fullIndex) { throw 'Unsupported full bank for this Kimi K3.1 Pro build' }
     if ($efc -and !$threeEngine) { throw 'Use the r36 engine or pass -TileDrives 4' }
     if ($efc -and !$explicit.ContainsKey('MirrorSplits')) {
         $shares = $splits -split '[;,]'
@@ -378,13 +412,15 @@ if ($bank) {
         $Cpu -or $CpuExperts -or !$indexerOnGpu -or !$fullCuda) {
         throw 'TileFull requires the complete Windows GPU package, no partial banks, four drives and ReadAheadGB 0'
     }
-    $tileDirs = (@($ModelDir) + @($shardDirs))[0..($drives-1)]
+    $folderName = if ($compact) { 'r38-scale24' } else { 'r35-full-tile16' }
+    $indexBytes = if ($compact) { 3297360 } else { 1978416 }
+    $bankBytes = if ($compact) { 1385637765120 } else { 1446456066048 }
     foreach ($dir in $tileDirs) {
-        $base = Join-Path $dir 'r35-full-tile16'
+        $base = Join-Path $dir $folderName
         $idx = Get-Item -LiteralPath (Join-Path $base 'hot.idx')
         $data = Get-Item -LiteralPath (Join-Path $base 'hot.bin')
         $hash = Get-TileIndexHash $idx.FullName
-        if ($idx.Length -ne 1978416 -or $data.Length -ne 1446456066048 -or $hash -ne $bank) {
+        if ($idx.Length -ne $indexBytes -or $data.Length -ne $bankBytes -or $hash -ne $bank) {
             throw "Incomplete or different full tile bank in $dir"
         }
     }
@@ -399,13 +435,18 @@ Select-ProfileSettings TileStats ([bool]$bank)
 Select-ProfileSettings EarlyPages ($bank -and $useLp16)
 Select-ProfileSettings TileBypass ($bank -and $bypassEngine)
 Select-ProfileSettings TileFast ($full37 -and $pairEngine) $(if ($full37) { $legacyTileFast } else { 0 })
-Select-ProfileSettings DraftCurve ($bank -and $draftDir -and $run.DraftCost)
+Select-ProfileSettings ScaleBias,ScaleFixedCache $compact
+$useCurve = $bank -and $draftDir -and $run.DraftCost
+Select-ProfileSettings DraftCurve ($compact -and $useCurve) $(if ($useCurve) { $legacyDraftCurve } else { 0 })
 Select-ProfileSettings TileKernel ($bank -or $explicit.ContainsKey('TileMask'))
 $useMask = $explicit.ContainsKey('TileMask') -or ($bank -and !$explicit.ContainsKey('TileKernel') -and $run.TileKernel -eq 3)
 if ($useMask -and !$maskEngine) { throw 'TileMask requires the r36 Kimi executable' }
 if ($useMask -and $run.TileKernel -ne 3) { throw 'TileMask requires TileKernel 3' }
 if (!$useMask -and $run.TileKernel -eq 3) { throw 'TileKernel 3 requires TileMask' }
 if ($run.TileFast -ge 16 -and !$pairEngine) { throw 'Use the r37 full-bank S=1/2 build' }
+if ($compact -and ($run.TileFast -band 16)) { throw 'TileFast bit 16 requires the original r35 tile16 bank' }
+if (($run.ScaleBias -or $run.ScaleFixedCache) -and !$compact) { throw 'ScaleBias and ScaleFixedCache require compact r38 weights' }
+if (($NoEco -or $run.DraftCurve -gt 2 -or $DraftLookup -eq 2) -and !$scaleEngine) { throw 'Use the r38 engine' }
 if ($run.TileFast -and !$full37) { throw 'TileFast requires r37 and TileFull' }
 if ($run.TileBypass -and (!$bank -or !$bypassEngine)) { throw 'TileBypass requires r36 and TileFull' }
 if (($TileRoot -or $run.EarlyPages -or $run.MxKernel -in 'J','K') -and !$tileEngine) {
@@ -505,6 +546,10 @@ $engineOptions += @{
     K3_CHAIN_MB = [string]$ChainMB
     K3_TILE_ROOT = $TileRoot.ToLowerInvariant()
     K3_TILE_FULL = $bank.ToLowerInvariant()
+    K3_GPU_PIN_GB = $(if ($compact) { '0' } else { $env:K3_GPU_PIN_GB })
+    K3_SCALE_BIAS = $(if ($compact) { [string]$run.ScaleBias })
+    K3_SCALE_FIXED_CACHE = $(if ($compact) { [string]$run.ScaleFixedCache })
+    K3_NO_ECO = $(if ($NoEco) { '1' })
     K3_TILE_MASK = $(if ($useMask) { [string]$TileMask })
     K3_TILE_FAST = $(if ($full37) { [string]$run.TileFast })
     K3_TILE_BYPASS = $(if ($run.TileBypass) { [string]$run.TileBypass })
@@ -556,12 +601,13 @@ if ($null -eq $env:COLI_CLIENT_BLOB_DIRS) {
 foreach ($key in @('K3_LAYERS', 'K3_TRACE', 'K3_LOGITS', 'K3_X0', 'K3_MMAP', 'K3_IO_THREADS', 'K3_LOAD_THREADS',
                    'K3_IO_DELAY_US', 'K3_VK', 'COLI_GPU_FAIL_AFTER', 'K3_VAL_LOGITS', 'K3_VALIDATE_LAYER',
                    'COLI_K3_CKPT_DIR', 'K3_SNAP_TEST', 'K3_DRAFT_DUMP', 'K3_DRAFT_ORACLE', 'K3_DRAFT_MINCTX',
-                   'K3_MIRROR_ANY', 'K3_TILE_TEST_DIR')) {
+                   'K3_MIRROR_ANY', 'K3_DRAFT_PROBE_ROWS', 'K3_ACCEPTED_ROUTES', 'K3_TILE_TEST_DIR')) {
     Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
 }
 
 if ($run.VramExtraMB) { Write-Host "Additional VRAM requested for dense weights $($run.VramExtraMB) MiB" }
-if ($full37) { Write-Host "r37 tile16 fast mode $($run.TileFast)" }
+if ($compact) { Write-Host "r38 compact tile16, bias cache $($run.ScaleBias), fixed capacity $($run.ScaleFixedCache), host cache, no CUDA pinning" }
+if ($full37) { Write-Host "tile16 fast mode $($run.TileFast)" }
 if ($useMask) { Write-Host "Tile16 row mask $TileMask" }
 if ($bank) { Write-Host "Tile kernel $($run.TileKernel), draft curve $($run.DraftCurve), Windows BypassIO request $($run.TileBypass)" }
 if ($bank) {

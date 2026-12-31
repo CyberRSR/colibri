@@ -60,15 +60,16 @@ static inline unsigned k37_heat(unsigned score,unsigned age){
 
 /* Policy 1 grants up to three extra blocks of residence. An unused
  * prefetch never inherits a bonus under either policy. */
-static Slot *k31_heat_victim(Model *m,int li){
+static Slot *k31_heat_fit(Model *m,int li,int wide){
     K31Cache *a=m->cache_ctl;
     K31CacheLayer *p=&a->layer[li];
     LCache *lc=&m->ecache[li];
-    Slot *v=NULL;
+    Slot *v=NULL,*fallback=NULL;
     int best=INT_MIN;
     for(int i=0;i<lc->n;i++){
         Slot *s=&lc->s[i];
         if(s->busy||s->pinned||s->pref||!slot_ready(s)) continue;
+        if(wide&&s->large){ fallback=s; continue; }
         if(!s->used||s->eid<0) return s;
         const int e=s->eid;
         unsigned age=s->used==m->clock?0:a->step-p->last[e];
@@ -80,8 +81,9 @@ static Slot *k31_heat_victim(Model *m,int li){
         }else cold=(int)(age>32?32:age)-(age<=6?p->heat[e]:0);
         if(!v||cold>best||(cold==best&&s->used<v->used)){ v=s; best=cold; }
     }
-    return v;
+    return v?v:fallback;
 }
+static Slot *k31_heat_victim(Model *m,int li){ return k31_heat_fit(m,li,0); }
 
 static int k31_mobile(Slot *s){
     return !s->pinned&&!s->pref&&!s->busy&&!s->ra&&slot_ready(s);
@@ -160,7 +162,7 @@ static void k31_rebalance(Model *m){
         /* Bound the effect of a descheduled reader. One unit of weight
          * corresponds to streaming one expert at 75 GB/s. */
         if(a->balance==2)
-            v*=1+fmin(3.,p->stall*75e9/(m->e_slot*(double)(p->reads+1)));
+            v*=1+fmin(3.,p->stall*75e9/(k38_stream_bytes(m)*(double)(p->reads+1)));
         p->value=a->passes==1?v:0.65*p->value+0.35*v;
         p->near_hits=p->samples=p->reads=p->delta=0; p->stall=0;
     }
@@ -197,7 +199,7 @@ static void k31_cache_begin(Model *m,const char *path){
     if(path&&*path){
         a->trace=fopen(path,"wb");
         if(!a->trace){ perror("K3_CACHE_TRACE"); exit(1); }
-        fprintf(a->trace,"K31U1 %d %d %lld %d",m->c.n_experts,m->c.topk,(long long)m->e_slot+8192,a->initial);
+        fprintf(a->trace,"K31U1 %d %d %lld %d",m->c.n_experts,m->c.topk,(long long)k38_capacity(m),a->initial);
         for(int i=0;i<m->c.n_layers;i++) if(m->L[i].sparse) fprintf(a->trace," %d",i);
         fputc('\n',a->trace);
     }

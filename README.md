@@ -15,12 +15,40 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r37 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r37)**
+**[Download r38 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r38)**
+· [r37 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r37)
 · [r36.1 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r36.1)
-· [Timed runs and hashes](docs/experiments/kimi-k31-coding-r37/long.csv)
+· [Timed runs and hashes](docs/experiments/kimi-k31-coding-r38/long.csv)
 · [Setup and tuning](docs/kimi_k31_4090.md)
 
 ### Latest Kimi K3.1 speed results
+
+**r38 reached 1.80590 tok/s across complete C++ and Python answers** on
+a Ryzen 9 7950X3D, 192 GiB DDR5 and one RTX 4090. Compared with a fresh
+r37 control, decode throughput rose **5.86%**. SSD reads during generation
+fell from 10.220 to 9.611 GB per token. Prefill plus decode took 212.7
+seconds less over four answers.
+
+| Task | Tokens across two runs | r37 tok/s | r38 tok/s | Change |
+|---|---:|---:|---:|---:|
+| C++20 order book | 3,180 | 1.67640 | 1.78362 | +6.40% |
+| Python page ranges | 1,672 | 1.76503 | 1.84986 | +4.81% |
+| **Combined** | **4,852** | **1.70592** | **1.80590** | **+5.86%** |
+
+Both versions used BypassIO on E/F/C and the same initial drive weights.
+The [full report](docs/experiments/kimi-k31-coding-r38/README.md) includes
+the individual runs, limitations and a Windows stop during
+an earlier experiment. The release keeps compact cache slots outside CUDA
+pinned memory. All 6,428 [FP32 rows](docs/experiments/kimi-k31-coding-r38/quality.csv)
+matched r37 byte for byte. A separate C++ test matched all 458 rows.
+
+The optional `r38-scale24` bank saves **60.82 GB per SSD** by packing the
+scale bytes losslessly. Keep the 188 checkpoint files and original bank on D.
+Follow the [conversion and launch guide](docs/kimi_k31_4090.md#r38-compact-tile16).
+The launcher also supports existing r35 full banks. The numbers above
+apply to the compact bank with `-ScaleBias 1 -DraftCurve 5`.
+
+### Previous Kimi K3.1 results
 
 **r37 reached 1.70135 tok/s on complete C++ and Python answers** on a
 Ryzen 9 7950X3D, 192 GiB DDR5 and one RTX 4090. With Windows BypassIO
@@ -40,13 +68,11 @@ This small difference needs repeats. All six timed answers matched the
 reference bytes and expert routes. The separate [FP32 checks](docs/experiments/kimi-k31-coding-r37/long-quality.csv)
 matched all 6,428 rows across C++, Python and a longer C++ prompt.
 
-Use `START-KIMI-K31-PRO.cmd` for the default profile or
+In r37 use `START-KIMI-K31-PRO.cmd` for the default profile or
 `START-KIMI-K31-PRO-NO-BYPASS.cmd` to try the fastest combined run.
 Keep the full banks on E/F/C and the original checkpoint on D.
 See the [r37 report and tests](docs/experiments/kimi-k31-coding-r37/README.md)
 for the CPU kernels, cache policy and additional GPU memory.
-
-### Previous Kimi K3.1 results
 
 **r36.1 enables Windows BypassIO by default for full tile16 banks.**
 In [two paired C++ runs](docs/experiments/kimi-k31-coding-r36/bypass.csv)

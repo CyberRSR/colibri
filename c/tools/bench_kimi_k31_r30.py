@@ -224,7 +224,10 @@ def disk_stats(log, cfg, result, drives):
         raise ValueError("Split reads inactive")
     elif rows > 0 and not int(pre["whole"]):
         raise ValueError("No large-step whole reads")
-    if int(dec["hybrid"]) and not (int(dec["chosen"]) and int(dec["whole"])):
+    # Fixed-depth calibration can issue fewer than 32 requests at every
+    # layer. Only exempt probes with zero eligible hybrid decisions.
+    probe_only = cfg.get("K3_DRAFT_PROBE_ROWS") and not int(dec["eligible"])
+    if int(dec["hybrid"]) and not probe_only and not (int(dec["chosen"]) and int(dec["whole"])):
         reason = "No hybrid whole read completed during decode"
     if int(cfg["K3_READ_MIB"]) and not sum(int(x["capped"]) for x in files):
         reason = "No request reached the ReadFile cap"

@@ -1559,16 +1559,19 @@ extern "C" int k3cu_exact_eval(int kind, uint32_t first, uint32_t count, uint32_
 // One staging record, serialized by the existing copy stream. No extra
 // host traffic or arithmetic conversion. Each thread restores one group.
 static uint8_t *tile16_input;
+template<int bits>
 __global__ static void unpack_tile16(const uint8_t *src, uint8_t *dst) {
     constexpr int LT=3584, MI=3072, groups=LT*MI/32;
     const int tile=blockIdx.x, down=tile>=2*MI/16;
     const int mat=down?1:2*(tile&1), row=down?tile*16-2*MI:tile/2*16;
     const int ng=(down?MI:LT)/32;
-    const uint8_t *t=src+(down?2*groups+row*ng:tile*16*ng)*17;
+    const uint8_t *t=src+(down?2*groups+row*ng:tile*16*ng)*(128+bits)/8;
     uint8_t *base=dst+mat*groups*17;
     for(int i=threadIdx.x;i<ng*16;i+=blockDim.x){
         const int group=i/16, j=i%16, at=(row+j)*ng+group;
-        base[groups*16+at]=t[ng*256+i];
+        constexpr int per=8/bits, scale_base=bits==2?119:bits==4?109:0;
+        const int packed=t[ng*256+i/per];
+        base[groups*16+at]=scale_base+((packed>>((i%per)*bits))&((1<<bits)-1));
         uint32_t lo=0, hi=0;
         #pragma unroll
         for(int k=0;k<4;k++){
@@ -1628,7 +1631,7 @@ extern "C" int k3cu_moe_begin(const int8_t *zq, const float *zs, int n, int LT, 
     return 1;
 }
 
-static int submit_expert(const uint8_t *bytes, const int *rows, int r, int pair0, int tag, bool tile) {
+static int submit_expert(const uint8_t *bytes, const int *rows, int r, int pair0, int tag, int tile) {
     if (ready && !on_device()) return 0;
     if (!m_on || failed || !bytes || !rows || r < 1 || pair0 < 0 || pair0 + r > m_npairs) return 0;
     if(tile){
@@ -1648,9 +1651,13 @@ static int submit_expert(const uint8_t *bytes, const int *rows, int r, int pair0
     }
     for (int i = 0; i < r; i++) if (rows[i] < 0 || rows[i] >= m_n) return 0;
     double t0 = now_s();
-    if (!checked(cudaMemcpyAsync(tile?tile16_input:s->w, bytes, m_ebytes, cudaMemcpyHostToDevice, s_copy), "expert bytes")) return 0;
+    const size_t h2d=tile ? (m_ebytes/136)*(128+tile) : m_ebytes;
+    if (!checked(cudaMemcpyAsync(tile?tile16_input:s->w, bytes, h2d, cudaMemcpyHostToDevice, s_copy), "expert bytes")) return 0;
     if(tile){
-        unpack_tile16<<<(2*3072+3584)/16,256,0,s_copy>>>(tile16_input,s->w);
+        constexpr int tiles=(2*3072+3584)/16;
+        if(tile==2) unpack_tile16<2><<<tiles,256,0,s_copy>>>(tile16_input,s->w);
+        else if(tile==4) unpack_tile16<4><<<tiles,256,0,s_copy>>>(tile16_input,s->w);
+        else unpack_tile16<8><<<tiles,256,0,s_copy>>>(tile16_input,s->w);
         if(!checked(cudaGetLastError(),"unpack tile16")) return 0;
     }
     if (!checked(cudaEventRecord(e_copied, s_copy), "expert bytes") ||
@@ -1686,10 +1693,14 @@ static int submit_expert(const uint8_t *bytes, const int *rows, int r, int pair0
 }
 
 extern "C" int k3cu_moe_expert(const uint8_t *bytes, const int *rows, int r, int pair0, int tag) {
-    return submit_expert(bytes,rows,r,pair0,tag,false);
+    return submit_expert(bytes,rows,r,pair0,tag,0);
 }
 extern "C" int k3cu_moe_tile16(const uint8_t *bytes, const int *rows, int r, int pair0, int tag) {
-    return submit_expert(bytes,rows,r,pair0,tag,true);
+    return submit_expert(bytes,rows,r,pair0,tag,8);
+}
+extern "C" int k3cu_moe_scale24(const uint8_t *bytes, const int *rows, int r, int pair0, int tag, int bits) {
+    if(bits!=2 && bits!=4) return 0;
+    return submit_expert(bytes,rows,r,pair0,tag,bits);
 }
 extern "C" int k3cu_moe_poll(int *tags, int cap) {
     if (ready && !on_device()) return -1;

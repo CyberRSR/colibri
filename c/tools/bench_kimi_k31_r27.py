@@ -38,6 +38,9 @@ def task_limits(version):
 
 
 def prompt_bytes(task):
+    if task in ("cpp38","probe38"):
+        from bench_kimi_k31_r38 import PROMPTS
+        return PROMPTS[task]
     if task == "context":
         from bench_kimi_k31_r31 import context_prompt
         return context_prompt()
@@ -207,6 +210,8 @@ def jobs(args):
 
 
 def reference(task, limit):
+    if task in ("cpp38","probe38"):
+        return None
     if task == "cpp":
         return cpp_reference(limit)
     if limit == 32:
@@ -257,7 +262,7 @@ def preflight(args):
         raise ValueError(f"Provide {ways} different model folders")
     if getattr(args, "full_tiles", False):
         from k34_full import check_dirs
-        check_dirs(dirs,drives=getattr(args,"tile_drives",4))
+        check_dirs(dirs,drives=getattr(args,"tile_drives",4),compact=getattr(args,"compact",False))
         return {p.name: digest(p) for p in binaries}
     shards = {p.name: p.stat().st_size for p in args.model.glob("*.safetensors")}
     if len(shards) != 188:
@@ -482,6 +487,10 @@ def validate(row, task, limit, earlier):
         for key in ("output_sha256", "logits_sha256"):
             if row[key] and row[key] != ref[key]:
                 raise QualityError(f"{task} {key} mismatch, got {row[key]}, expected {ref[key]}")
+
+
+class PlacementChanged(ValueError):
+    """The driver selected a different VRAM layout before prefill."""
 
 
 class QualityError(ValueError):
@@ -852,6 +861,10 @@ def execute(args, folder, job, cfg, tell):
                 for line in proc.stderr:
                     err.write(line)
                     err.flush()
+                    if getattr(args,"require_shared",None) and line.startswith(b"[K32-PLAN]"):
+                        selected=re.search(rb"\btriples=(\d+)\b",line)
+                        if selected and int(selected[1])!=args.require_shared:
+                            raise PlacementChanged(f"{tag}: expected {args.require_shared} shared layers, got {int(selected[1])}")
                     if getattr(args,"version",None) in ("r34","r35") and b"[K31-PAGES] ordinary allocation fallback" in line:
                         raise args.suite.PagesUnavailable(line.decode().strip())
                     if b"[tok " in line or b"prefill done" in line or b"init done" in line:

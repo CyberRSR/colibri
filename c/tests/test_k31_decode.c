@@ -19,7 +19,11 @@ static int check_draft_cost(void){
     if(k31_best(&a,0,p,1,.01,&rate)!=1) return 4;
     a.back=5;
     if(k31_best(&a,0,p,1,.01,&rate)!=0) return 5;
-    for(int curve=1;curve<=2;curve++){
+    int suffix[36],copy[7]={0};
+    for(int i=0;i<36;i++) suffix[i]=i%12;
+    if(k38_suffix(suffix,31,7,7,copy)!=7||copy[0]!=8||copy[6]!=2||
+       k38_suffix(suffix,31,7,2,copy)!=2||k38_suffix(suffix,31,77,2,copy)) return 17;
+    for(int curve=1;curve<=3;curve++){
         a.curve=curve;
         double first;
         int n=k31_best(&a,0,p,7,.01,&first);
@@ -349,6 +353,7 @@ static int stream_read(void){
 #endif
 
 #include "k34_sample.h"
+#include "k38_pack.h"
 #include "k35_replay.h"
 #ifdef K37_SITU8
 /* Shared, permuted source rows. Poison every gathered copy that must be skipped. */
@@ -442,14 +447,37 @@ static int k37_check(int full){
 }
 #endif
 int main(int argc,char **argv){
+#if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
+    if(argc==4&&!strcmp(argv[1],"pack38")) return k38_convert(argv[2],argv[3],0);
+    if(argc==4&&!strcmp(argv[1],"pack38x4")) return k38_convert(argv[2],argv[3],1);
+#endif
 #if defined(K31_ZEN4_KERNELS) && defined(__x86_64__)
     if(argc==3&&!strcmp(argv[1],"replay36")) return k35_replay(argv[2],NULL,0);
 #ifdef K37_SITU8
+    if(argc==3&&!strcmp(argv[1],"replay38")) return k35_replay(argv[2],NULL,2);
     if(argc==3&&!strcmp(argv[1],"replay37")) return k35_replay(argv[2],NULL,1);
     if(argc==2&&!strcmp(argv[1],"situ37")) return k37_check(1);
     if(argc==1&&(k37_check(0)||k37_pair_check())) return 1;
 #endif
     if(k36_dispatch_check()) return 1;
+    if(argc==1){
+        uint8_t *t=malloc(K38_BYTES(8)),*packed=malloc(K38_BYTES(4)),*back=malloc(K38_BYTES(8));
+        if(!t||!packed||!back) return 1;
+        for(int i=0;i<K38_BYTES(8);i++) t[i]=(uint8_t)(119+(i&3));
+        for(int bits=2;bits<=4;bits+=2){
+            if(k38_encode(packed,t,bits==4)!=bits) return 1;
+            k38_restore(back,packed,bits);
+            if(memcmp(back,t,K38_BYTES(8))) return 1;
+        }
+        t[K38_BYTES(8)-1]=124;
+        if(k38_encode(packed,t,0)!=4) return 1;
+        t[K38_BYTES(8)-1]=125;
+        if(k38_encode(packed,t,0)!=0) return 1;
+        t[K38_BYTES(8)-1]=108;
+        if(k38_encode(packed,t,1)!=0) return 1;
+        free(t); free(packed); free(back);
+        puts("K38 scale boundaries and round trips passed");
+    }
     if(argc==4&&!strcmp(argv[1],"layout")) return k34_sample(argv[2],atoi(argv[3]));
     if(argc==4&&!strcmp(argv[1],"replay35")) return k35_replay(argv[2],argv[3],0);
     if(argc==2&&!strcmp(argv[1],"pack16")) return k34_pack(NULL);

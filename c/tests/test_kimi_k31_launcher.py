@@ -34,6 +34,14 @@ class LauncherTests(unittest.TestCase):
                 script=script.replace("69883fed0bc7d68b455afae5b70085338c0f85c313086ca91de5167d2319fcf7",
                                       hashlib.sha256(b"idx").hexdigest())
                 script=script.replace("1978416","3").replace("1446456066048","4")
+                if "TEST_K38" in overrides:
+                    with (root/"kimi_k3.exe").open("ab") as out:
+                        out.write(b" [K38-BANK] K3_SCALE_BIAS")
+                    with (root/"coli_cuda_k3.dll").open("ab") as out:
+                        out.write(b" k3cu_moe_scale24")
+                    script=script.replace("e968e1b889b18ad6ecd3d584cf8fd3d07be24d5f4e3f538a5fa619532d25d9b8",
+                                          hashlib.sha256(b"scale").hexdigest())
+                    script=script.replace("3297360","5").replace("1385637765120","6")
                 if edits:
                     header, body = script.split("\n)\n", 1)
                     for old, new in edits.items():
@@ -56,6 +64,12 @@ class LauncherTests(unittest.TestCase):
                     folder.mkdir()
                     (folder/"hot.idx").write_bytes(b"idx")
                     (folder/"hot.bin").write_bytes(b"bank")
+                    if "TEST_K38" in overrides:
+                        new=root/d/"r38-scale24"
+                        new.mkdir()
+                        bad=overrides["TEST_K38"]==d
+                        (new/"hot.idx").write_bytes(b"wrong" if bad else b"scale")
+                        (new/"hot.bin").write_bytes(b"packed")
             if "TEST_K34" in overrides:
                 for d in ["model",*shards]:
                     folder=root/d/"r34-tile16"
@@ -202,20 +216,45 @@ function python {
                                TEST_K37="1",K3_TILE_FAST="12",K3_TILE_BYPASS="1",K3_CACHE_POLICY="1",K3_VRAM_EXTRA_MB="111")
         dirs="shard0;shard1;origin"
         vram="384" if self.launch(cpu=True)[2]=="1" else ""
-        self.assertEqual(launch(""),[dirs,"1.1;1.1;0.8","37","2","1","1","2","239","0",vram])
+        self.assertEqual(launch(""),[dirs,"1.1;1.1;1.0","37","2","1","1","2","239","0",vram])
         self.assertEqual(launch("-TileFast 0 -CachePolicy 0 -TileBypass 0 -VramExtraMB 0 -MirrorSplits '1;2;3'"),
                          [dirs,"1;2;3","0","0","","1","2","239","0",""])
         self.assertEqual(launch("-TileDrives 4 -TileFast 15 -PrefetchTop 3"),
                          [dirs,"1.2;1.2;1.1;0.5","15","2","1","","3","239","0",vram])
 
         self.assertEqual(launch("-TileFast 53 -VramPack 1 -VramAuto 1 -VramExtraMB 384"),
-                         [dirs,"1.1;1.1;0.8","53","2","1","1","2","239","0","384"])
+                         [dirs,"1.1;1.1;1.0","53","2","1","1","2","239","0","384"])
+
+    def test_r38_auto_and_fallback(self):
+        import hashlib
+        def preview(bad,flags=""):
+            return self.launch("-CheckpointDir origin -ShowSettings "+flags,mirrors=2,
+                               TEST_PREVIEW="1",TEST_K37="1",TEST_K38=bad,TEST_FREE_GIB="180")
+        old=hashlib.sha256(b"idx").hexdigest()
+        new=hashlib.sha256(b"scale").hexdigest()
+        opts=preview("none","-ScaleBias 1 -ScaleFixedCache 1 -NoEco 1 -DraftCurve 5 -DraftLookup 2")
+        for flag in ["K3_TILE_FULL="+new,"K3_SCALE_BIAS=1","K3_SCALE_FIXED_CACHE=1",
+                     "K3_NO_ECO=1","K3_DRAFT_CURVE=5","K3_DRAFT_LOOKUP=2"]:
+            self.assertIn(flag,opts)
+        default=preview("none")
+        self.assertIn("K3_DRAFT_CURVE=5",default)
+        self.assertIn("K3_GPU_PIN_GB=0",default)
+        self.assertIn("K3_SCALE_BIAS=1",default)
+        self.assertIn("K3_SCALE_BIAS=0",preview("none","-ScaleBias 0"))
+        self.assertIn("K3_SCALE_FIXED_CACHE=0",default)
+        self.assertIn("K3_DRAFT_CURVE=0",preview("none","-NoDraft"))
+        fallback=preview("shard1")
+        self.assertIn("K3_DRAFT_CURVE=1",fallback)
+        self.assertIn("K3_TILE_FULL="+old,fallback)
+        self.assertFalse(any(s.startswith("K3_SCALE_") for s in fallback))
+        self.assertIn("K3_TILE_FULL="+old,preview("none","-TileFull "+old))
+        self.assertIn("K3_TILE_FULL="+new,preview("none","-TileDrives 4"))
 
     def test_r37_editable_profile(self):
         edits = {"$RamGB = 180,": "$RamGB = 160,", "$TileKernel = 3,": "$TileKernel = 1,",
                  "$TileFast = 37,": "$TileFast = 5,", "$TileBypass = 1,": "$TileBypass = 0,",
                  "$CachePolicy = 2,": "$CachePolicy = 0,", "$IoPerDrive = 4,": "$IoPerDrive = 3,",
-                 "$TileSplits = '1.1;1.1;0.8',": "$TileSplits = '2;2;1',"}
+                 "$TileSplits = '1.1;1.1;1.0',": "$TileSplits = '2;2;1',"}
         def run(flags):
             return self.launch("-CheckpointDir origin " + flags, mirrors=2, edits=edits,
                                TEST_K37="1", TEST_PROFILE="1", K3_TILE_MASK="127", K3_TILE_BYPASS="1")
@@ -229,7 +268,7 @@ function python {
                                TEST_PREVIEW="1", TEST_FREE_GIB=str(free), K3_TILE_BYPASS="1")
         low = preview(169)
         self.assertIn("K3_TILE_BYPASS=1", low)
-        self.assertIn("K3_MIRROR_SPLITS=1.1;1.1;0.8", low)
+        self.assertIn("K3_MIRROR_SPLITS=1.1;1.1;1.0", low)
         self.assertTrue(any("--ram 174 " in line for line in low))
         manual = preview(169, "-RamGB 176 -TileBypass 0 -VramExtraMB 0 -IoReaders '4;4;3;2'")
         self.assertIn("K3_MIRROR_SPLITS=1.2;1.2;1.1;0.5", manual)

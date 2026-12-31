@@ -6,6 +6,7 @@ static int k35_replay(const char *base,const char *extra,int r37){
     enum { LT=3584,MI=3072,N=128,S=LT*MI/32*17*3 };
     /* r36 uses a single complete bank and explicit policies from stdin.
      * The old two-bank stdin format and mode order remain unchanged. */
+    int compact=r37==2;
     int full=extra==NULL,count=5,repeats=5,sweep=0,mask[16]={0},block[16]={0},fast[16]={0};
     if(full){
         if(scanf("%d%d%d",&count,&repeats,&sweep)!=3||count<2||count>16||
@@ -29,7 +30,15 @@ static int k35_replay(const char *base,const char *extra,int r37){
     m.e_slot=S;
     int wave[N],first[N],cnt[N],bank[N];
     Slot slots[N]={0}, *sl[N];
-    uint8_t *raw[N],*tile[N];
+    uint8_t *raw[N],*tile[N],*small[N]={0},*four[N]={0};
+    int bits[N]={0};
+    if(compact){
+        if(!full||count!=5) return 1;
+        k34.decode=1;
+        for(int j=0;j<N;j++)
+            if(posix_memalign((void**)&small[j],4096,K38_BYTES(4))||
+               posix_memalign((void**)&four[j],4096,K38_BYTES(4))) return 1;
+    }
     int8_t *xq=malloc(N*8*LT),*gq=malloc(N*8*MI);
     float *xs=falloc(N*8*LT/32),*gs=falloc(N*8*MI/32);
     float *ref=falloc(N*8*LT),*out=falloc(N*8*LT);
@@ -62,6 +71,10 @@ static int k35_replay(const char *base,const char *extra,int r37){
             sl[j]->base=raw[j]+pad;
             k34_transform(tile[j],sl[j]->base,LT,MI,16,1);
             if(k34_crc(sl[j]->base,S)!=orig) return 3;
+            if(compact){
+                bits[j]=k38_encode(small[j],tile[j],0);
+                if(!bits[j]||k38_encode(four[j],tile[j],1)!=4) return 3;
+            }
         }
         for(int i=0;i<n*8*LT;i++) xq[i]=(int8_t)((int)(next_bits()%255)-127);
         for(int i=0;i<n*8*LT/32;i++) xs[i]=(next_bits()%1000+1)*1e-5f;
@@ -83,6 +96,13 @@ static int k35_replay(const char *base,const char *extra,int r37){
                     int tiled=full?mask[mode]!=-3:(mode>=2||(mode==1&&!bank[j]));
                     sl[j]->tile=tiled?16:0;
                     sl[j]->buf=sl[j]->tile?tile[j]:sl[j]->base;
+                    if(compact){
+                        if(fast[mode]&16) return 1;
+                        k38_compact=mode>=2;
+                        k38_bias_cache=mode==4;
+                        sl[j]->scale_bits=mode==2?4:mode>2?bits[j]:0;
+                        if(mode>=2) sl[j]->buf=mode==2?four[j]:small[j];
+                    }
                 }
                 size_t bytes=n*8*LT*sizeof(float);
                 memset(out,0xa5,bytes);
@@ -117,6 +137,9 @@ static int k35_replay(const char *base,const char *extra,int r37){
 #ifdef K37_SITU8
     free(bias); free(down);
 #endif
+    if(compact) for(int j=0;j<N;j++){
+        compat_aligned_free(small[j]); compat_aligned_free(four[j]);
+    }
     free(xq); free(gq); free(xs); free(gs); free(out); free(ref);
     fclose(f[0]); if(f[1]) fclose(f[1]);
     return !w||!feof(stdin)||ferror(stdin);

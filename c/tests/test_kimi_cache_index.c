@@ -312,6 +312,11 @@ static void check_cache_balance(void){
     Model mock={.ecache=&test,.cache_ctl=a,.clock=21};
     last[1]=11; a->step=13;
     CHECK(k31_heat_victim(&mock,0)==pair,"r37 lost frequent expert");
+    pair[0].large=1;
+    CHECK(k31_heat_fit(&mock,0,1)==pair+1,"r38 selected short slot for wide record");
+    pair[1].busy=1;
+    CHECK(k31_heat_fit(&mock,0,1)==pair,"r38 did not allow resize when alternatives busy");
+    pair[0].large=pair[1].busy=0;
     pair[0].pref=1;
     CHECK(k31_heat_victim(&mock,0)==pair+1,"r37 touched prefetch");
     pair[1].busy=1;

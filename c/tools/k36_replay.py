@@ -20,7 +20,10 @@ NAMES = {-3:"nativeI", -2:"tile16", -1:"bias8"}
 
 
 def trace(folder, task):
-    row = json.loads((folder/f"quality-0-{task}-bias8.json").read_text(encoding="utf-8"))
+    record=folder/f"quality-0-{task}-bias8.json"
+    if not record.is_file():
+        record=folder/f"verify-{task}-bias8.json"
+    row=json.loads(record.read_text(encoding="utf-8"))
     path = (folder/row["engine_log"]).with_suffix(".routes")
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest()!=row["trace_sha256"]:

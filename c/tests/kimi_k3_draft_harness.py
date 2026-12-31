@@ -85,6 +85,10 @@ def ends(err):
 def check(binary, fixture, vocab):
     ids = [(5 + 7 * i) % (vocab - 10) + 3 for i in range(40)]
     np_, ngen = len(ids), 96
+    short=subprocess.run([binary,str(fixture),"--ids","1 2 3","--ngen","1"],
+                         env=dict(os.environ,**dict(ENV,K3_MAXT="2")),capture_output=True,timeout=60)
+    if short.returncode!=2 or b"K3_MAXT=2 is smaller than the prompt" not in short.stderr or b"prefill done" in short.stderr:
+        raise AssertionError("CLI accepted an undersized context")
     ref = go(binary, fixture, ids, ngen, {})
     toks = ref[1]
     if len(toks) < 24:
@@ -175,6 +179,18 @@ def check(binary, fixture, vocab):
             if guesses is wrong and (kept or drafts >= n or not re.search(r"[1-9]\d* skipped passes", adaptive[2])):
                 raise AssertionError("rejections did not back off")
             print(f"ok adaptive {label}: {kept}/{drafts} drafts, {steps} steps, identical tokens and logits")
+        fingerprint=None
+        for curve in (1,3,4,5):
+            for depth in (1,3,8):
+                probed=go(binary,fixture,ids,ngen,dict(opts,K3_DRAFT_COST="1",
+                          K3_ACCEPTED_ROUTES="1",K3_DRAFT_CURVE=str(curve),
+                          K3_DRAFT_PROBE_ROWS=str(depth)),right)
+                same(f"probe {depth} curve {curve}",probed,ref)
+                route=re.search(r"\[K38-ACCEPT\] rows=(\d+) route=([a-f0-9]{16})",probed[2])
+                if not route or int(route[1])!=len(toks) or (fingerprint and fingerprint!=route[2]):
+                    raise AssertionError("Accepted route mismatch across depths")
+                fingerprint=route[2]
+        print("ok r38 accepted route",fingerprint)
         capped = go(binary, fixture, ids, ngen, dict(opts, K3_DRAFT_MAX="2"), right)
         same("adaptive cap", capped, ref)
         if max(n for _, n in ends(capped[2])) != 2:

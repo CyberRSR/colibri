@@ -15,6 +15,7 @@
 #include "../kimi_k3.c"
 #undef main
 #include "../backend_cuda_k3.h"
+#include "k38_pack.h"
 
 static uint32_t rng = 20261031;
 static uint32_t rnd32(void){ rng = rng * 1664525u + 1013904223u; return rng; }
@@ -49,6 +50,7 @@ static int check_exact(int all){
     return bad != 0;
 }
 
+static int scale_test;
 static int check_experts(int LT, int MI, float b1, float b2, const int *rs, int ne){
     Model *m = calloc(1, sizeof(Model));
     m->c.latent = LT; m->c.moe_inter = MI; m->c.situ_b1 = b1; m->c.situ_b2 = b2;
@@ -67,7 +69,9 @@ static int check_experts(int LT, int MI, float b1, float b2, const int *rs, int 
         for(size_t i = 0; i < eb; i++) b[i] = (uint8_t)(rnd32() >> 24);
         for(int k = 0; k < 3; k++){
             size_t s0 = off[2 * k + 1], s1 = s0 + (size_t)(k == 1 ? m->e_w2s : m->e_w1s);
-            for(size_t i = s0; i < s1; i++) b[i] = (uint8_t)(110 + (rnd32() >> 24) % 21);
+            for(size_t i = s0; i < s1; i++) b[i] = scale_test ?
+                (uint8_t)(e%2?109+(rnd32()>>28):119+(rnd32()>>30)) :
+                (uint8_t)(110 + (rnd32() >> 24) % 21);
         }
         slots[e].buf = b; sl[e] = &slots[e];
     }
@@ -141,7 +145,6 @@ static int check_experts(int LT, int MI, float b1, float b2, const int *rs, int 
         k34_full_mode=k37_fast=0;
         k34.fused_rows=0;
 #endif
-        free(yt);
         memset(Yg,0xff,(size_t)tot*LT*4);
         if(!k3cu_moe_begin(zq,zs,nrows,LT,MI,b1,b2,eb,off,Yg,tot)) return 1;
         int count=0;
@@ -161,6 +164,58 @@ static int check_experts(int LT, int MI, float b1, float b2, const int *rs, int 
             fprintf(stderr,"tile16 CUDA prompt mismatch\n"); return 1;
         }
         printf("tile16 CPU and CUDA prompt vs native: %zu outputs identical\n",(size_t)tot*LT);
+        if(scale_test){
+            uint8_t *packed=malloc(eb), *back=malloc(eb);
+            if(!packed||!back) return 1;
+            for(int e=0;e<ne;e++){
+                int bits=k38_encode(packed,slots[e].buf,0);
+                if(bits!=(e%2?4:2)) return 1;
+                k38_restore(back,packed,bits);
+                if(memcmp(back,slots[e].buf,eb)) return 1;
+                memset(slots[e].buf,0xcc,eb);
+                memcpy(slots[e].buf,packed,K38_BYTES(bits));
+                slots[e].scale_bits=bits;
+            }
+            free(packed); free(back);
+            k34_full_mode=k38_compact=k34.decode=1;
+            k37_fast=37; k35_kernel=3;
+            if(scale_test==1) for(int mode=0;mode<3;mode++) for(int mask=0;mask<3;mask++)
+                for(int cache=0;cache<=1;cache++){
+                    k31_cpu.mode=mode; k31_cpu.block=128;
+                    k36_mask=mask==0?239:mask==1?255:0;
+                    k38_bias_cache=cache;
+                    memset(yt,0xff,(size_t)tot*LT*4);
+                    k3_wave(m,wave,ne,sl,first,rs,XQ,XS,NULL,NULL,GQ,GS,yt);
+                    if(memcmp(yt,Yc,(size_t)tot*LT*4)){
+                        fprintf(stderr,"K38 decode mismatch mode=%d mask=%u bias=%d\n",mode,k36_mask,cache);
+                        return 1;
+                    }
+                }
+            memset(yt,0xff,(size_t)tot*LT*4);
+            k3_wave(m,wave,ne,sl,first,rs,XQ,XS,NULL,G,GQ,GS,yt);
+            if(memcmp(yt,Yc,(size_t)tot*LT*4)) return 1;
+            memset(Yg,0xff,(size_t)tot*LT*4);
+            if(!k3cu_moe_begin(zq,zs,nrows,LT,MI,b1,b2,eb,off,Yg,tot)) return 1;
+            if(k3cu_moe_scale24(slots[0].buf,pos,1,0,0,3)) return 1;
+            count=0;
+            for(int e=0;e<ne;e++){
+                if(!k3cu_moe_scale24(slots[e].buf,pos+first[e],rs[e],first[e],e,slots[e].scale_bits)) return 1;
+                int k=k3cu_moe_poll(tags,64);
+                if(k<0) return 1;
+                count+=k;
+            }
+            while(count<ne){
+                if(!k3cu_moe_wait()) return 1;
+                int k=k3cu_moe_poll(tags,64);
+                if(k<=0) return 1;
+                count+=k;
+            }
+            if(!k3cu_moe_end()||count!=ne||memcmp(Yg,Yc,(size_t)tot*LT*4)) return 1;
+            if(scale_test==1)
+                printf("K38 S=1..8 x 2/4 bits, 18 decode variants, CPU and CUDA prompt vs native: %zu outputs identical\n",(size_t)tot*LT);
+            else printf("K38 S=9..1100, CPU and CUDA prompt vs native: %zu outputs identical\n",(size_t)tot*LT);
+        }
+        free(yt);
     }
 #endif
     k3cu_host_free(Yg);
@@ -796,6 +851,19 @@ static int mla_dsa(void){
 int main(int argc, char **argv){
     int all = argc > 1 && !strcmp(argv[1], "--all-floats");
     if(!k3cu_init(0)){ printf("no CUDA device or coli_cuda_k3.dll: skipped\n"); return 0; }
+#ifdef K37_SITU8
+    if(argc>1&&!strcmp(argv[1],"--scale24")){
+        const int rows[]={1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8};
+        scale_test=1;
+        if(check_experts(3584,3072,4,25,rows,16)) return 1;
+        const int large[]={9,9,32,32,63,63,1100,1100};
+        k34_full_mode=k38_compact=k34.decode=k38_bias_cache=k37_fast=k35_kernel=k36_mask=0;
+        k31_cpu.mode=k31_cpu.block=0;
+        k34.fused_rows=0;
+        scale_test=2;
+        return check_experts(3584,3072,4,25,large,8);
+    }
+#endif
     if(argc>1&&!strcmp(argv[1],"--chain")){
         int dev=0;
         if(!coli_cuda_init(&dev,1)||!k3cu_chain_ready()) return 1;

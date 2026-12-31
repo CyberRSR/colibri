@@ -41,6 +41,8 @@
  * K3_DRAFT_P=0.98       a draft is checked when its probability is at least this
  * K3_DRAFT_MAX=3        the most drafts a block carries (1..7); each is 0.43 GB of state beside the live one
  * K3_DRAFT_ADAPT=1      K3.1 adjusts block length after verification, within K3_DRAFT_MAX
+ * K3_DRAFT_PROBE_ROWS=1..8  CLI-only depth probe, capped by valid candidates and remaining room
+ * K3_DRAFT_CURVE=3..5   fixed, context-adjusted, or request-local calibrated cost
  * K3_DRAFT_COST=1       K3.1 prices each prefix using measured verify and rollback time
  * K3_DRAFT_HEAD=1       use the DSpark confidence head with the cost policy
  * K3_DRAFT_LOOKUP=1     also consider an exact continuation of this request's history
@@ -479,7 +481,7 @@ static void k3d_ready(Model *m){
 #endif
     g->adapt=c->index_hd&&getenv("K3_DRAFT_ADAPT")&&atoi(getenv("K3_DRAFT_ADAPT"));
     g->cost=c->index_hd&&getenv("K3_DRAFT_COST")&&atoi(getenv("K3_DRAFT_COST"));
-    g->lookup=g->cost&&getenv("K3_DRAFT_LOOKUP")&&atoi(getenv("K3_DRAFT_LOOKUP"));
+    g->lookup=g->cost?k31_option("K3_DRAFT_LOOKUP",2):0;
     g->head=g->cost&&g->head_w&&g->head_rows&&getenv("K3_DRAFT_HEAD")&&atoi(getenv("K3_DRAFT_HEAD"));
     if(c->index_hd&&g->on&&getenv("K3_DRAFT_RESTORE")&&atoi(getenv("K3_DRAFT_RESTORE"))&&
        getenv("K3_SESSION_DIR")&&*getenv("K3_SESSION_DIR")&&g->minctx<=K31_KEEP&&g->win>K31_KEEP){
@@ -646,12 +648,17 @@ static int k31_choose(Model *m,int tk,int pos,int room,int *d,int n,double start
     K3Draft *g=&g_k3d;
     K31Cost *a=&g->timing;
     int most=room<g->max_n?room:g->max_n;
+    /* CLI-only calibration uses the identical forced prefix for all
+     * other depths. Limit the probe to available DSpark candidates. */
+    if(a->probe) return n<a->probe-1?n:a->probe-1;
+    a->position=pos;
     double rate;
     int best=k31_best(a,SPEC_SRC_MTP,a->estimate,n,now_s()-start,&rate);
     if(g->lookup&&best<most&&best<=2&&!g_k3_img_n&&m->kvp.len==pos&&!m->kvp.tainted&&m->kvp.fed){
         int copy[K3D_MAXN];
         const double t=now_s();
-        int found=k31_lookup(m->kvp.fed,pos,tk,most,copy);
+        int found=g->lookup==2?k38_suffix(m->kvp.fed,pos,tk,most,copy):
+                               k31_lookup(m->kvp.fed,pos,tk,most,copy);
         a->lookups++; a->lookup_time+=now_s()-t;
         for(int i=0;i<found;i++) if(copy[i]<0||copy[i]>=m->c.vocab){ found=i; break; }
         if(found>best&&!memcmp(d,copy,(size_t)best*sizeof(int))){
@@ -661,7 +668,7 @@ static int k31_choose(Model *m,int tk,int pos,int room,int *d,int n,double start
             int same=1;
             for(int i=0;i<found;i++){
                 same=same&&i<n&&d[i]==copy[i];
-                p[i]=same?a->estimate[i]:0.82f;
+                p[i]=same?a->estimate[i]:(g->lookup==2?.91f:.82f);
             }
             double alt;
             int k=k31_best(a,SPEC_SRC_LOOKUP,p,found,now_s()-start,&alt);
@@ -692,15 +699,19 @@ static double k31_read_bytes(void){
 
 static float *k31_verify(Model *m,const int *ids,int pos,int n,double start){
     K3Draft *g=&g_k3d;
+    if(k34.audit) memset(k34.row,0,sizeof k34.row);
     if(!g->stats) return step_chunk(m,ids,pos,n+1);
     K31Cost *a=&g->timing;
     K31Depth *b=&a->depth[n];
     K31PrefetchStats *pf=&m->pf_stats_total;
-    const uint64_t unique=m->hits+m->miss, queued=pf->queue_sum, samples=pf->queue_samples;
+    const uint64_t misses=m->miss,unique=m->hits+m->miss, queued=pf->queue_sum, samples=pf->queue_samples;
     const double read=k31_read_bytes(), wait=m->t_eload, t=now_s();
     float *lo=step_chunk(m,ids,pos,n+1);
     double elapsed=now_s()-t;
     spec_gate_forward(&a->gate,n+1,elapsed);
+    uint64_t calls=m->hits+m->miss-unique;
+    b->misses+=m->miss-misses;
+    if(calls) a->miss_fraction+=.125*((double)(m->miss-misses)/calls-a->miss_fraction);
     b->steps++; b->context+=pos; b->propose+=t-start; b->verify+=elapsed;
     b->experts+=m->hits+m->miss-unique; b->read+=k31_read_bytes()-read;
     b->wait+=m->t_eload-wait; b->queue+=pf->queue_sum-queued; b->samples+=pf->queue_samples-samples;
@@ -722,6 +733,7 @@ static float *k3d_step(Model *m, int tk, int pos, int room){
     if(g->n>g->j&&pos==g->pos0+g->j+1&&tk==g->ids[g->j+1]){   /* the draft stood: its row is computed */
         g->s_at_ok[g->j]++;
         g->j++; g->s_kept++;
+        k38_accept_row(g->j,tk);
         double before=m->t_head;
         float *lo=k3d_row_logits(m,g->j);
         if(g->stats) spec_ema(&g->timing.head,&g->timing.head_w,m->t_head-before,SPEC_T_W);
@@ -737,7 +749,11 @@ static float *k3d_step(Model *m, int tk, int pos, int room){
     else n=k3d_propose(m,tk,pos,g->adapt&&room>g->depth?g->depth:room,d);
     if(g->cost&&g->blocks&&room>0) n=k31_choose(m,tk,pos,room,d,n,start);
     g->s_steps++;
-    if(n<1) return k31_verify(m,&tk,pos,0,start);
+    if(n<1){
+        float *lo=k31_verify(m,&tk,pos,0,start);
+        if(lo) k38_accept_row(0,tk);
+        return lo;
+    }
     g->ids[0]=tk; memcpy(g->ids+1,d,(size_t)n*sizeof(int));
     g->n=n; g->j=0; g->pos0=pos;
     g->s_blocks++; g->s_drafts+=(uint64_t)n;
@@ -745,6 +761,7 @@ static float *k3d_step(Model *m, int tk, int pos, int room){
     g_k3d_blk=n+1; g_k3d_mix=g->mix;
     for(int t=0;t<n;t++) g_k3d_chain[t]=g->chain[t];
     float *lo=k31_verify(m,g->ids,pos,n,start);
+    if(lo) k38_accept_row(0,tk);
     g_k3d_blk=0;
     if(lo&&g_lfp) fwrite(lo,sizeof(float),(size_t)m->c.vocab,g_lfp);   /* K3_LOGITS: a row's when it is taken, as the plain loop's */
     return lo;
@@ -754,7 +771,11 @@ static void k3d_stats_reset(void){
     k32_partial=k32_replayed=k32_router_calls=k32_router_wide=0;
     if(g->stats){
         k31_cost_init(&g->timing);
-        if(g->cost) g->timing.curve=k31_option("K3_DRAFT_CURVE",2);
+        if(g->cost){
+            g->timing.curve=k31_option("K3_DRAFT_CURVE",5);
+            if(!getenv("SERVE")) g->timing.probe=k31_option("K3_DRAFT_PROBE_ROWS",8);
+            if(g->timing.probe) fprintf(stderr,"[K38-PROBE] rows=%d\n",g->timing.probe);
+        }
         if(g->timing.curve) fprintf(stderr,"[K35-DRAFT] curve=%d\n",g->timing.curve);
     }
     g->depth=g->adapt&&g->max_n>3?3:g->max_n;
@@ -779,9 +800,9 @@ static void k3d_report(const char *scope, int tokens){
         for(int k=0;k<=g->max_n;k++){
             const K31Depth *b=&a->depth[k];
             fprintf(stderr,"[K31-DEPTH] k=%d steps=%llu kept=%llu rejected=%llu propose_s=%.6f verify_s=%.6f "
-                    "rollback_s=%.6f experts=%llu read_gb=%.6f wait_s=%.6f queue=%.3f context=%.1f\n",
+                    "rollback_s=%.6f experts=%llu read_gb=%.6f wait_s=%.6f queue=%.3f context=%.1f misses=%llu\n",
                     k,b->steps,b->kept,b->rejected,b->propose,b->verify,b->rollback,b->experts,b->read/1e9,b->wait,
-                    b->samples?(double)b->queue/b->samples:0,b->steps?(double)b->context/b->steps:0);
+                    b->samples?(double)b->queue/b->samples:0,b->steps?(double)b->context/b->steps:0,b->misses);
         }
         for(int s=0;s<SPEC_NSRC;s++){
             fprintf(stderr,"[K31-JUDGED] source=%s",s==SPEC_SRC_MTP?"dspark":"lookup");

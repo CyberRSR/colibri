@@ -47,6 +47,7 @@ K3CU_API int k3cu_moe_begin(const int8_t *zq, const float *zs, int n, int LT, in
 K3CU_API int k3cu_moe_expert(const uint8_t *bytes, const int *rows, int r, int pair0, int tag);
 /* Kimi K3.1 Pro only. Invert K34T16V1 on device before the normal prompt kernels. */
 K3CU_API int k3cu_moe_tile16(const uint8_t *bytes, const int *rows, int r, int pair0, int tag);
+K3CU_API int k3cu_moe_scale24(const uint8_t *bytes, const int *rows, int r, int pair0, int tag, int bits);
 K3CU_API int k3cu_moe_poll(int *tags, int cap);
 /* wait: until the oldest expert in flight is complete; 1, or 0 when none is in flight. */
 K3CU_API int k3cu_moe_wait(void);

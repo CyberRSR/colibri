@@ -11,6 +11,8 @@ typedef struct {
     float *gs,*y;
     int lt,mi,br,up,dn,sample;
     const K37Inputs *direct;
+    const int32_t *bias;
+    int32_t *down_bias;
 } K31Wave;
 
 static inline void k31_up_task(const K31Wave *a,int w,int blk){
@@ -19,7 +21,7 @@ static inline void k31_up_task(const K31Wave *a,int w,int blk){
     const Model *m=a->m;
     if(g_k3_check) k3_ck_fpu("a wave's gate and up");
     int o=blk*a->br,rows=mi-o<a->br?mi-o:a->br;
-    const uint8_t *w1=a->sl[j]->buf,*s1=w1+m->e_w1p,*w3=s1+m->e_w1s+m->e_w2p+m->e_w2s,*s3=w3+m->e_w1p;
+    const uint8_t *w1=a->sl[j]->buf,*s1=w1+m->e_w1p,*w3=s1+m->e_w1s+m->e_w2p+m->e_w2s,*s3=a->sl[j]->tile?NULL:w3+m->e_w1p;
     const size_t x=(size_t)a->first[j]*lt, off=(size_t)o*lt;
 #ifdef K37_SITU8
     if(a->direct&&k37_pair_enabled(r)){
@@ -33,7 +35,10 @@ static inline void k31_up_task(const K31Wave *a,int w,int blk){
     float *sg=k3_task_scratch((size_t)2*r*rows), *su=sg+(size_t)r*rows;
 #ifdef K31_ZEN4_KERNELS
     int width=a->sl[j]->tile;
-    if(width){
+    if(a->sl[j]->scale_bits){
+        k38_block(sg,su,rows,a->xq+x,a->xs+x/32,w1,r,lt,rows,o,a->sl[j]->scale_bits,1,
+                  a->bias?a->bias+x/4:NULL);
+    }else if(width){
         const uint8_t *t=w1+off/32*34;
         if(width==16&&lt<=3584&&k36_bias(r))
             k37_dispatch(sg,su,rows,a->xq+x,a->xs+x/32,t,r,lt,rows);
@@ -54,6 +59,9 @@ static inline void k31_up_task(const K31Wave *a,int w,int blk){
             for(int k=0;k<rows;k++) g[k]=situf_(g[k],su[(size_t)i*rows+k],m->c.situ_b1,m->c.situ_b2);
         const size_t at=(size_t)(a->first[j]+i)*mi+o;
         mxfp4_qx(g,1,rows,a->gq+at,a->gs+at/32);
+#ifdef K37_SITU8
+        if(a->down_bias) k37_correct(a->down_bias+at/4,a->gq+at,rows/32);
+#endif
     }
     if(a->sample) k31_task_time(t,2ULL*rows*lt*r,0);
 }
@@ -66,7 +74,10 @@ static inline void k31_down_task(const K31Wave *a,int w,int blk,int early){
     const size_t g=(size_t)a->first[j]*mi, off=(size_t)o*mi;
 #ifdef K31_ZEN4_KERNELS
     int width=a->sl[j]->tile;
-    if(width){
+    if(a->sl[j]->scale_bits){
+        k38_block(a->y+(size_t)a->first[j]*lt+o,NULL,lt,a->gq+g,a->gs+g/32,a->sl[j]->buf,
+                  r,mi,rows,o,a->sl[j]->scale_bits,1,a->down_bias?a->down_bias+g/4:NULL);
+    }else if(width){
         const uint8_t *t=a->sl[j]->buf+2*(a->m->e_w1p+a->m->e_w1s)+off/32*17;
 #ifdef K37_SITU8
         if(a->direct&&k37_pair_enabled(r)){
