@@ -37,6 +37,8 @@ class LauncherTests(unittest.TestCase):
                 if "TEST_K38" in overrides:
                     with (root/"kimi_k3.exe").open("ab") as out:
                         out.write(b" [K38-BANK] K3_SCALE_BIAS")
+                        if "TEST_K39" in overrides:
+                            out.write(b" [K39-CACHE] [K39-PROMPT]")
                     with (root/"coli_cuda_k3.dll").open("ab") as out:
                         out.write(b" k3cu_moe_scale24")
                     script=script.replace("e968e1b889b18ad6ecd3d584cf8fd3d07be24d5f4e3f538a5fa619532d25d9b8",
@@ -225,6 +227,20 @@ function python {
         self.assertEqual(launch("-TileFast 53 -VramPack 1 -VramAuto 1 -VramExtraMB 384"),
                          [dirs,"1.1;1.1;1.0","53","2","1","1","2","239","0","384"])
 
+    def test_r39_compact(self):
+        opts=self.launch("-CheckpointDir origin -ShowSettings -PromptHeat 2 -IoPace 2 -AdmitSlots 32 -PromptOrder 1",
+                         mirrors=2,TEST_PREVIEW="1",TEST_K37="1",TEST_K38="none",TEST_K39="1",TEST_FREE_GIB="180")
+        for flag in ["K3_PROMPT_HEAT=2","K3_IO_PACE=2","K3_ADMIT_SLOTS=32","K3_PROMPT_ORDER=1","K3_GPU_PIN_GB=0"]:
+            self.assertIn(flag,opts)
+        if self.launch(cpu=True)[2]=="1":
+            for free,budget in [(169,174),(170,180),(175,180),(176,186)]:
+                auto=self.launch("-CheckpointDir origin -ShowSettings",mirrors=2,TEST_PREVIEW="1",
+                                 TEST_K37="1",TEST_K38="none",TEST_K39="1",TEST_FREE_GIB=str(free))
+                self.assertTrue(any(f"--ram {budget} " in line for line in auto))
+                for flag in ["K3_PREFETCH=0","K3_PROMPT_HEAT=1","K3_IO_PACE=2","K3_ADMIT_SLOTS=32",
+                             "K3_PROMPT_ORDER=1","K3_TILE_BYPASS=1","K3_PREFETCH_ADAPT=0"]:
+                    self.assertIn(flag,auto)
+
     def test_r38_auto_and_fallback(self):
         import hashlib
         def preview(bad,flags=""):
@@ -251,7 +267,7 @@ function python {
         self.assertIn("K3_TILE_FULL="+new,preview("none","-TileDrives 4"))
 
     def test_r37_editable_profile(self):
-        edits = {"$RamGB = 180,": "$RamGB = 160,", "$TileKernel = 3,": "$TileKernel = 1,",
+        edits = {"$RamGB = 186,": "$RamGB = 160,", "$TileKernel = 3,": "$TileKernel = 1,",
                  "$TileFast = 37,": "$TileFast = 5,", "$TileBypass = 1,": "$TileBypass = 0,",
                  "$CachePolicy = 2,": "$CachePolicy = 0,", "$IoPerDrive = 4,": "$IoPerDrive = 3,",
                  "$TileSplits = '1.1;1.1;1.0',": "$TileSplits = '2;2;1',"}

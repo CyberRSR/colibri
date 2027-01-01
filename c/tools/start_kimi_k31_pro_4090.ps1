@@ -1,4 +1,4 @@
-﻿# Kimi K3.1 Pro r37 • RTX 4090 • Ryzen 9 7950X3D
+﻿# Kimi K3.1 Pro r39 • RTX 4090 • Ryzen 9 7950X3D
 # Меняйте значения в param(). Ключи командной строки действуют на один запуск.
 # START-KIMI-K31-PRO.cmd -ShowSettings выводит итоговые настройки без загрузки модели.
 # Порядок параметров сохранён для запуска из старых скриптов.
@@ -9,7 +9,7 @@ param(
     [string]$ModelId = 'kimi-k3.1-pro',
 
     # Лимит процесса в ГБ. При нехватке RAM действует fallbackRamGB из блока ниже.
-    [ValidateRange(16,190)][double]$RamGB = 180,
+    [ValidateRange(16,190)][double]$RamGB = 186,
     # При PrefillThreads = 0 используется Threads.
     [ValidateRange(1,32)][int]$Threads = 16,
     [ValidateRange(0,32)][int]$PrefillThreads = 0,
@@ -42,7 +42,7 @@ param(
 
     # Предвыборка и видеопамять. DenseGB и ReserveGB указаны в ГиБ.
     # Для автоматического размещения на GPU оставьте штатные лимиты.
-    [ValidateRange(0,1)][int]$Prefetch = 1,
+    [ValidateRange(0,1)][int]$Prefetch = 0,
     [ValidateRange(0,23)][double]$DenseGB = 20,
     [ValidateRange(0.5,8)][double]$ReserveGB = 2,
 
@@ -75,7 +75,7 @@ param(
     [ValidateRange(1,64)][int]$PrefetchTop = 2,
     [ValidateRange(1,8)][int]$PrefetchRows = 8,
     [ValidateRange(1,4096)][int]$PrefetchLimit = 64,
-    [ValidateRange(0,1)][int]$PrefetchAdapt = 1,
+    [ValidateRange(0,1)][int]$PrefetchAdapt = 0,
     [ValidateRange(0,1)][int]$PrefetchStats = 1,
     [ValidateRange(0,1)][int]$ReadAheadCache = 0,
     [ValidateRange(0,2)][int]$CacheBalance = 2,
@@ -145,12 +145,26 @@ param(
     [ValidateRange(0,384)][int]$VramExtraMB = 384,
 
     # Проверить конфигурацию без запуска сервера.
-    [switch]$ShowSettings
+    [switch]$ShowSettings,
+
+    # r39. Только компактный банк r38. Ноль оставляет прежний режим.
+    # IoPace 1 регулирует предвыборку, 2 дополнительно выбирает целые чтения.
+    [ValidateRange(0,2)][int]$IoPace = 2,
+    # Общие временные слоты входят в лимит RAM. Требуется CachePolicy 2.
+    [ValidateRange(0,64)][int]$AdmitSlots = 32,
+    # 1 учитывает текущий запрос, 2 также сохраняет часть истории при точном продолжении.
+    [ValidateSet(0,1,2)][int]$PromptHeat = 1,
+    # При обработке запроса GPU получает крупные задания первым.
+    # В режиме 2 CPU также выбирает самые короткие задания.
+    [ValidateRange(0,2)][int]$PromptOrder = 1
 )
 
 # Ограничения для автоматического выбора. Явный -RamGB задаёт лимит вручную.
 $minUsableRam = 190GB
 $minFreeRam = 170GB
+$minFreeCompactRam = 176GB
+$legacyRamGB = 180
+$legacyPrefetch = 1
 $fallbackRamGB = 174
 $fallbackMxKernel = 'D'
 $legacyTileFast = 5
@@ -229,6 +243,7 @@ $r37Engine = $engineText.Contains('K3_TILE_FAST') -and $engineText.Contains('[K3
 $pairEngine = $engineText.Contains('[K37-PAIR]') -and $engineText.Contains('K3_VRAM_EXTRA_MB')
 $threeEngine = $engineText.Contains('K36_EFC')
 $scaleEngine = $engineText.Contains('[K38-BANK]') -and $engineText.Contains('K3_SCALE_BIAS')
+$r39Engine = $engineText.Contains('[K39-CACHE]') -and $engineText.Contains('[K39-PROMPT]')
 $fullEngine = $engineText.Contains('K3_TILE_FULL')
 Remove-Variable engineText
 
@@ -354,7 +369,6 @@ $roomForProfile = if ($full37 -and $useLp16 -and !$explicit.ContainsKey('RamGB')
         $false
     }
 } else { $false }
-Select-ProfileSettings RamGB ($roomForProfile -or $RamGB -le $fallbackRamGB) $fallbackRamGB
 
 # Число дисков и веса. Старые команды с четырьмя значениями включают D.
 if (!$bank -and $explicit.ContainsKey('TileDrives')) { throw 'TileDrives requires the full tile16 layout' }
@@ -436,6 +450,17 @@ Select-ProfileSettings EarlyPages ($bank -and $useLp16)
 Select-ProfileSettings TileBypass ($bank -and $bypassEngine)
 Select-ProfileSettings TileFast ($full37 -and $pairEngine) $(if ($full37) { $legacyTileFast } else { 0 })
 Select-ProfileSettings ScaleBias,ScaleFixedCache $compact
+$useR39 = $compact -and $r39Engine -and $efc -and $useWait0 -and $useLp16
+$fullBudget = $useR39 -and $roomForProfile -and ($memory.FreePhysicalMemory * 1KB -ge $minFreeCompactRam)
+$safeBudget = if ($roomForProfile) { $legacyRamGB } else { $fallbackRamGB }
+Select-ProfileSettings RamGB ($fullBudget -or $RamGB -le $safeBudget) $safeBudget
+Select-ProfileSettings Prefetch,PrefetchAdapt $useR39 $legacyPrefetch
+Select-ProfileSettings IoPace,PromptOrder $useR39
+Select-ProfileSettings AdmitSlots,PromptHeat ($useR39 -and $run.CachePolicy -eq 2)
+if (($run.IoPace -or $run.PromptOrder -or $run.AdmitSlots -or $run.PromptHeat) -and (!$compact -or !$r39Engine)) {
+    throw 'Use an r39 build and the compact r38 bank for r39 settings'
+}
+if (($run.AdmitSlots -or $run.PromptHeat) -and $run.CachePolicy -ne 2) { throw 'AdmitSlots and PromptHeat require CachePolicy 2' }
 $useCurve = $bank -and $draftDir -and $run.DraftCost
 Select-ProfileSettings DraftCurve ($compact -and $useCurve) $(if ($useCurve) { $legacyDraftCurve } else { 0 })
 Select-ProfileSettings TileKernel ($bank -or $explicit.ContainsKey('TileMask'))
@@ -515,6 +540,10 @@ $engineOptions += @{
     K3_READAHEAD_GB = $(if ($Cpu -or $CpuExperts) { '0' } else { $run.ReadAheadGB.ToString([Globalization.CultureInfo]::InvariantCulture) })
     K3_CACHE_BALANCE = [string]$run.CacheBalance
     K3_CACHE_POLICY = [string]$run.CachePolicy
+    K3_IO_PACE = $(if ($compact -and $r39Engine) { [string]$run.IoPace })
+    K3_ADMIT_SLOTS = $(if ($compact -and $r39Engine) { [string]$run.AdmitSlots })
+    K3_PROMPT_HEAT = $(if ($compact -and $r39Engine) { [string]$run.PromptHeat })
+    K3_PROMPT_ORDER = $(if ($compact -and $r39Engine) { [string]$run.PromptOrder })
     K3_CACHE_STATS = [string]$run.CacheStats
     K3_CUDA_DENSE = $(if ($Cpu -or $DenseGB -le 0) { '0' } else { '1' })
     K3_CUDA_DENSE_GB = [string]$DenseGB
@@ -526,11 +555,11 @@ $engineOptions += @{
     K3_MX_KERNEL = $run.MxKernel.ToUpperInvariant()
     K3_I4_ROWS = [string]$I4Rows
     K3_IO_PER_DRIVE = $(if ($IoPerDrive) { [string]$IoPerDrive })
-    K3_PREFETCH = [string]$Prefetch
+    K3_PREFETCH = [string]$run.Prefetch
     K3_PREFETCH_TOP = $(if ($bank -or $explicit.ContainsKey('PrefetchTop')) { [string]$PrefetchTop } else { $env:K3_PREFETCH_TOP })
     K3_PREFETCH_ROWS = $(if ($explicit.ContainsKey('PrefetchRows') -or !$env:K3_PREFETCH_ROWS) { [string]$PrefetchRows } else { $env:K3_PREFETCH_ROWS })
     K3_PREFETCH_LIMIT = $(if ($explicit.ContainsKey('PrefetchLimit') -or !$env:K3_PREFETCH_LIMIT) { [string]$PrefetchLimit } else { $env:K3_PREFETCH_LIMIT })
-    K3_PREFETCH_ADAPT = $(if ($explicit.ContainsKey('PrefetchAdapt') -or !$env:K3_PREFETCH_ADAPT) { [string]$PrefetchAdapt } else { $env:K3_PREFETCH_ADAPT })
+    K3_PREFETCH_ADAPT = $(if ($explicit.ContainsKey('PrefetchAdapt') -or !$env:K3_PREFETCH_ADAPT) { [string]$run.PrefetchAdapt } else { $env:K3_PREFETCH_ADAPT })
     K3_PREFETCH_STATS = $(if ($explicit.ContainsKey('PrefetchStats') -or !$env:K3_PREFETCH_STATS) { [string]$PrefetchStats } else { $env:K3_PREFETCH_STATS })
     K3_RA_CACHE = $(if ($inheritSpare) { $env:K3_RA_CACHE } else { [string]$run.ReadAheadCache })
     K3_SHARED_DECODE = $(if ($run.SharedLayers) { '1' } elseif ($null -ne $SharedDecode) { [string]$SharedDecode } else { $env:K3_SHARED_DECODE })
@@ -607,6 +636,7 @@ foreach ($key in @('K3_LAYERS', 'K3_TRACE', 'K3_LOGITS', 'K3_X0', 'K3_MMAP', 'K3
 
 if ($run.VramExtraMB) { Write-Host "Additional VRAM requested for dense weights $($run.VramExtraMB) MiB" }
 if ($compact) { Write-Host "r38 compact tile16, bias cache $($run.ScaleBias), fixed capacity $($run.ScaleFixedCache), host cache, no CUDA pinning" }
+if ($compact -and $r39Engine) { Write-Host "r39 prompt order $($run.PromptOrder), temporary slots $($run.AdmitSlots), prompt heat $($run.PromptHeat), IO pace $($run.IoPace)" }
 if ($full37) { Write-Host "tile16 fast mode $($run.TileFast)" }
 if ($useMask) { Write-Host "Tile16 row mask $TileMask" }
 if ($bank) { Write-Host "Tile kernel $($run.TileKernel), draft curve $($run.DraftCurve), Windows BypassIO request $($run.TileBypass)" }
@@ -627,7 +657,7 @@ if ($readers -or $depth) { Write-Host "Device overrides, readers [$readers], in-
 Write-Host "Kimi K3.1 requested MXFP4 kernel $env:K3_MX_KERNEL, dense INT4 up to $env:K3_I4_ROWS rows"
 Write-Host "CPU prefill $(if ($PrefillThreads) { $PrefillThreads } else { $Threads }), decode $Threads, pin $($run.CpuPin), separate readers $($run.IoSeparate), wave rows $($run.WaveRows), mode $($run.WaveMode), Large Pages limit $($run.LargePagesGB) GiB"
 Write-Host "Prefetch rows $env:K3_PREFETCH_ROWS, candidates $(if ($env:K3_PREFETCH_TOP) { $env:K3_PREFETCH_TOP } else { 'auto' }), queue limit $env:K3_PREFETCH_LIMIT, adaptive window $(if ($env:K3_PREFETCH_ADAPT -eq '1') { 'requested' } else { 'off' })"
-Write-Host "RAM $($run.RamGB) GB, CPU $Threads, readers $(if ($IoPerDrive -gt 0) { $IoPerDrive } else { '2 (3 with the files on both drives)' }) per drive, prefetch $Prefetch, $(if ($env:K3_CUDA_DENSE -eq '1') { "dense matrices on the GPU up to $DenseGB GiB" } else { 'dense matrices on the CPU' })$(if ($env:K3_GPU_EXPERTS -eq '1') { ', a prompt step''s experts on the GPU too' })"
+Write-Host "RAM $($run.RamGB) GB, CPU $Threads, readers $(if ($IoPerDrive -gt 0) { $IoPerDrive } else { '2 (3 with the files on both drives)' }) per drive, prefetch $($run.Prefetch), $(if ($env:K3_CUDA_DENSE -eq '1') { "dense matrices on the GPU up to $DenseGB GiB" } else { 'dense matrices on the CPU' })$(if ($env:K3_GPU_EXPERTS -eq '1') { ', a prompt step''s experts on the GPU too' })"
 Write-Host "K3.1's index scores and picks: $(if ($indexerOnGpu) { 'on the GPU (k3cu_dsa_mask)' } elseif ($Cpu -or $CpuExperts) { 'on the CPU, as asked' } else { 'ON THE CPU: a long prompt waits here, see coli_cuda_k3.dll' })"
 Write-Host "Context $Context tokens, replies up to $MaxOutput tokens, prompt steps of $Chunk (read-ahead $($env:K3_READAHEAD_GB) GB), $Photos photos (the system prompt's end and the turns')"
 Write-Host "Dense matrices' quantization: $(if ($NoDenseCache) { 'from the checkpoint at every start (-NoDenseCache)' } else { 'kept in ' + $(if ($DenseCache) { $DenseCache } else { Join-Path $ModelDir 'k3_dense_cache.bin' }) + ' (33 GB, written by the first start)' })"

@@ -4,12 +4,12 @@
 #ifndef K31_CACHE_H
 #define K31_CACHE_H
 #include <limits.h>
-static int k3_waves_on(void);
 
 typedef struct {
     int *stack, nstack;
     unsigned *last;
     unsigned char *heat;
+    unsigned char *prompt;
     int near_hits, samples, reads, delta;
     double stall, value;
     uint64_t lookups, misses, spare;
@@ -19,6 +19,10 @@ typedef struct {
 typedef struct K31Cache {
     int balance, policy, stats, decode, use_heat;
     int initial, ceiling, layers;
+    int seed, pace, defer, ready, carry;
+    uint64_t bypass, bypass_bytes, seeds, throttled, merged;
+    double seconds;
+    FILE *waves;
     unsigned step, moves, passes;
     FILE *trace;
     K31CacheLayer layer[];
@@ -34,6 +38,8 @@ static int k31_cache_init(Model *m,int cap){
     if(!a){ fprintf(stderr,"OOM cache controller\n"); exit(1); }
     m->cache_ctl=a;
     a->balance=mode; a->policy=policy; a->stats=stats;
+    if(k38_compact&&policy==2) a->seed=k31_option("K3_PROMPT_HEAT",2);
+    a->pace=k38_compact?k31_option("K3_IO_PACE",2):0;
     a->initial=cap;
     a->ceiling=mode?cap+cap/2:cap;
     if(a->ceiling>E) a->ceiling=E;
@@ -44,7 +50,8 @@ static int k31_cache_init(Model *m,int cap){
         p->last=calloc(E,sizeof *p->last);
         if(mode) p->stack=malloc(E*sizeof *p->stack);
         if(policy) p->heat=calloc(E,sizeof *p->heat);
-        if(!p->last||(mode&&!p->stack)||(policy&&!p->heat)){
+        if(a->seed) p->prompt=calloc(E,1);
+        if(!p->last||(mode&&!p->stack)||(policy&&!p->heat)||(a->seed&&!p->prompt)){
             fprintf(stderr,"OOM cache history\n"); exit(1);
         }
     }
@@ -56,6 +63,50 @@ static int k31_cache_init(Model *m,int cap){
  * The bounded score is only used to choose among replaceable slots. */
 static inline unsigned k37_heat(unsigned score,unsigned age){
     return age>=56?0:score>>(age/8);
+}
+
+/* Prompt statistics belong to this request only. With prefix reuse,
+ * count only newly evaluated rows. Nothing is written to usage history. */
+static void k39_prompt_reset(Model *m){
+    K31Cache *a=m->cache_ctl;
+    if(!a||!a->seed) return;
+    a->carry=0;
+    for(int i=0;i<m->c.n_layers;i++) if(a->layer[i].prompt)
+        memset(a->layer[i].prompt,0,m->c.n_experts);
+}
+/* Opt in only on a strict extension of the last live transcript.
+ * A checkpoint restore, cancellation or switch cannot transfer heat. */
+static void k39_prompt_carry(Model *m,const int *ids,int np){
+    K31Cache *a=m->cache_ctl;
+    if(!a||a->seed!=2||!a->carry) return;
+    a->carry=0;
+    if(!kv_prefix_reuse(&m->kvp,ids,np)) return;
+    unsigned kept=0;
+    for(int i=0;i<m->c.n_layers;i++){
+        K31CacheLayer *p=&a->layer[i];
+        if(!p->prompt) continue;
+        for(int e=0;e<m->c.n_experts;e++){
+            unsigned h=k37_heat(p->heat[e],a->step-p->last[e]);
+            if(h>=8){ p->prompt[e]=h>16?16:8; kept++; }
+        }
+    }
+    fprintf(stderr,"[K39-CARRY] experts=%u\n",kept);
+}
+static void k39_prompt_note(K31CacheLayer *p,int n,const int *ids,const int *count){
+    for(int j=0;j<n;j++){
+        int v=p->prompt[ids[j]]+count[j];
+        p->prompt[ids[j]]=(unsigned char)(v<255?v:255);
+    }
+}
+
+/* Compare saved bytes per expected reuse. Every id has an exact,
+ * saturating counter, even if its last access bypassed the cache.
+ * The incoming row count is known before any reads are submitted. */
+static inline int k39_value(K31Cache *a,K31CacheLayer *p,int e,int rows,int bits){
+    unsigned age=a->step-p->last[e];
+    unsigned h=k37_heat(p->heat[e],age)+rows;
+    if(h>127) h=127;
+    return (int)(h*(K38_BYTES(bits)/4096)/(rows?1:1+(age>128?128:age)));
 }
 
 /* Policy 1 grants up to three extra blocks of residence. An unused
@@ -74,7 +125,9 @@ static Slot *k31_heat_fit(Model *m,int li,int wide){
         const int e=s->eid;
         unsigned age=s->used==m->clock?0:a->step-p->last[e];
         int cold;
-        if(a->policy==2){
+        if(m->temp_slots){
+            cold=!age?INT_MIN:-k39_value(a,p,e,0,s->scale_bits);
+        }else if(a->policy==2){
             /* A completed slot from this wave can be recycled only
              * when the layer has no older unprotected slots left. */
             cold=!age?-512:4*(int)(age>128?128:age)-3*(int)k37_heat(p->heat[e],age);
@@ -87,6 +140,26 @@ static Slot *k31_heat_victim(Model *m,int li){ return k31_heat_fit(m,li,0); }
 
 static int k31_mobile(Slot *s){
     return !s->pinned&&!s->pref&&!s->busy&&!s->ra&&slot_ready(s);
+}
+/* Decode is serial across layers. Only miss destinations in ws[] may
+ * bypass indexing, never a prefetch, an existing hit, or a KV loan.
+ * When the window fills, admit normally so the readers keep working. */
+static Slot *k39_admit(Model *m,int li,int e,int rows,Slot *v,int *used){
+    K31Cache *a=m->cache_ctl;
+    if(!m->temp_slots||!a||!a->decode||*used>=m->temp_slots||
+       !v||!v->used||v->eid<0||!k31_mobile(v)) return v;
+    K31CacheLayer *p=a->layer+li;
+    int bits=2;
+#if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
+    bits=k34.bits[li][e];
+#endif
+    if(k39_value(a,p,e,rows,bits)>=k39_value(a,p,v->eid,0,v->scale_bits)) return v;
+    Slot *s=&m->ws[*used];
+    if(!k31_mobile(s)||s->pin_mem) return v;
+    (*used)++;
+    a->bypass++;
+    a->bypass_bytes+=K38_BYTES(bits);
+    return s;
 }
 
 /* The last descriptor fills the donor's hole. Do not move even a completed
@@ -161,8 +234,10 @@ static void k31_rebalance(Model *m){
         double v=(double)p->near_hits/(p->samples+1);
         /* Bound the effect of a descheduled reader. One unit of weight
          * corresponds to streaming one expert at 75 GB/s. */
-        if(a->balance==2)
-            v*=1+fmin(3.,p->stall*75e9/(k38_stream_bytes(m)*(double)(p->reads+1)));
+        if(a->balance==2){
+            double cost=a->pace&&a->seconds>0?a->seconds:k38_stream_bytes(m)/75e9;
+            v*=1+fmin(3.,p->stall/(cost*(p->reads+1)));
+        }
         p->value=a->passes==1?v:0.65*p->value+0.35*v;
         p->near_hits=p->samples=p->reads=p->delta=0; p->stall=0;
     }
@@ -188,6 +263,9 @@ static void k31_cache_begin(Model *m,const char *path){
     K31Cache *a=m->cache_ctl;
     if(!a||!k3_waves_on()) return;
     a->decode=1; a->step=a->passes=a->moves=0;
+    a->bypass=a->bypass_bytes=a->seeds=0;
+    a->defer=a->ready=0; a->throttled=a->merged=0;
+    a->seconds=0;
     for(int i=0;i<m->c.n_layers;i++){
         K31CacheLayer *p=&a->layer[i];
         if(!m->L[i].sparse) continue;
@@ -195,6 +273,10 @@ static void k31_cache_begin(Model *m,const char *path){
         p->lookups=p->misses=p->spare=0; p->wait=0;
         if(p->last) memset(p->last,0,m->c.n_experts*sizeof *p->last);
         if(p->heat) memset(p->heat,0,m->c.n_experts*sizeof *p->heat);
+        if(p->prompt) for(int j=0;j<m->c.n_experts;j++){
+            unsigned h=p->prompt[j]/8;
+            if(h){ p->heat[j]=(unsigned char)(h>4?4:h); a->seeds++; }
+        }
     }
     if(path&&*path){
         a->trace=fopen(path,"wb");
@@ -241,6 +323,14 @@ static void k31_cache_end(Model *m,int pool){
     K31Cache *a=m->cache_ctl;
     if(!a||!a->decode) return;
     a->decode=a->use_heat=0;
+    if(a->waves){
+        int failed=ferror(a->waves);
+        if(fclose(a->waves)||failed){ fprintf(stderr,"K3_WAVE_TRACE write failed\n"); exit(1); }
+        a->waves=NULL;
+    }
+    if(k38_compact) fprintf(stderr,"[K39-CACHE] window=%d prompt=%d seeds=%llu temporary=%llu bytes=%llu pace=%d deferred=%llu merged=%llu\n",
+        m->temp_slots,a->seed,(unsigned long long)a->seeds,(unsigned long long)a->bypass,
+        (unsigned long long)a->bypass_bytes,a->pace,(unsigned long long)a->throttled,(unsigned long long)a->merged);
     if(a->trace){
         fprintf(a->trace,"END %u\n",a->step);
         if(ferror(a->trace)||fclose(a->trace)){ fprintf(stderr,"Cache trace write failed\n"); exit(1); }

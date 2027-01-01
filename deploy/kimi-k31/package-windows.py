@@ -48,7 +48,8 @@ def package(exe, output, k3_cuda):
                  "tools/bench_kimi_k31_r35.py", "tools/bench_kimi_k31_r36.py",
                  "tools/k36_memory.py", "tools/k36_replay.py",
                  "tools/k37_replay.py", "tools/bench_kimi_k31_r37.py",
-                 "tools/k38_pack.py", "tools/bench_kimi_k31_r38.py", "openai_server.py"):
+                 "tools/k38_pack.py", "tools/bench_kimi_k31_r38.py", "openai_server.py",
+                 "tools/bench_kimi_k31_r39.py", "tools/k39_waves.py", "tools/k39_sessions.py"):
         files[name] = ROOT / "c" / name
     for name in ("docs/kimi_k3.md", "docs/kimi_k31_4090.md"):
         files[name] = ROOT / name
@@ -63,7 +64,7 @@ def package(exe, output, k3_cuda):
                     "docs/experiments/kimi-k31-coding-r33",
                     "docs/experiments/kimi-k31-coding-r34", "docs/experiments/kimi-k31-coding-r35",
                     "docs/experiments/kimi-k31-coding-r36", "docs/experiments/kimi-k31-coding-r37",
-                    "docs/experiments/kimi-k31-coding-r38",
+                    "docs/experiments/kimi-k31-coding-r38", "docs/experiments/kimi-k31-coding-r39",
                     "docs/experiments/kimi-k31-4090-2026-11-10/long/make_requests.py").splitlines():
         files[name] = ROOT / name
     for name in ("build-windows.ps1", "build-windows.cmd", "RUN-R27-TESTS.cmd",
@@ -77,6 +78,7 @@ def package(exe, output, k3_cuda):
                  "RUN-R34-TESTS.cmd", "RESUME-R34.cmd", "COPY-R34.cmd", "SYNC-R34-TILE16.cmd",
                  "RUN-R35-TESTS.cmd", "RESUME-R35.cmd", "COPY-R35.cmd", "RUN-R37-TESTS.cmd", "RUN-R38-TESTS.cmd", "START-KIMI-K31-PRO-NO-BYPASS.cmd"):
         files[name] = Path(__file__).with_name(name)
+    files["RUN-R39-TESTS.cmd"] = Path(__file__).with_name("RUN-R39-TESTS.cmd")
     test = exe.parent / "tests" / "test_k31_decode.exe"
     if not test.is_file() or any(key not in test.read_bytes() for key in (b"[K31-STREAM]",b"verify16",b"pack16",b"replay35",b"replay36",b"replay37",b"situ37",b"pack38",b"pack38x4")):
         raise SystemExit("Build tests/test_k31_decode.exe alongside the engine")
@@ -97,6 +99,7 @@ def package(exe, output, k3_cuda):
                b"[K34-LAYOUT]", b"K3_TILE_FULL", b"K3_TILE_ROOT", b"K3_EARLY_PAGES", b"K3_TILE_EXTRA", b"K3_TILE_KERNEL", b"K3_DRAFT_CURVE",
                b"K3_TILE_MASK", b"K3_TILE_BYPASS", b"K3_TILE_FAST", b"[K37-TILE]", b"K3_VRAM_EXTRA_MB", b"[K37-PAIR]", b"[K36-IO]", b"[K36-TILE]", b"K36_EFC",
                b"[K38-BANK]", b"CUDA pinning disabled", b"K3_SCALE_BIAS", b"K3_SCALE_FIXED_CACHE", b"K3_ACCEPTED_ROUTES", b"K3_DRAFT_PROBE_ROWS")
+    markers += (b"[K39-CACHE]", b"[K39-PROMPT]", b"K3_WAVE_TRACE")
     if any(key not in data["kimi_k3.exe"] for key in markers):
         raise SystemExit("The executable lacks current Kimi K3.1 features")
     if any(key not in data["coli_cuda_k3.dll"] for key in
@@ -118,7 +121,8 @@ def package(exe, output, k3_cuda):
                                             b"K3_CHAIN_LAYERS", b"K3_CHAIN_ROUTE", b"K3_CHAIN_MB", b"K3_DSA_MIRROR",
                                             b"K3_IO_HYBRID", b"K3_READ_MIB", b"K3_IO_ALIGN64",
                                             b"K3_TILE_FULL", b"K3_TILE_ROOT", b"K3_EARLY_PAGES", b"K3_TILE_EXTRA", b"K3_TILE_KERNEL", b"K3_DRAFT_CURVE",
-                                            b"K3_SCALE_FIXED_CACHE", b"K3_SCALE_BIAS", b"r38-scale24")):
+                                            b"K3_SCALE_FIXED_CACHE", b"K3_SCALE_BIAS", b"r38-scale24",
+                                            b"K3_ADMIT_SLOTS", b"K3_PROMPT_HEAT", b"K3_IO_PACE", b"K3_PROMPT_ORDER")):
         raise SystemExit("Wrong launcher")
     guide = data["docs/kimi_k31_4090.md"].replace(b"](kimi_k3.md)", b"](docs/kimi_k3.md)")
     guide = guide.replace(b"](../c/tools/bench_kimi_k31_r26.py)", b"](tools/bench_kimi_k31_r26.py)")
@@ -140,6 +144,7 @@ def package(exe, output, k3_cuda):
                  "tools/k36_memory.py", "tools/k36_replay.py",
                  "tools/k37_replay.py", "tools/bench_kimi_k31_r37.py",
                  "tools/k38_pack.py", "tools/bench_kimi_k31_r38.py",
+                 "tools/bench_kimi_k31_r39.py", "tools/k39_waves.py", "tools/k39_sessions.py", "RUN-R39-TESTS.cmd",
                  "docs/experiments/kimi-k31-coding-r30/cpp.txt",
                  "docs/experiments/kimi-k31-coding-r30/cpp-reference.json"):
         info.append(f"{hashlib.sha256(data[name]).hexdigest()}  {name}")

@@ -15,13 +15,35 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r38 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r38)**
+**[Download r39 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r39)**
+· [r38 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r38)
 · [r37 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r37)
 · [r36.1 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r36.1)
-· [Timed runs and hashes](docs/experiments/kimi-k31-coding-r38/long.csv)
+· [Timed runs and hashes](docs/experiments/kimi-k31-coding-r39/speed.csv)
 · [Setup and tuning](docs/kimi_k31_4090.md)
 
 ### Latest Kimi K3.1 speed results
+
+**r39 returned the first token 19.1 seconds sooner** on a 3,537-token
+C++ input. In [two paired runs](docs/experiments/kimi-k31-coding-r39/long.csv)
+mean prefill fell from 127.15 to 108.40 s. The GPU now takes ready experts
+with the most input rows first. Existing r38 compact banks work unchanged.
+
+| Complete answers, four runs each | Tokens per version | r38 tok/s | r39 tok/s | Change |
+|---|---:|---:|---:|---:|
+| C++20 order book | 6,360 | 1.75648 | 1.80175 | +2.58% |
+| Python page ranges | 3,344 | 1.86605 | 1.88222 | +0.87% |
+| **Combined** | **9,704** | **1.79276** | **1.82869** | **+2.00%** |
+
+These are paired measurements on a 7950X3D, 192 GiB DDR5 and one RTX 4090.
+The r39 profile used a 186 GB process budget versus 180 GB for r38.
+SSD reads fell 5.32% during generation. All four C++ pairs and three of
+four Python pairs improved. A short Python input took 0.62 s longer on
+average to return its first token. [All 6,886 FP32 rows](docs/experiments/kimi-k31-coding-r39/quality.csv)
+matched r38 byte for byte. See the [experiment report](docs/experiments/kimi-k31-coding-r39/README.md)
+for settings, limits, controls and full timings.
+
+### r38 compact bank results
 
 **r38 reached 1.80590 tok/s across complete C++ and Python answers** on
 a Ryzen 9 7950X3D, 192 GiB DDR5 and one RTX 4090. Compared with a fresh

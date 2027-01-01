@@ -181,11 +181,11 @@ def summary(rows,phase):
     return "\n".join(lines)
 
 
-def main():
-    p=argparse.ArgumentParser(description=__doc__)
+def main(suite=None):
+    p=argparse.ArgumentParser(description=suite.__doc__ if suite else __doc__)
     p.add_argument("folder",type=Path)
     p.add_argument("--phase",choices=list(LIMITS),default="screen")
-    p.add_argument("--profiles",nargs="+",default=["compact","compact-bias-c5"])
+    p.add_argument("--profiles",nargs="+",default=suite.DEFAULT if suite else ["compact","compact-bias-c5"])
     p.add_argument("--exe",type=Path,default=b.ENGINE/"kimi_k3.exe")
     p.add_argument("--model",type=Path,default=Path(r"E:\AI\Kimi-K3.1-Pro"))
     p.add_argument("--mirrors",default=b.MIRRORS)
@@ -193,6 +193,7 @@ def main():
     p.add_argument("--reference",type=Path)
     p.add_argument("--verify-only",action="store_true")
     p.add_argument("--dry-run",action="store_true")
+    if suite: suite.options(p)
     opt=p.parse_args()
     folder=opt.folder.resolve()
     names=opt.profiles
@@ -202,7 +203,7 @@ def main():
         p.error("Use --phase probe to run controlled depth probes")
     if opt.phase=="probe": names=[f"{n}-p{k}" for n in names for k in range(1,9)]
     jobs=list(schedule(names,opt.phase,opt.repeat))
-    checks=opt.phase not in ("speed","screen")
+    checks=opt.phase not in ("speed","screen","prefill","long")
     refs=prior(opt.reference,opt.phase)
     if set(names)&{r["profile"] for r in refs}: raise ValueError("Use different reference names")
     plan=dict(jobs=[list(j) for j in jobs],phase=opt.phase,checks=checks,model=str(opt.model.resolve()),
@@ -210,14 +211,15 @@ def main():
               reference=[(r["tag"]+" "+r["output_sha256"]+" "+str(r["decode_s"])) for r in refs])
     runs={}
     for name in names:
-        compact,opts=settings(name)
-        args,cfg,hashes=prev.full.configuration(opt.exe.resolve(),"bias8",checks,model=opt.model,
+        compact,opts=suite.settings(name,opt) if suite else settings(name)
+        exe=suite.engine(name,opt) if suite else opt.exe
+        args,cfg,hashes=prev.full.configuration(exe.resolve(),"bias8",checks,model=opt.model,
                                                 mirrors=opt.mirrors,drives=3,compact=compact)
         if b"K3_ACCEPTED_ROUTES" not in args.exe.read_bytes():
             if name not in ("legacy","legacy-stock"): raise ValueError("Use the r38 build")
             del opts["K3_ACCEPTED_ROUTES"]
         cfg.update(opts)
-        if opt.phase=="quality": cfg.update(K3_KV_MIN="4096")
+        if opt.phase in ("quality","context"): cfg.update(K3_KV_MIN="4096")
         plan["profiles"][name]=cfg
         plan["hashes"][name]=hashes
         runs[name]=args,cfg
@@ -242,16 +244,17 @@ def main():
         args,cfg=runs[name]
         if task=="context": cfg=dict(cfg,K3_KV_GEN="1")
         earlier=[r for r in refs+rows if r["task"]==task]
+        if any(b.digest(args.exe.with_name(k))!=v for k,v in plan["hashes"][name].items()):
+            raise ValueError("Binaries changed during benchmark")
         row=read_row(folder,job,cfg,checks,earlier)
         if row is None:
             if opt.verify_only: raise ValueError("Pending "+tag)
-            if any(b.digest(args.exe.with_name(k))!=v for k,v in plan["hashes"][name].items()):
-                raise ValueError("Binaries changed during benchmark")
             # WDDM may choose a smaller pool. Keep these startup logs,
             # never include those attempts in the timing or quality rows.
             args.require_shared=63
             for attempt in range(3):
                 try:
+                    if suite: suite.before_launch(cfg)
                     row,_=b.execute(args,folder,job,cfg,log)
                     break
                 except (b.PlacementChanged,args.suite.PagesUnavailable) as err:
@@ -260,14 +263,16 @@ def main():
                     time.sleep(5)
             b.validate(row,task,n,[])
             check_run(folder,row,earlier)
+            if suite: suite.check(folder,row)
             tmp=folder/(tag+".partial")
             tmp.write_text(json.dumps(row,indent=2),encoding="utf-8")
             tmp.replace(folder/(tag+".json"))
             row=read_row(folder,job,cfg,checks,earlier)
+        if suite: suite.check(folder,row)
         rows.append(row)
-        if not opt.verify_only: prev.export(folder,"results",refs+rows,COLUMNS)
+        if not opt.verify_only: prev.export(folder,"results",refs+rows,suite.COLUMNS if suite else COLUMNS)
         log(f"OK {tag} {row['tok_s']} tok/s, {row['cache_base']} slots, {row['read_gb_tok']} GB/tok")
-    report=summary(refs+rows,opt.phase)
+    report=suite.summary(rows,opt.phase) if suite else summary(refs+rows,opt.phase)
     if not opt.verify_only:
         (folder/"summary.log").write_text(report+"\n",encoding="utf-8")
         if opt.phase=="probe":

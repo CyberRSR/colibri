@@ -41,7 +41,7 @@ def prompt_bytes(task):
     if task in ("cpp38","probe38"):
         from bench_kimi_k31_r38 import PROMPTS
         return PROMPTS[task]
-    if task == "context":
+    if task in ("context","long39"):
         from bench_kimi_k31_r31 import context_prompt
         return context_prompt()
     if task == "cpp":
@@ -210,7 +210,7 @@ def jobs(args):
 
 
 def reference(task, limit):
-    if task in ("cpp38","probe38"):
+    if task in ("cpp38","probe38","long39"):
         return None
     if task == "cpp":
         return cpp_reference(limit)
@@ -850,6 +850,8 @@ def execute(args, folder, job, cfg, tell):
     info = machine()
     tell(f"START {tag} {info}   engine log {log.name}")
     env = environment(args, cfg, folder, dump)
+    if env.pop("K39_WAVES",None)=="1":
+        env["K3_WAVE_TRACE"]=str(log.with_suffix(".waves"))
     if args.check_logits and "K3_CACHE_STATS" in cfg and task != "context":
         env["K3_CACHE_TRACE"] = str(log.with_suffix(".routes"))
     cmd = [str(args.exe), cfg.get("model_dir",str(args.model)), "--chat", "--prompt-file", str(prompt), "--ngen", str(limit)]

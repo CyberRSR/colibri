@@ -125,7 +125,7 @@ static void check_prefetch_queues(void){
     cache_unindex(&m,0,s); s->eid=-1;
     atomic_store(&s->state,K3S_READY);
     int candidate=0;
-    K31Prediction pending={0,&candidate,1,0,1};
+    K31Prediction pending={0,&candidate,1,0,1,0};
     k31_prefetch_issue(&m,&pending,1,16,0);
     CHECK(!g_io.waiting&&!pending.next&&pending.room==1,"overloaded queue took a prediction");
     for(int d=0;d<4;d++) g_io.qbytes[d]=0;
@@ -324,6 +324,44 @@ static void check_cache_balance(void){
     pair[0].pref=pair[1].busy=0;
     pair[1].used=0;
     CHECK(k31_heat_victim(&mock,0)==pair+1,"r37 retained an unused prediction");
+    /* No future routes, no disk. Cold demand should use ws[] without
+     * disturbing the victim's ownership, until the window fills. */
+    unsigned char prompt[16]={0};
+    p->prompt=prompt;
+    a->seed=1; a->decode=1; a->step=13;
+    mock.temp_slots=1;
+    int fresh[]={1,2},count[]={32,300};
+    k39_prompt_note(p,2,fresh,count);
+    CHECK(prompt[1]==32&&prompt[2]==255,"prompt counters wrapped");
+    last[0]=12; heat[0]=16; last[2]=0; heat[2]=0;
+    pair[0].scale_bits=2;
+#if defined(_WIN64) && defined(K31_ZEN4_KERNELS)
+    k34.bits[0][2]=4;
+#endif
+    int n=0;
+    mock.ws[0].busy=1;
+    CHECK(k39_admit(&mock,0,2,1,pair,&n)==pair&&!n,"claimed busy temporary");
+    mock.ws[0].busy=0;
+    CHECK(k39_admit(&mock,0,2,1,pair,&n)==mock.ws&&n==1&&pair[0].eid==0,"cold admission");
+    CHECK(k39_admit(&mock,0,2,1,pair,&n)==pair&&a->bypass==1,"window overflow");
+    n=0;
+    CHECK(k39_admit(&mock,0,2,8,pair,&n)==pair&&!n,"high reuse demand bypassed");
+    CHECK(k39_value(a,p,2,2,4)>k39_value(a,p,2,2,2),"record size ignored");
+    mock.c.n_layers=1; mock.c.n_experts=16;
+    k39_prompt_reset(&mock);
+    CHECK(!prompt[1]&&!prompt[2],"prompt carried across requests");
+    int fed[]={4,2},extend[]={4,2,3},change[]={4,3,3};
+    mock.kvp.fed=fed; mock.kvp.len=2; mock.kvp.cap=2;
+    a->seed=2; a->carry=1;
+    k39_prompt_carry(&mock,change,3);
+    CHECK(!a->carry&&!prompt[0],"new request inherited unrelated history");
+    a->carry=1;
+    k39_prompt_carry(&mock,extend,3);
+    CHECK(!a->carry&&prompt[0]==8,"continuation lost bounded heat");
+    k39_prompt_reset(&mock);
+    mock.kvp.tainted=1; a->carry=1;
+    k39_prompt_carry(&mock,extend,3);
+    CHECK(!a->carry&&!prompt[0],"tainted prefix reused");
     free(a);
 }
 

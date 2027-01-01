@@ -49,7 +49,7 @@ def reader(dll, path, slot, cap, barrier, stop, counter):
                 raise ValueError(f"Short read on {path.drive}")
             counter[slot] += SIZE
             if cap:
-                due = start + counter[slot]*WORKERS/(cap*1e9)
+                due = start + counter[slot]*len(counter)/(cap*1e9)
                 stop.wait(max(0, due-time.perf_counter()))
     except BaseException:
         barrier.abort()
@@ -75,20 +75,21 @@ def stream(exe, large):
     return float(match[2])
 
 
-def series(exe, paths, target, large, runs=5):
-    counts = [0]*WORKERS
+def series(exe, paths, target, large, runs=5, per_disk=4):
+    workers = len(paths)*per_disk
+    counts = [0]*workers
     stop = threading.Event()
-    barrier = threading.Barrier(WORKERS+1)
+    barrier = threading.Barrier(workers+1)
     jobs = []
-    with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         try:
             if target:
                 dll = api()
                 dll.GetCurrentThread.restype = wt.HANDLE
                 dll.SetThreadAffinityMask.argtypes = [wt.HANDLE, ct.c_size_t]
                 dll.SetThreadAffinityMask.restype = ct.c_size_t
-                jobs = [pool.submit(reader, dll, paths[i//4], i, max(0,target),
-                                    barrier, stop, counts) for i in range(WORKERS)]
+                jobs = [pool.submit(reader, dll, paths[i//per_disk], i, max(0,target),
+                                    barrier, stop, counts) for i in range(workers)]
                 barrier.wait(15)
                 time.sleep(.25)
             before = counts.copy()
@@ -103,7 +104,7 @@ def series(exe, paths, target, large, runs=5):
     if target and min(read)<=0:
         raise ValueError("A reader made no progress")
     return [statistics.median(ram), round(sum(read),3),
-            *(round(sum(read[i:i+4]),3) for i in range(0,WORKERS,4)), round(elapsed,3)]
+            *(round(sum(read[i:i+per_disk]),3) for i in range(0,workers,per_disk)), round(elapsed,3)]
 
 
 def main():
@@ -112,10 +113,30 @@ def main():
     parser.add_argument("--exe", type=Path, default=b.ENGINE/"test_k31_decode.exe")
     parser.add_argument("--model", type=Path, default=Path(r"E:\AI\Kimi-K3.1-Pro"))
     parser.add_argument("--mirrors", default=b.MIRRORS)
+    parser.add_argument("--compact", action="store_true", help="r39 E/F/C, vary concurrent readers")
     args = parser.parse_args()
     exe = args.exe.resolve()
     b.check_idle(exe.with_name("kimi_k3.exe"))
     dirs = [args.model.resolve()]+[Path(p).resolve() for p in args.mirrors.split(";")]
+    if args.compact:
+        import k38_pack
+        if [d.drive for d in dirs[:3]]!=["E:","F:","C:"]:
+            parser.error("Expected E/F/C compact banks")
+        paths = [d/k38_pack.FOLDER for d in dirs[:3]]
+        for path in paths:
+            k38_pack.validate(path)
+        stream(exe, 0)
+        cases = [(n,lp) for n in (0,2,3,4) for lp in (0,1)]
+        with args.output.open("x", encoding="utf-8", newline="") as fp:
+            out=csv.writer(fp)
+            out.writerow(["pass","readers","large","ram_gbs","ssd_gbs","E","F","C","seconds"])
+            for rep in range(1,5):
+                for n,lp in (cases if rep%2 else reversed(cases)):
+                    row=[rep,n,lp,*series(exe,[d/"hot.bin" for d in paths],-1 if n else 0,lp,per_disk=n or 1)]
+                    out.writerow(row)
+                    fp.flush()
+                    print(*row,flush=True)
+        return
     full.check_dirs(dirs)
     paths = [d/full.FOLDER/"hot.bin" for d in dirs]
     stream(exe, 0)
