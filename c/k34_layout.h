@@ -134,7 +134,7 @@ static inline __attribute__((always_inline)) void k34_rows(float *out,int stride
 }
 /* Compact tiles use the same dot products and FP32 reduction tree.
  * Specialize the scale width and row count outside the group loop.
- * Large prompt batches use the no-bias loop with bounded scratch. */
+ * Large batches need an external correction buffer or the no-bias loop. */
 static inline __attribute__((always_inline)) void k38_projection(
         float *y,float *up,int stride,const int8_t *xq,const float *xs,
         const uint8_t *tile,int n,int I,int rows,int bits,int bias_on,const int32_t *cached){
@@ -168,7 +168,7 @@ static void k38_block(float *y,float *up,int stride,const int8_t *xq,const float
                       const int32_t *bias){
     int group=(up?0:2*K38_GROUPS)+o*(I/32)*(up?2:1);
     const uint8_t *t=base+(size_t)group*(128+bits)/8;
-    if(decode&&n<=8&&k36_bias(n)){
+    if(decode?(n<=8&&k36_bias(n)):(bias!=NULL)){
         if(bits==2) k38_projection(y,up,stride,xq,xs,t,n,I,rows,2,1,bias);
         else k38_projection(y,up,stride,xq,xs,t,n,I,rows,4,1,bias);
     }else{

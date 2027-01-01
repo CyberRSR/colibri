@@ -21,6 +21,9 @@ extern "C" {
 #endif
 K3CU_API int k3cu_init(int device);
 K3CU_API size_t k3cu_free_bytes(void);
+/* At the prompt/decode boundary after all owners have joined. Keep the
+ * weights and state. Drop oversized scratch if KV needs the headroom. */
+K3CU_API size_t k3cu_trim40(void);
 /* Pinned host memory the device writes to directly; NULL when there is none. */
 K3CU_API void *k3cu_host_alloc(size_t bytes);
 /* Host memory the card reaches directly (cudaHostRegister): 1 when registered. A call whose host rows are
@@ -48,6 +51,16 @@ K3CU_API int k3cu_moe_expert(const uint8_t *bytes, const int *rows, int r, int p
 /* Kimi K3.1 Pro only. Invert K34T16V1 on device before the normal prompt kernels. */
 K3CU_API int k3cu_moe_tile16(const uint8_t *bytes, const int *rows, int r, int pair0, int tag);
 K3CU_API int k3cu_moe_scale24(const uint8_t *bytes, const int *rows, int r, int pair0, int tag, int bits);
+/* r40, compact only. The caller leases bytes AND row IDs until poll
+ * returns this tag or end drains all work, including failed submissions.
+ * 1 alternates two unpack inputs, 2 reads compact tiles directly,
+ * 3 adds two pinned host upload buffers to mode 2, 4 copies on
+ * the slot stream. */
+K3CU_API int k3cu_moe_submit40(const uint8_t *bytes, const int *rows, int r, int pair0, int tag, int bits, int mode);
+/* Optional prefix to mode 4. Up to five unordered, nonoverlapping 4 KiB
+ * aligned spans of one record. Same source lifetime as submit40. Submit
+ * requires complete coverage. Call end to discard an unfinished record. */
+K3CU_API int k3cu_moe_piece40(const uint8_t *bytes, size_t offset, size_t length, int tag, int bits);
 K3CU_API int k3cu_moe_poll(int *tags, int cap);
 /* wait: until the oldest expert in flight is complete; 1, or 0 when none is in flight. */
 K3CU_API int k3cu_moe_wait(void);
@@ -110,6 +123,9 @@ typedef struct {
     int rows, D, I, gs[3];
     float b1, b2;
 } K3cuShared;
+/* One prompt on resident weights. Same owner and buffers as k3cu_shared,
+ * separate from the small decode submit/finish pair. */
+K3CU_API int k3cu_shared_prompt40(const K3cuShared *job, const float *x, float *sd);
 K3CU_API int k3cu_shared_available(void);
 K3CU_API int k3cu_shared_submit(const K3cuShared *job, const float *x);
 K3CU_API int k3cu_shared_finish(float *sd);

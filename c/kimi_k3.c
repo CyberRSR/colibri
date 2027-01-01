@@ -116,6 +116,17 @@
  *   K3_PROMPT_HEAT=0..2    seed from this prompt, optionally retain a live extension
  *   K3_IO_PACE=0..2        r38, ready-work prefetch, or also coalesce demand reads
  *   K3_PROMPT_ORDER=0..2   r38, CUDA largest ready first, also CPU smallest first
+ *   K3_UPLOAD=0..4         synchronous, two inputs, packed, staged packed, slot stream
+ *   K3_UPLOAD_ROWS=0..12   minimum routed rows per CUDA prompt job
+ *   K3_UPLOAD_TAIL=0|1     avoid uploads that extend a layer's estimated finish
+ *   K3_PROMPT_CPU=1        reference with CPU routed prompt experts only
+ *   K3_PROMPT_CUTOFF=N     CPU routed experts up to N input rows per prompt step
+ *   K3_PROMPT_SHARED=1     resident shared experts on GPU in parallel with routed
+ *   K3_PROMPT_BIAS=0..2    reuse CPU corrections, 2 also prioritizes large jobs
+ *   K3_UPLOAD_PIECES=0..2  split popular reads, 2 starts upload before last part
+ *   K3_UPLOAD_ORDER=0..12  interleave this many popularity bands on read
+ *   K3_UPLOAD_WAKE=1       wake CPU workers directly on read completion
+ *   K3_DECODE_JOBS=0..2    hybrid experiment, first wave of a decode layer
  *   K3_WAVE_TRACE=path     optional per-wave decode measurements (CLI)
  *   K3_TILE_FULL=SHA256  verified full r35 tile16 or r38 2/4-bit scale bank
  *   K3_SCALE_BIAS=1      reuse VNNI corrections within a compact decode wave
@@ -346,6 +357,8 @@ typedef struct { int eid; uint8_t *buf, *base; uint64_t used; int pinned;
                  int pref;            /* read ahead by the prefetcher, not asked for yet */
                  int qd[ST_MAX_MIR+1]; unsigned qp[ST_MAX_MIR+1]; /* drive and queue position per piece */
                  int qtotal, qparts, qpref; /* pieces issued, unfinished, still in prefetch queues (g_io.mx) */
+                 _Atomic unsigned landed;  /* compact prompt pieces safe for an early copy */
+                 uint32_t lo40[ST_MAX_MIR+1], nb40[ST_MAX_MIR+1];
                  int qalloc;          /* a reader making base for the pieces (g_io.mx) */
                  double qstart, qprev; /* submission and preceding completion (stats, g_io.mx) */
                  int busy;           /* the MoE step being computed still needs it (k3_moe_waves) */
@@ -4519,6 +4532,7 @@ static void k3_io_unqueue(Slot *s){
 static void k31_drive_sample(K31Drive *v,int64_t nb,double seconds){
     k31_rate_sample(v,nb,seconds,v->readers,0);
 }
+static int split40, schedule40, wake40;
 static void *k3_io_main(void *arg){
     K3IoArg a=*(K3IoArg*)arg;
     k31_bind_reader();
@@ -4579,6 +4593,10 @@ static void *k3_io_main(void *arg){
         if(g_io.depth[d]<g_io.speed[d].readers) pthread_cond_signal(&g_io.capacity[d]);
         g_io.rbytes[d]+=(double)j.nb; g_io.rcount[d]++; g_io.qbytes[d]-=(double)j.nb;
         if(--g_io.ract[d]==0) g_io.rbusy[d]+=now_s()-g_io.ron[d];
+        if(split40==2&&piece&&j.s->scale_bits&&j.s->nb40[0]){
+            atomic_fetch_or_explicit(&j.s->landed,1u<<(j.part-1),memory_order_release);
+            pthread_cond_broadcast(&g_io.done);
+        }
         if(--j.s->qparts>0) continue;
         if(j.part){   /* all pieces landed */
             const ERef *er=&a.m->eref[(int64_t)j.li*a.m->c.n_experts+j.eid];
@@ -4851,6 +4869,10 @@ static int k3_io_room(int d, int p, unsigned need){
 static void k3_io_submit_left(Model *m, Slot *s, int li, int eid, int prefetch,int left){
     if(!g_io.started) k3_io_start(m);
     s->tile=s->scale_bits=s->short_page=0;
+    if(split40){
+        s->nb40[0]=0;
+        atomic_store_explicit(&s->landed,0,memory_order_relaxed);
+    }
     if(!g_io.nth){
         expert_read_h(m,li,eid,s,NULL);
         atomic_store_explicit(&s->state,K3S_READY,memory_order_release);
@@ -4860,7 +4882,8 @@ static void k3_io_submit_left(Model *m, Slot *s, int li, int eid, int prefetch,i
     int fi=er->fi[0];
     const int p=prefetch?1:0;
     const int nrep=(g_k3_mirror_on&&fi>=0&&er->contig&&!m->gx&&g_io.nth>1)?g_k3_mnrep[fi]:0;
-    const int whole=g_k3_io_whole||!g_k3_mirror_full;   /* a large step's read, or copies of some files only */
+    const int split=left<0&&split40&&k38_compact&&g_k3_mirror_full;
+    const int whole=(g_k3_io_whole&&!split)||!g_k3_mirror_full;
     int nway=(nrep>0&&!whole)?nrep+1:1;                 /* a cut read's pieces: one per drive */
     int drv[K3_MIRROR_MAX+1];                           /* each piece's device */
     drv[0]=fi>=0?g_io.drive_of[fi]:0;
@@ -4901,7 +4924,7 @@ static void k3_io_submit_left(Model *m, Slot *s, int li, int eid, int prefetch,i
         const int adjusted=g_io.adapt&&k31_drive_cuts(fi,drv,nway,dlen,cut);
         if(!adjusted) for(int k=0;k<=nway;k++) cut[k]=k3_mirror_cut(fi,dlen,k);
         if(g_io.align64) k31_align_start(a0,cut,nway,g_io.align64-1);
-        if(!prefetch&&adjusted){
+        if(!prefetch&&adjusted&&!split){
             int horizon=left;
             K31Cache *a=m->cache_ctl;
             if(a&&a->pace==2&&a->decode&&g_io.hybrid&&left<g_io.hybrid&&
@@ -4961,6 +4984,7 @@ static void k3_io_submit_left(Model *m, Slot *s, int li, int eid, int prefetch,i
         }
         const unsigned qp=g_io.tail[d][p];
         const int64_t offset=k31_piece_offset(cut,nway,k,lo);
+        if(split&&nway>1){ s->lo40[k]=(uint32_t)offset; s->nb40[k]=(uint32_t)nb; }
         g_io.q[d][p][g_io.tail[d][p]++%K3_IOQ]=(K3IoJob){s,li,eid,part,nb,offset};
         lo+=nb;
         g_io.qbytes[d]+=(double)nb;
@@ -5568,6 +5592,24 @@ static int k31_small_wave(const Model *m, const int *cnt, int nu){
 #include "k37_situ.h"
 #include "k37_pair.h"
 #include "k31_wave.h"
+/* Compact prompt CPU workers. Reserve only the active wave's pairs.
+ * The gate workers also publish disjoint, aligned down corrections at
+ * the existing barrier, before the next projection reads them. */
+static int prompt40;
+static unsigned long long corrected40;
+#ifdef K37_SITU8
+typedef struct { int32_t *gate,*down; } K40Correction;
+static _Thread_local int32_t *scratch40;
+static _Thread_local size_t room40;
+static int32_t *k40_corrections(size_t bytes){
+    if(bytes>room40){
+        int32_t *p=realloc(scratch40,bytes);
+        if(!p) return NULL;
+        scratch40=p; room40=bytes;
+    }
+    return scratch40;
+}
+#endif
 /* One wave: the experts wave[0..nw) of the step (union indices), resident in sl[], over
  * their pairs [first[j], first[j]+cnt[j]). XQ/XS: the pairs' quantized inputs (K3_IDOT),
  * else XF their float inputs; G [pairs][MI] the SiTU products (NULL when quantized in
@@ -5635,10 +5677,29 @@ static void k3_wave_inputs(Model *m, const int *wave, int nw, Slot *const *sl, c
      * independent and the implicit gate barrier publishes every block. */
     int fused=0;
 #ifdef K37_SITU8
+    K40Correction corrections[16];
+    int reuse=0;
     fused=(k37_fast&32)&&k34_full_mode&&GQ&&GS&&XQ&&XS&&MI==3072&&LT==3584;
     if(fused){
         for(int i=0;i<nw;i++) if(sl[wave[i]]->tile!=16){ fused=0; break; }
         if(fused) for(int i=0;i<nw;i++) k34.fused_rows+=cnt[wave[i]];
+        if(fused&&prompt40&&k38_compact&&nw<=16&&!k34.decode){
+            size_t pairs=0;
+            for(int i=0;i<nw;i++) pairs+=cnt[wave[i]];
+            int32_t *at=k40_corrections(pairs*(LT+MI));
+            if(at){
+                for(int i=0;i<nw;i++){
+                    int j=wave[i];
+                    corrections[i].gate=at;
+                    k37_correct(at,XQ+(size_t)first[j]*LT,cnt[j]*gb1);
+                    at+=(size_t)cnt[j]*LT/4;
+                    corrections[i].down=at;
+                    at+=(size_t)cnt[j]*MI/4;
+                }
+                reuse=1;
+                corrected40+=pairs;
+            }
+        }
     }
 #endif
     #pragma omp parallel for schedule(dynamic,1)
@@ -5653,8 +5714,12 @@ static void k3_wave_inputs(Model *m, const int *wave, int nw, Slot *const *sl, c
         float *sg=k3_task_scratch((size_t)2*r*rows), *su=sg+(size_t)r*rows;
 #ifdef K31_ZEN4_KERNELS
         if(sl[j]->scale_bits){
+            const int32_t *bias=NULL;
+#ifdef K37_SITU8
+            if(reuse) bias=corrections[task/upb].gate;
+#endif
             k38_block(sg,su,rows,XQ+(size_t)first[j]*LT,XS+(size_t)first[j]*gb1,w1p,
-                      r,LT,rows,o0,sl[j]->scale_bits,0,NULL);
+                      r,LT,rows,o0,sl[j]->scale_bits,0,bias);
         }else if(sl[j]->tile){
             const uint8_t *t=w1p+(size_t)o0*gb1*34;
             k34_block(sg,rows,XQ+(size_t)first[j]*LT,XS+(size_t)first[j]*gb1,t,r,LT,rows,16,2);
@@ -5678,6 +5743,9 @@ static void k3_wave_inputs(Model *m, const int *wave, int nw, Slot *const *sl, c
 #endif
                 for(int k=0;k<rows;k++) dst[k]=situf_(sg[(size_t)i*rows+k],su[(size_t)i*rows+k],b1,b2);
             if(fused) mxfp4_qx(dst,1,rows,GQ+at,GS+at/32);
+#ifdef K37_SITU8
+            if(reuse) k37_correct(corrections[task/upb].down+((size_t)i*MI+o0)/4,GQ+at,rows/32);
+#endif
         }
         if(sample) k31_task_time(t,2ULL*rows*LT*r,0);
     }
@@ -5704,8 +5772,12 @@ static void k3_wave_inputs(Model *m, const int *wave, int nw, Slot *const *sl, c
         float *sy=fused?Y+(size_t)first[j]*LT+o0:k3_task_scratch((size_t)r*rows);
 #ifdef K31_ZEN4_KERNELS
         if(sl[j]->scale_bits){
+            const int32_t *bias=NULL;
+#ifdef K37_SITU8
+            if(reuse) bias=corrections[task/dnb].down;
+#endif
             k38_block(sy,NULL,fused?LT:rows,GQ+(size_t)first[j]*MI,GS+(size_t)first[j]*gb2,
-                      sl[j]->buf,r,MI,rows,o0,sl[j]->scale_bits,0,NULL);
+                      sl[j]->buf,r,MI,rows,o0,sl[j]->scale_bits,0,bias);
         }else if(sl[j]->tile){
             const uint8_t *t=sl[j]->buf+2*(m->e_w1p+m->e_w1s)+(size_t)o0*gb2*17;
             k34_block(sy,fused?LT:rows,GQ+(size_t)first[j]*MI,GS+(size_t)first[j]*gb2,t,r,MI,rows,16,1);
@@ -5762,7 +5834,9 @@ static void k3_waves_take(Model *m, int li, K3Waves *w){
         if(s==v) cache_index(m,li,s);
         w->sl[jj]=s;
         if(m->n_dem_li) m->n_dem_li[li]++;
-        k3_io_submit_left(m,s,li,w->uids[jj],0,w->nm-w->next);
+        /* -1 forces the same split in both arms of the pieces test. */
+        int split=split40&&!k34.decode&&g_k3_io_whole&&w->pcnt[jj]>=32;
+        k3_io_submit_left(m,s,li,w->uids[jj],0,split?-1:w->nm-w->next);
         m->ebytes+=k38_length(m,s);
     }
 }
@@ -5965,6 +6039,21 @@ static void k3_waves_issue(Model *m, int li, int nu, const int *uids,
             free(dr); free(key);
         }
     }
+    if(schedule40&&nm>1&&g_k3_io_whole&&!k34.decode){
+        /* Spread large and small jobs over the ready window. Only the
+         * miss list changes, not the router or the reduction order. */
+        int *order=malloc((size_t)nm*sizeof(int));
+        if(!order){ fprintf(stderr,"OOM read order\n"); exit(1); }
+        for(int i=0;i<nm;i++){
+            int j=i;
+            while(j&&pcnt[order[j-1]]<pcnt[miss[i]]){ order[j]=order[j-1]; j--; }
+            order[j]=miss[i];
+        }
+        int groups=(nm+schedule40-1)/schedule40;
+        int at=0;
+        for(int i=0;i<groups;i++) for(int j=i;j<nm;j+=groups) miss[at++]=order[j];
+        free(order);
+    }
     if(m->cache_ctl&&m->cache_ctl->decode&&m->cache_ctl->pace){
         for(int j=0;j<nu;j++) if(w->sl[j]&&slot_ready(w->sl[j])) w->prediction.ready++;
         m->cache_ctl->ready=w->prediction.ready;
@@ -5987,6 +6076,11 @@ static void k3_waves_issue(Model *m, int li, int nu, const int *uids,
  * experts itself. Every pair's output lands in one pinned buffer, and the weighted sums run
  * as before, in the union's order. K3_GPU_EXPERTS=0 keeps every expert on the CPU. */
 static float *g_k3g_Y; static size_t g_k3g_Ycap;   /* the pairs' outputs, pinned, kept from step to step */
+static struct {
+    int limit,failed;
+    unsigned long long waves,jobs,rows,weights,inputs,outputs;
+    double submit,wait;
+} hybrid40;
 static _Atomic int *g_k3g_claim, *g_k3g_avail; static int g_k3g_cap;
 static struct {
     pthread_t th; int started, posted;
@@ -5996,7 +6090,12 @@ static struct {
     int left;                              /* the step's experts not done, under mx */
     _Atomic int stop, fail, running;
     unsigned long long gpu, cpu;           /* experts computed by each, every step */
-    int order;
+    int order, upload, min_rows, tail, cpu_only, cutoff, shared;
+    unsigned long long resident, resident_rows, resident_missed;
+    unsigned cpu_layers, turn_start;
+    unsigned generation;
+    unsigned long long below, avoided, last_rows, partial, parts;
+    double transfer, cpu_per, cpu_elapsed;
     unsigned long long assigned_rows, assigned_jobs;
 } g_k3g={ .mx=PTHREAD_MUTEX_INITIALIZER, .go=PTHREAD_COND_INITIALIZER, .ev=PTHREAD_COND_INITIALIZER };
 static void k3g_init(Model *m){
@@ -6019,7 +6118,30 @@ static void k3g_init(Model *m){
     }
     if(getenv("K3_GPU_MIN_ROWS")){ g_k3g_min_rows=atoi(getenv("K3_GPU_MIN_ROWS")); if(g_k3g_min_rows<1) g_k3g_min_rows=1; }
     if(getenv("K3_GPU_CPU_WAVE")){ g_k3g_cpu_wave=atoi(getenv("K3_GPU_CPU_WAVE")); if(g_k3g_cpu_wave<0) g_k3g_cpu_wave=0; }
-    if(k38_compact) g_k3g.order=k31_option("K3_PROMPT_ORDER",2);
+    if(k38_compact){
+        g_k3g.order=k31_option("K3_PROMPT_ORDER",2);
+        g_k3g.upload=k31_option("K3_UPLOAD",4);
+        g_k3g.min_rows=k31_option("K3_UPLOAD_ROWS",12);
+        g_k3g.tail=k31_option("K3_UPLOAD_TAIL",1);
+        g_k3g.cpu_only=k31_option("K3_PROMPT_CPU",1);
+        g_k3g.cutoff=k31_option("K3_PROMPT_CUTOFF",65536);
+        g_k3g.shared=k31_option("K3_PROMPT_SHARED",1);
+        split40=k31_option("K3_UPLOAD_PIECES",2);
+        schedule40=k31_option("K3_UPLOAD_ORDER",12);
+        wake40=k31_option("K3_UPLOAD_WAKE",1);
+        hybrid40.limit=k31_option("K3_DECODE_JOBS",2);
+        prompt40=k31_option("K3_PROMPT_BIAS",2);
+        if(split40&&(!g_k3g.order||g_k3g.upload!=4||g_k3g.cpu_only)){
+            fprintf(stderr,"K3_UPLOAD_PIECES needs ordered GPU mode 4\n"); exit(2);
+        }
+        if((g_k3g.min_rows||g_k3g.tail)&&(!g_k3g.order||g_k3g_cpu_wave<1)){
+            fprintf(stderr,"K3_UPLOAD_ROWS and K3_UPLOAD_TAIL require ordered jobs and CPU workers\n"); exit(2);
+        }
+        fprintf(stderr,"[K40] upload=%d min_rows=%d tail=%d cpu_only=%d\n",
+                g_k3g.upload,g_k3g.min_rows,g_k3g.tail,g_k3g.cpu_only);
+        fprintf(stderr,"[K40-QUEUE] pieces=%d order=%d wake=%d wave=%d\n",split40,schedule40,wake40,g_k3g_cpu_wave);
+        fprintf(stderr,"[K40-POLICY] cutoff=%d resident=%d bias=%d decode=%d\n",g_k3g.cutoff,g_k3g.shared,prompt40,hybrid40.limit);
+    }
     g_k3g_on=1;
     fprintf(stderr,"[K3-CUDA] experts: a prompt step's routed experts (steps of %d rows or more) on GPU %d beside the CPU, "
             "the CPU's bytes (K3_GPU_EXPERTS=0: the CPU's alone)\n",g_k3g_min_rows,dev);
@@ -6051,27 +6173,67 @@ static void k3g_nap(void){
  * the bytes. A stale selection costs one retry, never a lost task. */
 static int k39_gpu_claim(K3Waves *w,int scan){
     for(;;){
-        int best=-1;
+        int best=-1,work=0,small=0;
         for(int k=0;k<w->nu;k++){
             int j=(scan+k)%w->nu;
-            if(best>=0&&w->pcnt[j]<=w->pcnt[best]) continue;
-            if(atomic_load_explicit(&g_k3g_avail[j],memory_order_acquire)&&
-               !atomic_load_explicit(&g_k3g_claim[j],memory_order_relaxed)&&slot_ready(w->sl[j]))
-                best=j;
+            if(!g_k3g.tail&&best>=0&&w->pcnt[j]<=w->pcnt[best]) continue;
+            if(atomic_load_explicit(&g_k3g_claim[j],memory_order_relaxed)) continue;
+            work+=w->pcnt[j];
+            if(w->pcnt[j]<g_k3g.min_rows){ small=1; continue; }
+            if((best<0||w->pcnt[j]>w->pcnt[best])&&
+               atomic_load_explicit(&g_k3g_avail[j],memory_order_acquire)&&
+               (slot_ready(w->sl[j])||(split40==2&&atomic_load_explicit(&w->sl[j]->landed,memory_order_acquire)))) best=j;
+        }
+        if(best<0&&small) g_k3g.below++;
+        if(best>=0&&g_k3g.tail&&g_k3g.cpu_per>0&&work*g_k3g.cpu_per<g_k3g.transfer){
+            g_k3g.avoided++;
+            return -1;
         }
         int z=0;
         if(best<0||atomic_compare_exchange_strong(&g_k3g_claim[best],&z,2)) return best;
     }
 }
+/* Only after winning the claim. Each reader publishes the bytes in its
+ * own range. Do not start a kernel until the full record passes CRC. */
+static int k40_pieces(Slot *s,int tag){
+    unsigned copied=0,all=(1u<<s->qtotal)-1;
+    while(copied!=all){
+        pthread_mutex_lock(&g_io.mx);
+        unsigned arrived;
+        while(!(arrived=(atomic_load_explicit(&s->landed,memory_order_acquire)&~copied)))
+            pthread_cond_wait(&g_io.done,&g_io.mx);
+        pthread_mutex_unlock(&g_io.mx);
+        for(int i=0;i<s->qtotal;i++) if(arrived&(1u<<i)){
+            if(!k3cu_moe_piece40(s->base,s->lo40[i],s->nb40[i],tag,s->scale_bits)) return 0;
+            g_k3g.parts++;
+        }
+        copied|=arrived;
+    }
+    pthread_mutex_lock(&g_io.mx);
+    while(!slot_ready(s)) pthread_cond_wait(&g_io.done,&g_io.mx);
+    pthread_mutex_unlock(&g_io.mx);
+    g_k3g.partial++;
+    return 1;
+}
 static void k3g_feed(void){
     Model *m=g_k3g.m; K3Waves *w=g_k3g.w; int li=g_k3g.li, nu=w->nu;
     int inflight=0, scan=0, tags[64];
+    /* A step drains before the next one starts. Generation also rejects
+     * stale or duplicate completions before dereferencing a host slot. */
+    const int base=(int)((++g_k3g.generation&0x7fffu)<<16);
     for(;;){
         int n=k3cu_moe_poll(tags,64);
         if(n<0){ atomic_store(&g_k3g.fail,1); break; }
         if(n){
             pthread_mutex_lock(&g_k3g.mx);
-            for(int i=0;i<n;i++) k3g_done_locked(m,w,tags[i]);
+            for(int i=0;i<n;i++){
+                int j=tags[i]-base;
+                if((unsigned)j>=(unsigned)nu||w->done[j]||atomic_load(&g_k3g_claim[j])!=2){
+                    fprintf(stderr,"K40 unexpected CUDA completion\n"); _exit(2);
+                }
+                k3_ck_slot(m,w->sl[j],li,w->uids[j],j,"gpu finished");
+                k3g_done_locked(m,w,j);
+            }
             k3_waves_take(m,li,w); k3g_publish(w);
             pthread_cond_broadcast(&g_k3g.ev);
             pthread_mutex_unlock(&g_k3g.mx);
@@ -6086,15 +6248,24 @@ static void k3g_feed(void){
         }
         if(j>=0){
             scan=j+1;
+            const double start=g_k3g.tail?now_s():0;
+            if(split40==2&&!slot_ready(w->sl[j])&&!k40_pieces(w->sl[j],base+j)){
+                atomic_store(&g_k3g.fail,1); break;
+            }
             k3_ck_slot(m,w->sl[j],li,w->uids[j],j,"gpu takes");
             int bits=w->sl[j]->scale_bits;
-            int ok=bits?k3cu_moe_scale24(w->sl[j]->buf,w->poslist+w->pfirst[j],
-                w->pcnt[j],w->pfirst[j],j,bits):(w->sl[j]->tile?k3cu_moe_tile16:k3cu_moe_expert)(
-                w->sl[j]->buf,w->poslist+w->pfirst[j],w->pcnt[j],w->pfirst[j],j);
+            const int *rows=w->poslist+w->pfirst[j];
+            const uint8_t *bytes=w->sl[j]->buf;
+            int ok=bits&&g_k3g.upload?k3cu_moe_submit40(bytes,rows,w->pcnt[j],w->pfirst[j],base+j,bits,g_k3g.upload):
+                bits?k3cu_moe_scale24(bytes,rows,w->pcnt[j],w->pfirst[j],base+j,bits):
+                (w->sl[j]->tile?k3cu_moe_tile16:k3cu_moe_expert)(bytes,rows,w->pcnt[j],w->pfirst[j],base+j);
             if(ok!=1){
                 atomic_store(&g_k3g.fail,1); break;
             }
-            k3_ck_slot(m,w->sl[j],li,w->uids[j],j,"gpu copied");
+            if(g_k3g.tail){
+                double cost=fmin(.010,fmax(.00065,now_s()-start));
+                g_k3g.transfer+=.125*(cost-g_k3g.transfer);
+            }
             if(g_k3g.order){ g_k3g.assigned_jobs++; g_k3g.assigned_rows+=w->pcnt[j]; }
             inflight++;
             continue;
@@ -6103,7 +6274,7 @@ static void k3g_feed(void){
         if(inflight){ if(k3cu_moe_wait()<0){ atomic_store(&g_k3g.fail,1); break; } continue; }
         k3g_nap();
     }
-    if(!k3cu_moe_end()) atomic_store(&g_k3g.fail,1);
+    if(k3cu_moe_end()!=1) atomic_store(&g_k3g.fail,1);
 }
 static void *k3g_main(void *arg){
     (void)arg;
@@ -6119,11 +6290,10 @@ static void *k3g_main(void *arg){
     }
     return NULL;
 }
-/* The step's experts handed to the feeder too: 1, or 0 when the device cannot take them
- * (the CPU then computes every one). zq/zs: the step's rows, quantized (mxfp4_qx). */
-static int k3g_begin(Model *m, int li, K3Waves *w, const int8_t *zq, const float *zs, int nrows){
+/* The feeder must be idle. Output memory belongs to this layer until end. */
+static int k40_begin(Model *m,K3Waves *w,const int8_t *zq,const float *zs,int nrows){
     Cfg *c=&m->c;
-    int LT=c->latent, MI=c->moe_inter, nu=w->nu;
+    int LT=c->latent, MI=c->moe_inter;
     size_t need=(size_t)w->tot*LT*sizeof(float);
     if(need>g_k3g_Ycap){
         k3cu_host_free(g_k3g_Y); g_k3g_Ycap=0;
@@ -6132,6 +6302,23 @@ static int k3g_begin(Model *m, int li, K3Waves *w, const int8_t *zq, const float
         if(!g_k3g_Y){ fprintf(stderr,"[K3-CUDA] experts: no %.2f GB of pinned memory for a step's outputs: the CPU's step\n",cap/1e9); return 0; }
         g_k3g_Ycap=cap;
     }
+    if(g_k3_check) k3_ck_canary(g_k3g_Y,(size_t)w->tot*LT);
+    size_t off[6]={0,(size_t)m->e_w1p,(size_t)(m->e_w1p+m->e_w1s),(size_t)(m->e_w1p+m->e_w1s+m->e_w2p),
+                   (size_t)(m->e_w1p+m->e_w1s+m->e_w2p+m->e_w2s),(size_t)(m->e_w1p+m->e_w1s+m->e_w2p+m->e_w2s+m->e_w1p)};
+    size_t eb=off[5]+(size_t)m->e_w1s;
+    return k3cu_moe_begin(zq,zs,nrows,LT,MI,c->situ_b1,c->situ_b2,eb,off,g_k3g_Y,w->tot);
+}
+/* The step's experts handed to the feeder too: 1, or 0 when the device cannot take them
+ * (the CPU then computes every one). zq/zs: the step's rows, quantized (mxfp4_qx). */
+static int k3g_begin(Model *m, int li, K3Waves *w, const int8_t *zq, const float *zs, int nrows){
+    int nu=w->nu;
+    if(g_k3g.cpu_only||nrows<=g_k3g.cutoff){ g_k3g.cpu_layers++; return 0; }
+    if(nu>65535) return 0;
+    if(g_k3g.tail){
+        g_k3g.last_rows=g_k3g.assigned_rows;
+        g_k3g.cpu_elapsed=0;
+        if(!g_k3g.transfer) g_k3g.transfer=.002;
+    }
     if(nu>g_k3g_cap){
         free(g_k3g_claim); free(g_k3g_avail);
         g_k3g_claim=malloc((size_t)nu*sizeof(*g_k3g_claim)); g_k3g_avail=malloc((size_t)nu*sizeof(*g_k3g_avail));
@@ -6139,11 +6326,7 @@ static int k3g_begin(Model *m, int li, K3Waves *w, const int8_t *zq, const float
         g_k3g_cap=nu;
     }
     for(int j=0;j<nu;j++){ atomic_init(&g_k3g_claim[j],0); atomic_init(&g_k3g_avail[j],0); }
-    if(g_k3_check) k3_ck_canary(g_k3g_Y,(size_t)w->tot*LT);
-    size_t off[6]={0,(size_t)m->e_w1p,(size_t)(m->e_w1p+m->e_w1s),(size_t)(m->e_w1p+m->e_w1s+m->e_w2p),
-                   (size_t)(m->e_w1p+m->e_w1s+m->e_w2p+m->e_w2s),(size_t)(m->e_w1p+m->e_w1s+m->e_w2p+m->e_w2s+m->e_w1p)};
-    size_t eb=off[5]+(size_t)m->e_w1s;
-    if(!k3cu_moe_begin(zq,zs,nrows,LT,MI,c->situ_b1,c->situ_b2,eb,off,g_k3g_Y,w->tot)) return 0;
+    if(!k40_begin(m,w,zq,zs,nrows)) return 0;
     if(!g_k3g.started){
         if(pthread_create(&g_k3g.th,NULL,k3g_main,NULL)){ k3cu_moe_end(); return 0; }
         g_k3g.started=1;
@@ -6168,6 +6351,7 @@ static void k3g_run(Model *m, int li, K3Waves *w, const int8_t *zq, const float 
     if(idle) idle(ctx);   /* the shared experts first: the device and the reads go on meanwhile */
     for(;;){
         int nw=0, open=0;
+        unsigned long long seen=wake40?k3_io_seen():0;
         int small[16],ns=0;
         const int choose=g_k3g.order==2&&g_k3g_cpu_wave>0&&g_k3g_cpu_wave<=16;
         for(int j=0;j<nu;j++){
@@ -6192,6 +6376,14 @@ static void k3g_run(Model *m, int li, K3Waves *w, const int8_t *zq, const float 
         }
         if(nw){
             double t0=now_s();
+            if(prompt40==2){
+                /* Start long dynamic OpenMP tasks early. */
+                for(int a=1;a<nw;a++){
+                    int j=w->wave[a],b=a;
+                    while(b&&w->pcnt[w->wave[b-1]]<w->pcnt[j]){ w->wave[b]=w->wave[b-1]; b--; }
+                    w->wave[b]=j;
+                }
+            }
             for(int a=0;a<nw;a++){
                 int j=w->wave[a];
                 k3_ck_slot(m,w->sl[j],li,w->uids[j],j,"cpu takes");
@@ -6202,6 +6394,7 @@ static void k3g_run(Model *m, int li, K3Waves *w, const int8_t *zq, const float 
                 }
             }
             k3_wave(m,w->wave,nw,w->sl,w->pfirst,w->pcnt,XQ,XS,NULL,G,GQ,GS,Y);
+            if(g_k3g.tail) g_k3g.cpu_elapsed+=now_s()-t0;
             m->t_wave+=now_s()-t0; m->n_wave++;
             for(int a=0;a<nw;a++) k3_ck_slot(m,w->sl[w->wave[a]],li,w->uids[w->wave[a]],w->wave[a],"cpu done");
             pthread_mutex_lock(&g_k3g.mx);
@@ -6223,15 +6416,79 @@ static void k3g_run(Model *m, int li, K3Waves *w, const int8_t *zq, const float 
         if(!open) atomic_store(&g_k3g.stop,1);   /* every expert taken: the feeder ends once its own are done */
         struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts);
         ts.tv_nsec+=1000000; if(ts.tv_nsec>=1000000000){ ts.tv_sec++; ts.tv_nsec-=1000000000; }
-        pthread_cond_timedwait(&g_k3g.ev,&g_k3g.mx,&ts);
-        pthread_mutex_unlock(&g_k3g.mx);
+        if(open&&wake40&&g_io.nth){
+            pthread_mutex_unlock(&g_k3g.mx);
+            pthread_mutex_lock(&g_io.mx);
+            if(g_io.finished==seen) pthread_cond_timedwait(&g_io.done,&g_io.mx,&ts);
+            pthread_mutex_unlock(&g_io.mx);
+        }else{
+            pthread_cond_timedwait(&g_k3g.ev,&g_k3g.mx,&ts);
+            pthread_mutex_unlock(&g_k3g.mx);
+        }
         m->t_eload+=now_s()-t0;
     }
     atomic_store(&g_k3g.stop,1);
     pthread_mutex_lock(&g_k3g.mx);
     while(atomic_load(&g_k3g.running)) pthread_cond_wait(&g_k3g.ev,&g_k3g.mx);
     pthread_mutex_unlock(&g_k3g.mx);
+    if(g_k3g.tail&&!atomic_load(&g_k3g.fail)){
+        int cpu_rows=w->tot-(int)(g_k3g.assigned_rows-g_k3g.last_rows);
+        if(cpu_rows>0) g_k3g.cpu_per=g_k3g.cpu_elapsed/cpu_rows;
+    }
     if(atomic_load(&g_k3g.fail)){ fprintf(stderr,"[K3-CUDA] experts: the device failed; the CPU computes them from now on\n"); g_k3g_on=0; }
+}
+/* Decode experiment. Only the first ready wave, no borrowing or eviction
+ * of shared experts. The host owns the CUDA step here. All slots stay
+ * busy until both engines finish. Place GPU jobs at the wave's end. */
+static int k40_decode(Model *m,K3Waves *w,int nw,const int8_t *q,const float *scale,int n){
+    if(!n||nw<16||hybrid40.failed||atomic_load(&g_k3g.running)) return 0;
+    int count=0;
+    while(count<hybrid40.limit){
+        int best=-1;
+        for(int i=0;i<nw-count;i++){
+            int j=w->wave[i];
+            if(w->pcnt[j]>=2&&(best<0||w->pcnt[j]>w->pcnt[w->wave[best]])) best=i;
+        }
+        if(best<0) break;
+        int j=w->wave[best];
+        w->wave[best]=w->wave[nw-1-count];
+        w->wave[nw-1-count++]=j;
+    }
+    if(!count) return 0;
+    double t0=now_s();
+    if(!k40_begin(m,w,q,scale,n)){ hybrid40.failed=1; return 0; }
+    for(int i=nw-count;i<nw;i++){
+        int j=w->wave[i],p=w->pfirst[j];
+        if(!k3cu_moe_submit40(w->sl[j]->buf,w->poslist+p,w->pcnt[j],p,j,w->sl[j]->scale_bits,4)){
+            k3cu_moe_end(); hybrid40.failed=1; return 0;
+        }
+        hybrid40.inputs+=(size_t)w->pcnt[j]*sizeof(int);
+    }
+    hybrid40.inputs+=(size_t)n*m->c.latent*(32+sizeof(float))/32;
+    hybrid40.submit+=now_s()-t0;
+    return count;
+}
+static int k40_finish(Model *m,K3Waves *w,int first,int nw,float *Y){
+    double t0=now_s();
+    if(k3cu_moe_end()!=1){ hybrid40.failed=1; return 0; }
+    hybrid40.waves++;
+    for(int i=first;i<nw;i++){
+        int j=w->wave[i],n=w->pcnt[j];
+        size_t p=(size_t)w->pfirst[j]*m->c.latent,bytes=(size_t)n*m->c.latent*sizeof(float);
+        memcpy(Y+p,g_k3g_Y+p,bytes);
+        hybrid40.jobs++; hybrid40.rows+=n; hybrid40.outputs+=bytes;
+        hybrid40.weights+=k38_length(m,w->sl[j]);
+        /* K31 phase counts every logical weight once across both paths.
+         * Sampled CPU tasks and busy times still count CPU workers only. */
+        if(k31_cpu.stats){ k31_phase.experts++; k31_phase.bytes+=k38_length(m,w->sl[j]); }
+        if(k34.stats){
+            k34.tiled++;
+            if(w->sl[j]->scale_bits==2) k34.narrow++; else k34.wide++;
+            if(n==2) k34.two++; else k34.many++;
+        }
+    }
+    hybrid40.wait+=now_s()-t0;
+    return 1;
 }
 #endif
 /* K3_CHECK: a step's output rows, every one written (no canary left), and their hashes */
@@ -6294,7 +6551,7 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
     int8_t *XQ=NULL, *GQ=NULL; float *XS=NULL, *XF=NULL, *GS=NULL;
     K37Inputs direct={0};
 #ifdef COLI_K3_CUDA
-    int gpu=0; int8_t *zq_gpu=NULL; float *zs_gpu=NULL;
+    int gpu=0,decode40=0; int8_t *zq_gpu=NULL; float *zs_gpu=NULL;
 #endif
     if(idot){
         int maxt=0;
@@ -6310,6 +6567,10 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
             mxfp4_qx(Z+(size_t)s0*LT,maxt+1-s0<64?maxt+1-s0:64,LT,zq+(size_t)s0*LT,zs+(size_t)s0*gb1);
 #ifdef COLI_K3_CUDA
         if(g_k3g_on&&maxt+1>=g_k3g_min_rows&&k3g_begin(m,li,w,zq,zs,maxt+1)){ gpu=1; zq_gpu=zq; zs_gpu=zs; }
+        if(!gpu&&hybrid40.limit&&g_k3g_on&&k38_compact&&k34.decode&&g_k3g_min_rows>8&&
+           maxt<8&&LT==3584&&MI==3072&&!m->mux_rows&&k31_small_wave(m,pcnt,nu)){
+            decode40=maxt+1; zq_gpu=zq; zs_gpu=zs;
+        }
         if(!gpu)
 #endif
         {
@@ -6339,7 +6600,10 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
                     memcpy(XQ+(size_t)e*LT,zq+(size_t)poslist[e]*LT,(size_t)LT);
                     memcpy(XS+(size_t)e*gb1,zs+(size_t)poslist[e]*gb1,(size_t)gb1*sizeof(float));
                 }
-                k3_bfree(zq); k3_bfree(zs);
+#ifdef COLI_K3_CUDA
+                if(!decode40)
+#endif
+                { k3_bfree(zq); k3_bfree(zs); }
             }
         }
         m->t_qx+=now_s()-tq;
@@ -6383,7 +6647,20 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
         }
         double t0=now_s();
         for(int a=0;a<nw;a++) k3_ck_slot(m,w->sl[w->wave[a]],li,w->uids[w->wave[a]],w->wave[a],"cpu takes");
-        k3_wave_inputs(m,w->wave,nw,w->sl,pfirst,pcnt,XQ,XS,XF,G,GQ,GS,Y,direct.pos?&direct:NULL);
+        int cpu=nw;
+#ifdef COLI_K3_CUDA
+        if(decode40&&left==nu) cpu-=k40_decode(m,w,nw,zq_gpu,zs_gpu,decode40);
+        double started=cpu<nw?now_s():0;
+#endif
+        k3_wave_inputs(m,w->wave,cpu,w->sl,pfirst,pcnt,XQ,XS,XF,G,GQ,GS,Y,direct.pos?&direct:NULL);
+#ifdef COLI_K3_CUDA
+        if(cpu<nw){
+            double elapsed=now_s()-started;
+            if(!k40_finish(m,w,cpu,nw,Y))
+                k3_wave_inputs(m,w->wave+cpu,nw-cpu,w->sl,pfirst,pcnt,XQ,XS,XF,G,GQ,GS,Y,direct.pos?&direct:NULL);
+            else if(k31_cpu.stats) k31_phase.wall+=now_s()-t0-elapsed;
+        }
+#endif
         const double wave_time=now_s()-t0;
         if(trace){
             double done=k39_io_snapshot().done-io.done;
@@ -6442,6 +6719,9 @@ static void k3_waves_run(Model *m, int li, K3Waves *w, const float *Z, int strid
         }
     }
     free(w->prediction.order);
+#ifdef COLI_K3_CUDA
+    if(decode40&&!direct.pos){ k3_bfree(zq_gpu); k3_bfree(zs_gpu); }
+#endif
     if(idle) idle(ctx);   /* every expert was ready at once: nothing to hide it behind */
 #ifdef COLI_K3_CUDA
     if(g_k3_check) k3_ck_pairs(li,w,Y,LT,gpu);
@@ -6906,9 +7186,12 @@ static void k3_vk_report(const Model *m, const char *scope){
 #ifdef COLI_K3_CUDA
 /* A small K3.1 decode block can run on a resident triple while CPU waves
  * consume routed experts. Never submit to a prompt's GPU feeder here. */
-static int k31_shared_submit(Model *m, Moe *o, const float *x, int C){
-    if(!g_k31_shared||!g_k3_cuda_dense||!g_k3_cuda_exact||C<1||C>8||
-       (g_k3g_on&&C>=g_k3g_min_rows)||k3_omp_in_par()||!k3cu_shared_available()) return 0;
+static void k40_before_decode(void){
+    if(!k38_compact||!g_k3g_on||!g_k3g.shared) return;
+    size_t released=k3cu_trim40();
+    if(released) fprintf(stderr,"[K40-VRAM] released=%zu free=%zu\n",released,k3cu_free_bytes());
+}
+static int k40_shared_weights(Model *m,Moe *o,int C,K3cuShared *out){
     K3cuShared job={0};
     job.D=m->c.hidden; job.I=m->c.moe_inter*m->c.n_shared; job.rows=C;
     job.b1=m->c.situ_b1; job.b2=m->c.situ_b2;
@@ -6918,7 +7201,14 @@ static int k31_shared_submit(Model *m, Moe *o, const float *x, int C){
         if(!k32_on_card(w)||w->fmt!=4||w->I!=(i==2?job.I:job.D)||w->O!=(i==2?job.D:job.I)||
            k32_ptrs(w,&job.w[i],&job.s[i],&job.gs[i])!=4) return 0;
     }
-    return k3cu_shared_submit(&job,x);
+    *out=job;
+    return 1;
+}
+static int k31_shared_submit(Model *m, Moe *o, const float *x, int C){
+    if(!g_k31_shared||!g_k3_cuda_dense||!g_k3_cuda_exact||C<1||C>8||
+       (g_k3g_on&&C>=g_k3g_min_rows)||k3_omp_in_par()||!k3cu_shared_available()) return 0;
+    K3cuShared job;
+    return k40_shared_weights(m,o,C,&job)&&k3cu_shared_submit(&job,x);
 }
 /* Prompt shared experts with host weights, including their upload. */
 static int k3_shared_card_ok(const Model *m, const Moe *o, int C){
@@ -6937,14 +7227,20 @@ static float *k3_shared_card(Model *m, Moe *o, const float *x, int C){
 }
 /* K3_SHARED_PAR=0: a prompt step's shared experts on the step's own thread, before its waves */
 static int g_k3_shared_par=-1;
-typedef struct { Model *m; Moe *o; const float *x; int C; float *out, *sd; double t; } K3SharedTh;
+typedef struct {
+    Model *m; Moe *o; const float *x; int C; float *out, *sd; double t;
+    K3cuShared resident;
+} K3SharedTh;
 static void *k3_shared_th(void *p){
     K3SharedTh *j=p; const double t0=now_s();
     const Cfg *c=&j->m->c; const int shi=c->moe_inter*c->n_shared;
     const W *g=&j->o->sh_gate, *u=&j->o->sh_up, *d=&j->o->sh_down;
     /* into out: a block of the step's pool, registered with the card on a prompt step */
-    j->sd=j->out&&k3cu_shared(j->out,j->x,j->C,c->hidden,shi,g->q4,g->s,u->q4,u->s,g->gs,d->q4,d->s,d->gs,c->situ_b1,c->situ_b2)
-          ?j->out:NULL;
+    if(j->resident.rows)
+        j->sd=k3cu_shared_prompt40(&j->resident,j->x,j->out)?j->out:NULL;
+    else
+        j->sd=j->out&&k3cu_shared(j->out,j->x,j->C,c->hidden,shi,g->q4,g->s,u->q4,u->s,g->gs,d->q4,d->s,d->gs,c->situ_b1,c->situ_b2)
+              ?j->out:NULL;
     j->t=now_s()-t0;
     return NULL;
 }
@@ -7338,8 +7634,13 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
          * routed experts for the CPU, where it takes them while the card works */
         K3SharedJob sj={m,o,x,C,NULL};
 #ifdef COLI_K3_CUDA
-        K3SharedTh st={m,o,x,C,NULL,NULL,0.0}; pthread_t sth; int side=0;
-        if(!async_shared&&g_k3_shared_par&&k3_shared_card_ok(m,o,C)){
+        K3SharedTh st={.m=m,.o=o,.x=x,.C=C}; pthread_t sth; int side=0;
+        /* Look up device addresses on the owner thread. The three
+         * matrices and input stay live through the join below. */
+        int resident=g_k3g.shared&&g_k3g_on&&C>=g_k3g_min_rows&&C>=32&&
+                     g_k3_cuda_dense&&g_k3_cuda_exact&&!k34.decode&&!m->mux_rows&&
+                     k40_shared_weights(m,o,C,&st.resident);
+        if(!async_shared&&g_k3_shared_par&&(resident||k3_shared_card_ok(m,o,C))){
             st.out=k3_balloc((int64_t)C*c->hidden);
             side=!pthread_create(&sth,NULL,k3_shared_th,&st);
             if(!side){ k3_bfree(st.out); st.out=NULL; }
@@ -7361,6 +7662,10 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
         if(side){   /* NULL: the card failed, the CPU below */
             pthread_join(sth,NULL); m->t_shared+=st.t;
             if(st.sd){ sj.sd=st.sd; sd_pool=1; } else k3_bfree(st.out);
+        }
+        if(resident){
+            if(st.sd){ g_k3g.resident++; g_k3g.resident_rows+=C; }
+            else g_k3g.resident_missed++;
         }
 #else
         k3_waves_run(m,li,&wv,z,LT,u,k3_shared_job,&sj);
@@ -9485,6 +9790,15 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     k31_prefetch_stats_reset(m);
     K31Reads reply_reads; k31_reads(m,&reply_reads);
     k31_cache_begin(m,NULL);
+#ifdef COLI_K3_CUDA
+    if(g_k3g.shared||g_k3g.cutoff){
+        fprintf(stderr,"[K40-TURN] shared=%llu rows=%llu missed=%llu cpu_layers=%u gpu_layers=%u\n",
+                g_k3g.resident,g_k3g.resident_rows,g_k3g.resident_missed,g_k3g.cpu_layers,g_k3g.generation-g_k3g.turn_start);
+        g_k3g.turn_start=g_k3g.generation;
+        g_k3g.resident=g_k3g.resident_rows=g_k3g.resident_missed=g_k3g.cpu_layers=0;
+    }
+    k40_before_decode();
+#endif
     k34_begin();
     k32_start();
     k3d_stats_reset();
@@ -10051,8 +10365,14 @@ int main(int argc, char **argv){
 #ifdef COLI_K3_CUDA
     if(g_k3g.gpu) fprintf(stderr,"[K3-CUDA] experts: %llu of the prompt's routed experts on the GPU, %llu on the CPU; "
                           "%.0f GiB of the cache's slots pinned\n",g_k3g.gpu,g_k3g.cpu,g_k3p_used);
+    else if(g_k3g.cpu_layers) fprintf(stderr,"[K40-CPU] %.0f GiB of the cache's slots pinned\n",g_k3p_used);
+    if(g_k3g.shared||g_k3g.cutoff) fprintf(stderr,"[K40-SHARED] jobs=%llu rows=%llu missed=%llu cpu_layers=%u\n",
+        g_k3g.resident,g_k3g.resident_rows,g_k3g.resident_missed,g_k3g.cpu_layers);
     if(g_k3g.order) fprintf(stderr,"[K39-PROMPT] order=%d jobs=%llu rows=%llu\n",
         g_k3g.order,g_k3g.assigned_jobs,g_k3g.assigned_rows);
+    if(k38_compact) fprintf(stderr,"[K40-PROMPT] skipped=%llu tails=%llu layers=%u early=%llu parts=%llu\n",
+        g_k3g.below,g_k3g.avoided,g_k3g.generation,g_k3g.partial,g_k3g.parts);
+    if(prompt40) fprintf(stderr,"[K40-BIAS] mode=%d rows=%llu\n",prompt40,corrected40);
     k3cu_report();
 #endif
     if(g_k3ra_issued) fprintf(stderr,"[K3] read ahead: %llu experts in a pool of %d slots, %llu taken by their steps\n",
@@ -10094,6 +10414,9 @@ int main(int argc, char **argv){
         if(!waves){ perror("K3_WAVE_TRACE"); return 2; }
         fprintf(waves,"step,layer,left,ready,s1,s2,readers,outstanding_bytes,completed_bytes,compute_us,wait_us,ccd0,ccd1\n");
     }
+#ifdef COLI_K3_CUDA
+    k40_before_decode();
+#endif
     k34_begin();
     k32_start();
     k3d_stats_reset();
@@ -10180,6 +10503,10 @@ int main(int argc, char **argv){
     k31_io_report();
     k3d_report("run",ntok);
     k31_cpu_report(); k31_pages_report(&m); k31_disk_report(&m,"decode");
+#ifdef COLI_K3_CUDA
+    if(hybrid40.limit) fprintf(stderr,"[K40-DECODE] limit=%d failed=%d waves=%llu jobs=%llu rows=%llu weights=%llu inputs=%llu outputs=%llu submit_s=%.6f wait_s=%.6f\n",
+        hybrid40.limit,hybrid40.failed,hybrid40.waves,hybrid40.jobs,hybrid40.rows,hybrid40.weights,hybrid40.inputs,hybrid40.outputs,hybrid40.submit,hybrid40.wait);
+#endif
     k3_reuse_save(&m);
 #ifdef COLI_CUDA
     k3_cuda_report("run");

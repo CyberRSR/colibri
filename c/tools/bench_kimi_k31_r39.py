@@ -85,6 +85,9 @@ def check(folder,row):
         raise ValueError("Long input differs from verified r38 reference")
     log=path.read_text("utf8",errors="replace")
     gpu=re.findall(r"\[K3-CUDA\] experts: \d+ steps, (\d+) experts, (\d+) rows on the GPU; copying their bytes ([\d.]+)s",log)
+    if not gpu and (row.get("K3_PROMPT_CPU")=="1" or
+                    (0<row["prompt"]<=int(row.get("K3_PROMPT_CUTOFF",0)) and "[K40-CPU] 0 GiB" in log)):
+        gpu=[("0","0","0")]
     if len(gpu)!=1: raise ValueError("Missing prefill counters")
     jobs,n,seconds=gpu[0]
     activity=re.findall(r"\[K39-PROMPT\] order=(\d+) jobs=(\d+) rows=(\d+)",log)

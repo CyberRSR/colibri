@@ -203,7 +203,7 @@ def main(suite=None):
         p.error("Use --phase probe to run controlled depth probes")
     if opt.phase=="probe": names=[f"{n}-p{k}" for n in names for k in range(1,9)]
     jobs=list(schedule(names,opt.phase,opt.repeat))
-    checks=opt.phase not in ("speed","screen","prefill","long")
+    checks=opt.phase not in ("speed","screen","prefill","long","project")
     refs=prior(opt.reference,opt.phase)
     if set(names)&{r["profile"] for r in refs}: raise ValueError("Use different reference names")
     plan=dict(jobs=[list(j) for j in jobs],phase=opt.phase,checks=checks,model=str(opt.model.resolve()),

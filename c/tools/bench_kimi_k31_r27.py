@@ -38,6 +38,9 @@ def task_limits(version):
 
 
 def prompt_bytes(task):
+    if task in ("mid40","half40","wide40"):
+        from bench_kimi_k31_r31 import context_prompt
+        return context_prompt({"mid40":18,"half40":56,"wide40":127}[task])
     if task in ("cpp38","probe38"):
         from bench_kimi_k31_r38 import PROMPTS
         return PROMPTS[task]
@@ -210,7 +213,7 @@ def jobs(args):
 
 
 def reference(task, limit):
-    if task in ("cpp38","probe38","long39"):
+    if task in ("cpp38","probe38","long39","wide40","half40","mid40"):
         return None
     if task == "cpp":
         return cpp_reference(limit)
@@ -352,7 +355,9 @@ def parse(log, raw, cfg, task, limit, dump=None):
         raise ValueError(f"K3 CUDA expert tier disabled: {reason}")
     runtime = next((line for line in expert_lines
                     if re.match(r"[1-9]\d* of the prompt's routed experts on the GPU", line)), None)
-    if runtime is None:
+    cpu_only=cfg.get("K3_PROMPT_CPU")=="1" and "[K40] upload=0 min_rows=0 tail=0 cpu_only=1" in log
+    short=int(cfg.get("K3_PROMPT_CUTOFF",0))>0 and "[K40-CPU] 0 GiB" in log
+    if runtime is None and not (cpu_only or short):
         raise ValueError(f"Missing runtime K3 CUDA expert statistic, got: {expert_lines[0]}")
     match(rf"expert readers: {readers} on {ways} device")
     if "K3_CPU_STATS" in cfg:
@@ -843,7 +848,7 @@ def execute(args, folder, job, cfg, tell):
         prompt.write_bytes(raw)
     if prompt.read_bytes() != raw or dump.exists() or out.exists():
         raise ValueError(f"Unexpected data in {folder}")
-    prompt_bound = 8192 if task == "context" else 512
+    prompt_bound = 8192 if task in ("context","wide40","half40","mid40") else 512
     if args.check_logits and shutil.disk_usage(folder).free < (limit + prompt_bound) * 655360 + 500_000_000:
         raise ValueError("Insufficient free space for the next logit dump")
     check_idle(args.exe)

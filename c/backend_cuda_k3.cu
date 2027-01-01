@@ -160,8 +160,30 @@ __device__ __forceinline__ void k3d_load_rows(int8_t *sx, float *sxs, const int8
         sxs[i] = xs[src * ng + g];
     }
 }
+// Compact tile16 holds four words per group per output. Low and high
+// nibbles give dot4 lanes k and k+4. Read the packed offsets in place.
+template<int Bits>
+__device__ __forceinline__ uint8_t k40_exp(const uint8_t *tile,int ng,int g,int j){
+    constexpr int per=8/Bits;
+    const unsigned e=tile[256*ng+(16*g+j)/per];
+    return (Bits==2?119:109)+((e>>((j%per)*Bits))&((1u<<Bits)-1));
+}
+__device__ __forceinline__ unsigned k40_codes(unsigned x){
+    x&=0x0f0f0f0fu;
+    x=(x|(x>>4))&0x00ff00ffu;
+    return (x|(x>>8))&65535u;
+}
+template<int Bits>
+__device__ __forceinline__ void k40_load(const uint8_t *p,int ng,int g,int j,int l,
+                                         const uint16_t *lut,int &word,float &h){
+    unsigned x=((const unsigned*)p)[(g*4+(l&3))*16+j];
+    unsigned c=k40_codes(x>>(l>=4?4:0));
+    word=(int)((unsigned)lut[c&255]|((unsigned)lut[c>>8]<<16));
+    h=__fmul_rn(__uint_as_float((unsigned)k40_exp<Bits>(p,ng,g,j)<<23),0.5f);
+}
 // gate and up of rows p0.. (blockIdx.y) for outputs o0 .. o0+31 (blockIdx.x), SiTU, then the 32
 // SiTU outputs of each row quantized as mxfp4_qx does into gq [r][MI], gs [r][MI/32]
+template<int Bits>
 __global__ void __launch_bounds__(256) k3_gate_up(const uint8_t *__restrict__ w1p, const uint8_t *__restrict__ w1s,
                                                   const uint8_t *__restrict__ w3p, const uint8_t *__restrict__ w3s,
                                                   const int8_t *__restrict__ zq, const float *__restrict__ zs,
@@ -181,14 +203,21 @@ __global__ void __launch_bounds__(256) k3_gate_up(const uint8_t *__restrict__ w1
     float a1[K3_TP], a3[K3_TP];
 #pragma unroll
     for (int p = 0; p < K3_TP; p++) { a1[p] = 0.0f; a3[p] = 0.0f; }
-    const uint8_t *r1 = w1p + (size_t)o * (LT >> 1) + 2 * l, *r3 = w3p + (size_t)o * (LT >> 1) + 2 * l;
-    const uint8_t *e1 = w1s + (size_t)o * ng, *e3 = w3s + (size_t)o * ng;
     for (int g = 0; g < ng; g++) {
-        const uint32_t c1 = *(const uint16_t *)(r1 + g * 16), c3 = *(const uint16_t *)(r3 + g * 16);
-        const int w1 = (int)((uint32_t)lut[c1 & 255] | (uint32_t)lut[c1 >> 8] << 16);
-        const int w3 = (int)((uint32_t)lut[c3 & 255] | (uint32_t)lut[c3 >> 8] << 16);
-        const float h1 = __fmul_rn(__uint_as_float((uint32_t)e1[g] << 23), 0.5f);
-        const float h3 = __fmul_rn(__uint_as_float((uint32_t)e3[g] << 23), 0.5f);
+        int w1,w3; float h1,h3;
+        if constexpr(Bits){
+            const int tile=ng*(256+Bits*2);
+            const uint8_t *t=w1p+(o/16)*2*tile;
+            k40_load<Bits>(t,ng,g,o&15,l,lut,w1,h1);
+            k40_load<Bits>(t+tile,ng,g,o&15,l,lut,w3,h3);
+        }else{
+            const size_t at=(size_t)o*ng+g;
+            const unsigned c1=((const uint16_t*)w1p)[at*8+l], c3=((const uint16_t*)w3p)[at*8+l];
+            w1=(int)((unsigned)lut[c1&255]|(unsigned)lut[c1>>8]<<16);
+            w3=(int)((unsigned)lut[c3&255]|(unsigned)lut[c3>>8]<<16);
+            h1=__fmul_rn(__uint_as_float((unsigned)w1s[at]<<23),0.5f);
+            h3=__fmul_rn(__uint_as_float((unsigned)w3s[at]<<23),0.5f);
+        }
 #pragma unroll
         for (int p = 0; p < K3_TP; p++) {
             const int x4 = *(const int *)(sx + p * LT + g * 32 + 4 * l);
@@ -223,6 +252,7 @@ __global__ void __launch_bounds__(256) k3_gate_up(const uint8_t *__restrict__ w1
     }
 }
 // down of rows p0.. for outputs o0 .. o0+31: gq/gs [r][MI] -> y rows [r][LT]
+template<int Bits>
 __global__ void __launch_bounds__(256) k3_down(const uint8_t *__restrict__ w2p, const uint8_t *__restrict__ w2s,
                                                const int8_t *__restrict__ gq, const float *__restrict__ gs,
                                                int r, int MI, int LT, float *__restrict__ y) {
@@ -239,11 +269,16 @@ __global__ void __launch_bounds__(256) k3_down(const uint8_t *__restrict__ w2p, 
     float a[K3_TP];
 #pragma unroll
     for (int p = 0; p < K3_TP; p++) a[p] = 0.0f;
-    const uint8_t *r2 = w2p + (size_t)o * (MI >> 1) + 2 * l, *e2 = w2s + (size_t)o * ng;
     for (int g = 0; g < ng; g++) {
-        const uint32_t c = *(const uint16_t *)(r2 + g * 16);
-        const int w = (int)((uint32_t)lut[c & 255] | (uint32_t)lut[c >> 8] << 16);
-        const float h = __fmul_rn(__uint_as_float((uint32_t)e2[g] << 23), 0.5f);
+        int w; float h;
+        if constexpr(Bits){
+            k40_load<Bits>(w2p+(o/16)*ng*(256+Bits*2),ng,g,o&15,l,lut,w,h);
+        }else{
+            const size_t at=(size_t)o*ng+g;
+            const unsigned c=((const uint16_t*)w2p)[at*8+l];
+            w=(int)((unsigned)lut[c&255]|(unsigned)lut[c>>8]<<16);
+            h=__fmul_rn(__uint_as_float((unsigned)w2s[at]<<23),0.5f);
+        }
 #pragma unroll
         for (int p = 0; p < K3_TP; p++) {
             const int x4 = *(const int *)(sx + p * MI + g * 32 + 4 * l);
@@ -313,8 +348,29 @@ __device__ __forceinline__ int ke_w(const int4 &v, int k) { return k == 0 ? v.x 
 struct KeStage {
     int4 rx; uint4 rw0, rw1; uint8_t e0, e1; float rs;
 };
+template<int Bits>
+__device__ __forceinline__ void k40_stage(KeStage &st,const uint8_t *t,int ng,int group,int j){
+    const uint32_t *p=(const uint32_t *)t+64*group+j;
+    st.rw0=make_uint4(p[0],p[16],p[32],p[48]);
+    st.rw1=make_uint4(p[64],p[80],p[96],p[112]);
+    st.e0=k40_exp<Bits>(t,ng,group,j);
+    st.e1=k40_exp<Bits>(t,ng,group+1,j);
+}
+template<int Bits>
+__device__ __forceinline__ void k40_decode(uint4 v,uint8_t *d){
+    if constexpr(!Bits) ke_dec_group(v,d);
+    else {
+        uint32_t a[4]={v.x,v.y,v.z,v.w};
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            ((uint32_t*)d)[i]=ke_dec4(k40_codes(a[i]));
+            ((uint32_t*)d)[i+4]=ke_dec4(k40_codes(a[i]>>4));
+        }
+    }
+}
 // gate and up of rows p0.. (blockIdx.y * 32) for outputs o0 .. o0 + 63 (blockIdx.x), SiTU, mxfp4_qx's
 // quantization: k3_gate_up's bytes. LT % 128 == 0, MI % 64 == 0.
+template<int Bits>
 __global__ void __launch_bounds__(256, 1) k3_gu_t(const uint8_t *__restrict__ w1p, const uint8_t *__restrict__ w1s,
                                                   const uint8_t *__restrict__ w3p, const uint8_t *__restrict__ w3s,
                                                   const int8_t *__restrict__ zq, const float *__restrict__ zs,
@@ -332,23 +388,28 @@ __global__ void __launch_bounds__(256, 1) k3_gu_t(const uint8_t *__restrict__ w1
     const int ssp = p0 + ssr < r ? p0 + ssr : r - 1;
     const float *ssrc = zs + (size_t)(rows ? rows[ssp] : ssp) * ng + ssg;
     const int sidx = ssg * KE_BR + (ssr & 7) * 4 + (ssr >> 3);   // rows rq + 8 i at rq * 4 + i
-    const int wm = tid >> 7, wo = (tid >> 1) & 63, wh = tid & 1;
-    const uint8_t *wsrc = (wm ? w3p : w1p) + (size_t)(o0 + wo) * (LT >> 1) + wh * 32;
-    const uint8_t *esrc = (wm ? w3s : w1s) + (size_t)(o0 + wo) * ng + wh * 2;
+    const int wm=tid>>7, wo=Bits?(tid&63):((tid>>1)&63), wh=Bits?((tid>>6)&1):(tid&1);
     // output wo = 8 ow + ol + 4 j: its h at (ow * 4 + ol) * 4 + m * 2 + j of a group's 256
     const int hidx = (((wo >> 3) * 4 + (wo & 3)) * 4) + wm * 2 + ((wo >> 2) & 1);
     KeStage st;
     auto ldg = [&](int s) {
         st.rx = *(const int4 *)(xsrc + s * 128);
-        st.rw0 = *(const uint4 *)(wsrc + s * 64); st.rw1 = *(const uint4 *)(wsrc + s * 64 + 16);
-        st.e0 = esrc[s * KE_S]; st.e1 = esrc[s * KE_S + 1];
+        if constexpr(Bits){
+            const uint8_t *tile=w1p+((o0+wo)/16*2+wm)*ng*(256+Bits*2);
+            k40_stage<Bits>(st,tile,ng,s*KE_S+wh*2,wo&15);
+        }else{
+            const size_t at=(size_t)(o0+wo)*ng+wh*2+s*KE_S;
+            const uint4 *p=(const uint4 *)(wm?w3p:w1p)+at;
+            st.rw0=p[0]; st.rw1=p[1];
+            st.e0=(wm?w3s:w1s)[at]; st.e1=(wm?w3s:w1s)[at+1];
+        }
         if (tid < 128) st.rs = ssrc[s * KE_S];
     };
     auto sts = [&](int b) {
         uint8_t *B = smem + b * KE_BUF;
         *(int4 *)(B + sxr * KE_LD + sxc * 16) = st.rx;
         uint8_t *W = B + KE_XB + (wm * 64 + wo) * KE_LD + wh * 64;
-        ke_dec_group(st.rw0, W); ke_dec_group(st.rw1, W + 32);
+        k40_decode<Bits>(st.rw0,W); k40_decode<Bits>(st.rw1,W+32);
         float *H = (float *)(B + KE_XB + KE_WB + KE_SB);
         H[(2 * wh) * 256 + hidx] = __fmul_rn(__uint_as_float((uint32_t)st.e0 << 23), 0.5f);
         H[(2 * wh + 1) * 256 + hidx] = __fmul_rn(__uint_as_float((uint32_t)st.e1 << 23), 0.5f);
@@ -434,6 +495,7 @@ __global__ void __launch_bounds__(256, 1) k3_gu_t(const uint8_t *__restrict__ w1
 }
 // down of rows p0.. for outputs o0 .. o0 + 127: gq/gs [r][MI] -> y [r][LT], k3_down's bytes. MI % 128 == 0,
 // LT % 128 == 0. y is the caller's pinned memory: a warp writes whole 128-byte pieces of a row.
+template<int Bits>
 __global__ void __launch_bounds__(256, 1) k3_dn_t(const uint8_t *__restrict__ w2p, const uint8_t *__restrict__ w2s,
                                                   const int8_t *__restrict__ gq, const float *__restrict__ gs,
                                                   int r, int MI, int LT, float *__restrict__ y) {
@@ -448,23 +510,27 @@ __global__ void __launch_bounds__(256, 1) k3_dn_t(const uint8_t *__restrict__ w2
     const int ssp = p0 + ssr < r ? p0 + ssr : r - 1;
     const float *ssrc = gs + (size_t)ssp * ng + ssg;
     const int sidx = ssg * KE_BR + (ssr & 7) * 4 + (ssr >> 3);
-    const int wo = tid >> 1, wh = tid & 1;
-    const uint8_t *wsrc = w2p + (size_t)(o0 + wo) * (MI >> 1) + wh * 32;
-    const uint8_t *esrc = w2s + (size_t)(o0 + wo) * ng + wh * 2;
+    const int wo=Bits?(tid&127):(tid>>1), wh=Bits?(tid>>7):(tid&1);
     // output wo = 16 ow + ol + 4 j: its h at (ow * 4 + ol) * 4 + j of a group's 128
     const int hidx = ((wo >> 4) * 4 + (wo & 3)) * 4 + ((wo >> 2) & 3);
     KeStage st;
     auto ldg = [&](int s) {
         st.rx = *(const int4 *)(xsrc + s * 128);
-        st.rw0 = *(const uint4 *)(wsrc + s * 64); st.rw1 = *(const uint4 *)(wsrc + s * 64 + 16);
-        st.e0 = esrc[s * KE_S]; st.e1 = esrc[s * KE_S + 1];
+        if constexpr(Bits){
+            const uint8_t *tile=w2p+(o0+wo)/16*ng*(256+Bits*2);
+            k40_stage<Bits>(st,tile,ng,s*KE_S+wh*2,wo&15);
+        }else{
+            const size_t at=(size_t)(o0+wo)*ng+wh*2+s*KE_S;
+            st.rw0=((const uint4*)w2p)[at]; st.rw1=((const uint4*)w2p)[at+1];
+            st.e0=w2s[at]; st.e1=w2s[at+1];
+        }
         if (tid < 128) st.rs = ssrc[s * KE_S];
     };
     auto sts = [&](int b) {
         uint8_t *B = smem + b * KE_BUF;
         *(int4 *)(B + sxr * KE_LD + sxc * 16) = st.rx;
         uint8_t *W = B + KE_XB + wo * KE_LD + wh * 64;
-        ke_dec_group(st.rw0, W); ke_dec_group(st.rw1, W + 32);
+        k40_decode<Bits>(st.rw0,W); k40_decode<Bits>(st.rw1,W+32);
         float *H = (float *)(B + KE_XB + KE_WB + KE_SB);
         H[(2 * wh) * 128 + hidx] = __fmul_rn(__uint_as_float((uint32_t)st.e0 << 23), 0.5f);
         H[(2 * wh + 1) * 128 + hidx] = __fmul_rn(__uint_as_float((uint32_t)st.e1 << 23), 0.5f);
@@ -531,13 +597,13 @@ __global__ void __launch_bounds__(256, 1) k3_dn_t(const uint8_t *__restrict__ w2
 // K3.1's widths, the old kernels / the tiles: 64 rows 0.25 / 0.15 ms, 300 rows 1.09 / 0.55, 1,000 rows 3.18 /
 // 1.58; at 32 rows the same, at 8 the old ones 3x faster); 0: k3_gate_up and k3_down for every piece
 #define KE_MINROWS 32
-static int ke_on(int LT, int MI) {
+template<int Bits> static int ke_on(int LT, int MI) {
     static int m = -1;
     if (m < 0) {
         const char *e = getenv("K3_GPU_EXPERT_TILES");
         m = (!e || !*e || atoi(e) != 0) &&
-            cudaFuncSetAttribute(k3_gu_t, cudaFuncAttributeMaxDynamicSharedMemorySize, KE_SMEM) == cudaSuccess &&
-            cudaFuncSetAttribute(k3_dn_t, cudaFuncAttributeMaxDynamicSharedMemorySize, KE_SMEM) == cudaSuccess;
+            cudaFuncSetAttribute(k3_gu_t<Bits>, cudaFuncAttributeMaxDynamicSharedMemorySize, KE_SMEM) == cudaSuccess &&
+            cudaFuncSetAttribute(k3_dn_t<Bits>, cudaFuncAttributeMaxDynamicSharedMemorySize, KE_SMEM) == cudaSuccess;
         cudaGetLastError();
     }
     return m && LT % 128 == 0 && MI % 128 == 0;
@@ -1467,7 +1533,8 @@ __global__ void __launch_bounds__(256) k3_lanes32(const WT *__restrict__ w, cons
 // ---- the host side ---------------------------------------------------------------------------
 struct K3Slot {
     uint8_t *w; int *rows; int8_t *gq; float *gs;
-    cudaStream_t s; cudaEvent_t done;
+    cudaStream_t s; cudaEvent_t done, copied;
+    int *host_rows;
     int busy, tag;
 };
 static K3Slot S[K3_SLOTS];
@@ -1506,7 +1573,8 @@ extern "C" int k3cu_init(int device) {
         !checked(cudaEventCreateWithFlags(&e_copied, cudaEventDisableTiming), "events")) return 0;
     for (int b = 0; b < K3_SLOTS; b++)
         if (!checked(cudaStreamCreateWithFlags(&S[b].s, cudaStreamNonBlocking), "streams") ||
-            !checked(cudaEventCreateWithFlags(&S[b].done, cudaEventDisableTiming), "events")) return 0;
+            !checked(cudaEventCreateWithFlags(&S[b].done, cudaEventDisableTiming), "events") ||
+            !checked(cudaEventCreateWithFlags(&S[b].copied, cudaEventDisableTiming), "events")) return 0;
     dev_id = device; ready = 1;
     return on_device();
 }
@@ -1556,9 +1624,18 @@ extern "C" int k3cu_exact_eval(int kind, uint32_t first, uint32_t count, uint32_
     return ok;
 }
 
-// One staging record, serialized by the existing copy stream. No extra
-// host traffic or arithmetic conversion. Each thread restores one group.
+// The synchronous ABI retains its own input. For async submissions
+// the single feeder owns both lanes. Each wait captures the previous
+// recording before that event can be re-recorded for a new generation.
 static uint8_t *tile16_input;
+struct K40Lane {
+    uint8_t *input, *host;
+    cudaEvent_t consumed;
+    int used;
+};
+static K40Lane lane40[2];
+static unsigned long long submitted40, bytes40, direct40, staged40;
+static double stage_time40;
 template<int bits>
 __global__ static void unpack_tile16(const uint8_t *src, uint8_t *dst) {
     constexpr int LT=3584, MI=3072, groups=LT*MI/32;
@@ -1590,7 +1667,15 @@ __global__ static void unpack_tile16(const uint8_t *src, uint8_t *dst) {
 }
 static void slots_free() {
     cudaFree(tile16_input); tile16_input=nullptr;
+    for(auto &a:lane40){
+        if(a.input) cudaFree(a.input);
+        if(a.host) cudaFreeHost(a.host);
+        if(a.consumed) cudaEventDestroy(a.consumed);
+        a={};
+    }
     for (int b = 0; b < K3_SLOTS; b++) {
+        if(S[b].host_rows) cudaFreeHost(S[b].host_rows);
+        S[b].host_rows=nullptr;
         cudaFree(S[b].w); cudaFree(S[b].rows); cudaFree(S[b].gq); cudaFree(S[b].gs);
         S[b].w = nullptr; S[b].rows = nullptr; S[b].gq = nullptr; S[b].gs = nullptr;
     }
@@ -1621,7 +1706,10 @@ extern "C" int k3cu_moe_begin(const int8_t *zq, const float *zs, int n, int LT, 
     if (!checked(cudaHostGetDevicePointer(&yd, Y, 0), "outputs (not k3cu_host_alloc's?)") ||
         !checked(cudaMemcpyAsync(d_zq, zq, zb, cudaMemcpyHostToDevice, s_copy), "rows") ||
         !checked(cudaMemcpyAsync(d_zs, zs, sb, cudaMemcpyHostToDevice, s_copy), "rows") ||
-        !checked(cudaStreamSynchronize(s_copy), "rows")) return 0;
+        !checked(cudaStreamSynchronize(s_copy), "rows")){
+        cudaStreamSynchronize(s_copy);
+        return 0;
+    }
     m_LT = LT; m_MI = MI; m_n = n; m_b1 = b1; m_b2 = b2; m_ebytes = ebytes;
     memcpy(m_off, off, sizeof m_off);
     m_Ydev = (float *)yd; m_npairs = npairs;
@@ -1631,27 +1719,102 @@ extern "C" int k3cu_moe_begin(const int8_t *zq, const float *zs, int n, int LT, 
     return 1;
 }
 
-static int submit_expert(const uint8_t *bytes, const int *rows, int r, int pair0, int tag, int tile) {
+template<int Bits> static int launch40(K3Slot *s,int pr,int pair0){
+    const uint8_t *w=s->w;
+    const uint8_t *w1p=w+m_off[0], *w1s=w+m_off[1], *w2p=w+(Bits?m_ebytes/136*(128+Bits)/3*2:m_off[2]),
+                  *w2s=w+m_off[3], *w3p=w+m_off[4], *w3s=w+m_off[5];
+    float *out=m_Ydev+(size_t)pair0*m_LT;
+    if (pr >= KE_MINROWS && ke_on<Bits>(m_LT, m_MI)) {
+        dim3 t1(m_MI/64,(pr+KE_BR-1)/KE_BR), t2(m_LT/128,(pr+KE_BR-1)/KE_BR);
+        k3_gu_t<Bits><<<t1,256,KE_SMEM,s->s>>>(w1p,w1s,w3p,w3s,d_zq,d_zs,s->rows,pr,m_LT,m_MI,m_b1,m_b2,s->gq,s->gs);
+        k3_dn_t<Bits><<<t2,256,KE_SMEM,s->s>>>(w2p,w2s,s->gq,s->gs,pr,m_MI,m_LT,out);
+        n_ke++;
+    }else{
+        dim3 g1(m_MI/K3_TO,(pr+K3_TP-1)/K3_TP),g2(m_LT/K3_TO,(pr+K3_TP-1)/K3_TP);
+        k3_gate_up<Bits><<<g1,256,smem_gate_up(m_LT),s->s>>>(w1p,w1s,w3p,w3s,d_zq,d_zs,s->rows,pr,m_LT,m_MI,m_b1,m_b2,s->gq,s->gs);
+        k3_down<Bits><<<g2,256,smem_down(m_MI),s->s>>>(w2p,w2s,s->gq,s->gs,pr,m_MI,m_LT,out);
+    }
+    return checked(cudaGetLastError(),"expert kernels");
+}
+
+static int reserve40(K3Slot *s){
+    if(!s->busy) return 1;
+    if(m_nlate>=K3_SLOTS) return 0; // the caller must poll
+    double t0=now_s();
+    if(!checked(cudaEventSynchronize(s->done),"experts")) return 0;
+    t_wait+=now_s()-t0;
+    s->busy=0;
+    m_late[m_nlate++]=s->tag;
+    return 1;
+}
+// Only the feeder owns m_next. Keep the reservation until the complete
+// record is submitted, or until end drains and discards a partial upload.
+static struct {
+    const uint8_t *source;
+    int bits,tag,count;
+    size_t lo[5],hi[5],total;
+} partial40;
+extern "C" int k3cu_moe_piece40(const uint8_t *bytes,size_t off,size_t len,int tag,int bits){
+    if(!ready||!on_device()||!m_on||failed||!bytes||(bits!=2&&bits!=4)||
+       m_LT!=3584||m_MI!=3072||m_ebytes!=3584*3072/32*51) return 0;
+    const size_t size=m_ebytes/136*(128+bits);
+    auto &p=partial40;
+    if(!len||((off|len)&4095)||off>=size||len>size-off||p.count>=5) return 0;
+    if(p.count&&(p.source!=bytes||p.bits!=bits||p.tag!=tag)) return 0;
+    for(int i=0;i<p.count;i++) if(p.lo[i]<off+len&&p.hi[i]>off) return 0;
+    K3Slot *s=&S[m_next];
+    if(!reserve40(s)) return 0;
+    double t0=now_s();
+    if(!checked(cudaMemcpyAsync(s->w+off,bytes+off,len,cudaMemcpyHostToDevice,s->s),"r40 piece")) return 0;
+    t_copy+=now_s()-t0;
+    p.source=bytes; p.bits=bits; p.tag=tag; p.total+=len;
+    p.lo[p.count]=off; p.hi[p.count++]=off+len;
+    return 1;
+}
+static int submit_expert(const uint8_t *bytes, const int *rows, int r, int pair0, int tag, int tile, int mode=0) {
     if (ready && !on_device()) return 0;
-    if (!m_on || failed || !bytes || !rows || r < 1 || pair0 < 0 || pair0 + r > m_npairs) return 0;
+    if (!m_on || failed || !bytes || !rows || r < 1 || pair0 < 0 || r > m_npairs-pair0) return 0;
+    for (int i = 0; i < r; i++) if (rows[i] < 0 || rows[i] >= m_n) return 0;
     if(tile){
         constexpr size_t groups=3584*3072/32;
         if(m_LT!=3584 || m_MI!=3072 || m_ebytes!=groups*51) return 0;
         for(int i=0;i<6;i++) if(m_off[i]!=groups*((i/2)*17+(i%2)*16)) return 0;
-        if(!tile16_input && !checked(cudaMalloc(&tile16_input,m_ebytes),"tile16 input")) return 0;
+        if(!mode&&!tile16_input && !checked(cudaMalloc(&tile16_input,m_ebytes),"tile16 input")) return 0;
     }
     const int b = m_next;
     K3Slot *s = &S[b];
-    if (s->busy) {   // its kernels before must be done before its bytes change
-        double t0 = now_s();
-        if (!checked(cudaEventSynchronize(s->done), "experts")) return 0;
-        t_wait += now_s() - t0;
-        s->busy = 0;
-        m_late[m_nlate++] = s->tag;
-    }
-    for (int i = 0; i < r; i++) if (rows[i] < 0 || rows[i] >= m_n) return 0;
+    if(!reserve40(s)) return 0;
     double t0 = now_s();
     const size_t h2d=tile ? (m_ebytes/136)*(128+tile) : m_ebytes;
+    if(partial40.count&&(mode!=4||partial40.source!=bytes||partial40.tag!=tag||
+                         partial40.bits!=tile||partial40.total!=h2d)) return 0;
+    if(mode){
+        K40Lane &a=lane40[submitted40&1];
+        if(!s->host_rows&&!checked(cudaMallocHost(&s->host_rows,K3_RCAP*sizeof(int)),"r40 rows")) return 0;
+        if(mode==1&&!a.input&&!checked(cudaMalloc(&a.input,m_ebytes),"r40 lane")) return 0;
+        if(mode==3&&!a.host&&!checked(cudaMallocHost(&a.host,m_ebytes),"r40 staging")) return 0;
+        if(!a.consumed&&!checked(cudaEventCreateWithFlags(&a.consumed,cudaEventDisableTiming),"r40 consumed")) return 0;
+        if(mode==3){
+            if(a.used&&!checked(cudaEventSynchronize(a.consumed),"r40 staged input")) return 0;
+            const double start=now_s();
+            memcpy(a.host,bytes,h2d);
+            stage_time40+=now_s()-start; staged40+=h2d;
+        }else if(mode==1&&a.used&&!checked(cudaStreamWaitEvent(s_copy,a.consumed,0),"r40 reuse")) return 0;
+        cudaStream_t stream=mode==4?s->s:s_copy;
+        if(!partial40.count&&!checked(cudaMemcpyAsync(mode==1?a.input:s->w,mode==3?a.host:bytes,h2d,cudaMemcpyHostToDevice,stream),"r40 bytes")) return 0;
+        if(mode!=4&&!checked(cudaEventRecord(s->copied,stream),"r40 copied")) return 0;
+        if(mode==3&&!checked(cudaEventRecord(a.consumed,stream),"r40 staging free")) return 0;
+        if(mode!=4&&!checked(cudaStreamWaitEvent(s->s,s->copied,0),"r40 ready")) return 0;
+        if(mode==1){
+            constexpr int tiles=(2*3072+3584)/16;
+            if(tile==2) unpack_tile16<2><<<tiles,256,0,s->s>>>(a.input,s->w);
+            else unpack_tile16<4><<<tiles,256,0,s->s>>>(a.input,s->w);
+            if(!checked(cudaGetLastError(),"r40 unpack")||
+               !checked(cudaEventRecord(a.consumed,s->s),"r40 lane free")) return 0;
+        }else direct40++;
+        if(mode==1||mode==3) a.used=1;
+        submitted40++; bytes40+=h2d;
+    }else{
     if (!checked(cudaMemcpyAsync(tile?tile16_input:s->w, bytes, h2d, cudaMemcpyHostToDevice, s_copy), "expert bytes")) return 0;
     if(tile){
         constexpr int tiles=(2*3072+3584)/16;
@@ -1662,31 +1825,19 @@ static int submit_expert(const uint8_t *bytes, const int *rows, int r, int pair0
     }
     if (!checked(cudaEventRecord(e_copied, s_copy), "expert bytes") ||
         !checked(cudaEventSynchronize(e_copied), "expert bytes")) return 0;   // the caller's bytes are free again
+    }
     t_copy += now_s() - t0;
-    const uint8_t *w = s->w;
-    const uint8_t *w1p = w + m_off[0], *w1s = w + m_off[1], *w2p = w + m_off[2], *w2s = w + m_off[3],
-                  *w3p = w + m_off[4], *w3s = w + m_off[5];
-    const size_t s1 = smem_gate_up(m_LT), s2 = smem_down(m_MI);
     for (int p = 0; p < r; p += K3_RCAP) {
         const int pr = r - p < K3_RCAP ? r - p : K3_RCAP;
-        // the piece's rows: a synchronous copy from pageable memory is done when it returns,
-        // and the slot's stream orders it behind the slot's kernels before
-        if (!checked(cudaMemcpyAsync(s->rows, rows + p, (size_t)pr * sizeof(int), cudaMemcpyHostToDevice, s->s), "expert rows")) return 0;
-        if (pr >= KE_MINROWS && ke_on(m_LT, m_MI)) {
-            dim3 t1((unsigned)(m_MI / 64), (unsigned)((pr + KE_BR - 1) / KE_BR)), t2((unsigned)(m_LT / 128), (unsigned)((pr + KE_BR - 1) / KE_BR));
-            k3_gu_t<<<t1, 256, KE_SMEM, s->s>>>(w1p, w1s, w3p, w3s, d_zq, d_zs, s->rows, pr, m_LT, m_MI, m_b1, m_b2, s->gq, s->gs);
-            k3_dn_t<<<t2, 256, KE_SMEM, s->s>>>(w2p, w2s, s->gq, s->gs, pr, m_MI, m_LT, m_Ydev + (size_t)(pair0 + p) * m_LT);
-            n_ke++;
-        } else {
-            dim3 g1((unsigned)(m_MI / K3_TO), (unsigned)((pr + K3_TP - 1) / K3_TP)), g2((unsigned)(m_LT / K3_TO), (unsigned)((pr + K3_TP - 1) / K3_TP));
-            k3_gate_up<<<g1, 256, s1, s->s>>>(w1p, w1s, w3p, w3s, d_zq, d_zs, s->rows, pr, m_LT, m_MI, m_b1, m_b2, s->gq, s->gs);
-            k3_down<<<g2, 256, s2, s->s>>>(w2p, w2s, s->gq, s->gs, pr, m_MI, m_LT, m_Ydev + (size_t)(pair0 + p) * m_LT);
-        }
-        if (!checked(cudaGetLastError(), "expert kernels")) return 0;
+        if(mode) memcpy(s->host_rows,rows+p,(size_t)pr*sizeof(int));
+        if (!checked(cudaMemcpyAsync(s->rows,mode?s->host_rows:rows+p,(size_t)pr*sizeof(int),cudaMemcpyHostToDevice,s->s),"expert rows")) return 0;
+        if(!(mode<2?launch40<0>(s,pr,pair0+p):
+             tile==2?launch40<2>(s,pr,pair0+p):launch40<4>(s,pr,pair0+p))) return 0;
         if (p + K3_RCAP < r && !checked(cudaStreamSynchronize(s->s), "expert pieces")) return 0;   // rows' room reused
     }
     if (!checked(cudaEventRecord(s->done, s->s), "experts")) return 0;
     s->busy = 1; s->tag = tag;
+    if(partial40.count) partial40={};
     m_next = (b + 1) % K3_SLOTS;
     n_experts++; n_rows += (unsigned long long)r;
     return 1;
@@ -1701,6 +1852,10 @@ extern "C" int k3cu_moe_tile16(const uint8_t *bytes, const int *rows, int r, int
 extern "C" int k3cu_moe_scale24(const uint8_t *bytes, const int *rows, int r, int pair0, int tag, int bits) {
     if(bits!=2 && bits!=4) return 0;
     return submit_expert(bytes,rows,r,pair0,tag,bits);
+}
+extern "C" int k3cu_moe_submit40(const uint8_t *bytes,const int *rows,int r,int pair0,int tag,int bits,int mode){
+    if((bits!=2&&bits!=4)||mode<1||mode>4) return 0;
+    return submit_expert(bytes,rows,r,pair0,tag,bits,mode);
 }
 extern "C" int k3cu_moe_poll(int *tags, int cap) {
     if (ready && !on_device()) return -1;
@@ -1721,6 +1876,7 @@ extern "C" int k3cu_moe_poll(int *tags, int cap) {
 extern "C" int k3cu_moe_wait(void) {
     if (ready && !on_device()) return -1;
     if (!m_on || failed) return -1;
+    if(m_nlate) return 1;
     for (int k = 0; k < K3_SLOTS; k++) {
         const int b = (m_next + k) % K3_SLOTS;
         if (!S[b].busy) continue;
@@ -1734,6 +1890,16 @@ extern "C" int k3cu_moe_end(void) {
     if (!m_on) return 0;
     m_on = 0;
     int ok = !failed;
+    if(partial40.count){
+        if(!checked(cudaStreamSynchronize(S[m_next].s),"r40 discard")) ok=0;
+        partial40={};
+    }
+    // A failed launch may have issued copies or kernels before recording
+    // its done event. Drain these too before the CPU fallback reuses Y.
+    if(failed){
+        cudaStreamSynchronize(s_copy);
+        for(auto &s:S) cudaStreamSynchronize(s.s);
+    }
     for (int b = 0; b < K3_SLOTS; b++) {
         if (S[b].busy && !checked(cudaEventSynchronize(S[b].done), "experts")) ok = 0;
         S[b].busy = 0;
@@ -1865,6 +2031,17 @@ extern "C" int k3cu_matmul(int fmt, float *y, const float *x, const void *w, con
 // the largest call has needed, so the KDA layer's pieces take no memory past what the MLA core
 // already held (about 460 MB; the card has 2-2.5 GiB beside the resident matrices).
 static char *ar_mem; static size_t ar_cap;
+extern "C" size_t k3cu_trim40(void){
+    if(!ready||failed||m_on||!on_device()||!ar_mem||ar_cap<(128u<<20)) return 0;
+    // At most 512 MiB of KV mirrors plus the existing 512 MiB reserve.
+    // This arena holds only temporaries, carved anew on each call.
+    const size_t available=k3cu_free_bytes();
+    if(!available||available>=(1024u<<20)) return 0;
+    size_t bytes=ar_cap;
+    if(!checked(cudaFree(ar_mem),"release prompt scratch")) return 0;
+    ar_mem=nullptr; ar_cap=0;
+    return bytes;
+}
 static int ar_carve(void **const *ptr, const size_t *bytes, int n) {
     size_t tot = 0;
     for (int i = 0; i < n; i++) tot += (bytes[i] + 255) & ~(size_t)255;
@@ -2254,10 +2431,10 @@ extern "C" int k3cu_shared_finish(float *sd) {
 static uint8_t *sh_w[3]; static float *sh_s[3], *sh_x, *sh_g, *sh_u, *sh_y;
 static size_t sh_wc[3], sh_sc[3], sh_xc, sh_gc, sh_uc, sh_yc;
 static unsigned long long n_sh; static double t_sh;
-extern "C" int k3cu_shared(float *sd, const float *x, int S, int D, int I, const uint8_t *gq, const float *gs,
+static int shared_prompt(float *sd, const float *x, int S, int D, int I, const uint8_t *gq, const float *gs,
                            const uint8_t *uq, const float *us, int ggs, const uint8_t *dq, const float *ds, int dgs,
-                           float b1, float b2) {
-    if (!ready || failed || !sd || !x || !gq || !uq || !dq || S < 1 || !on_device()) return 0;
+                           float b1, float b2, int resident) {
+    if (!ready || failed || !sd || !x || !gq || !uq || !dq || !gs || !us || !ds || S < 1 || !on_device()) return 0;
     if (ggs < 16 || ggs % 16 || D % ggs || K3_KC % ggs || dgs < 16 || dgs % 16 || I % dgs || K3_KC % dgs) return 0;
     double t0 = now_s();
     if (!s_mm && !checked(cudaStreamCreateWithFlags(&s_mm, cudaStreamNonBlocking), "dense stream")) return 0;
@@ -2271,10 +2448,12 @@ extern "C" int k3cu_shared(float *sd, const float *x, int S, int D, int I, const
     // the weights up on the stream the rows take: the pipe's copy stream (its chunks' kernels wait for their
     // rows, queued behind the weights), s_mm otherwise
     cudaStream_t ws_st = piped ? psh.cp : s_mm;
-    for (int k = 0; k < 3; k++)
+    if(!resident) for (int k = 0; k < 3; k++){
         if (!mm_room((void **)&sh_w[k], &sh_wc[k], wb[k]) || !mm_room((void **)&sh_s[k], &sh_sc[k], sb[k]) ||
             !checked(cudaMemcpyAsync(sh_w[k], wq[k], wb[k], cudaMemcpyHostToDevice, ws_st), "shared weights") ||
             !checked(cudaMemcpyAsync(sh_s[k], ws[k], sb[k], cudaMemcpyHostToDevice, ws_st), "shared scales")) return 0;
+        wq[k]=sh_w[k]; ws[k]=sh_s[k];
+    }
     if (!mm_room((void **)&sh_x, &sh_xc, (size_t)R * D * 4) || !mm_room((void **)&sh_g, &sh_gc, (size_t)R * I * 4) ||
         !mm_room((void **)&sh_u, &sh_uc, (size_t)R * I * 4) || !mm_room((void **)&sh_y, &sh_yc, (size_t)R * D * 4)) return 0;
     if (piped) {
@@ -2289,10 +2468,10 @@ extern "C" int k3cu_shared(float *sd, const float *x, int S, int D, int I, const
                     return checked(cudaMemcpyAsync(xb[c & 1], x + (size_t)c * R * D, (size_t)rows(c) * D * 4, cudaMemcpyHostToDevice, cs), "shared rows"); },
                 [&](int c, int b, cudaStream_t ks) {
                     const int r = rows(c); const size_t nn = (size_t)r * I;
-                    k3_dense_launch(4, sh_w[0], sh_s[0], xb[b], r, D, I, ggs, sh_g, ks);
-                    k3_dense_launch(4, sh_w[1], sh_s[1], xb[b], r, D, I, ggs, sh_u, ks);
+                    k3_dense_launch(4, wq[0], ws[0], xb[b], r, D, I, ggs, sh_g, ks, resident);
+                    k3_dense_launch(4, wq[1], ws[1], xb[b], r, D, I, ggs, sh_u, ks, resident);
                     k3_situ_rows<<<(unsigned)((nn + 255) / 256), 256, 0, ks>>>(sh_g, sh_u, nn, b1, b2);
-                    k3_dense_launch(4, sh_w[2], sh_s[2], sh_g, r, I, D, dgs, yb[b], ks);
+                    k3_dense_launch(4, wq[2], ws[2], sh_g, r, I, D, dgs, yb[b], ks, resident);
                     return 1; },
                 [&](int c, int b, cudaStream_t cs) {
                     return checked(cudaMemcpyAsync(sd + (size_t)c * R * D, yb[b], (size_t)rows(c) * D * 4, cudaMemcpyDeviceToHost, cs), "shared outputs"); }))
@@ -2304,10 +2483,10 @@ extern "C" int k3cu_shared(float *sd, const float *x, int S, int D, int I, const
         const int r = S - s0 < R ? S - s0 : R;
         const size_t n = (size_t)r * I;
         if (!checked(cudaMemcpyAsync(sh_x, x + (size_t)s0 * D, (size_t)r * D * 4, cudaMemcpyHostToDevice, s_mm), "shared rows")) return 0;
-        k3_dense_launch(4, sh_w[0], sh_s[0], sh_x, r, D, I, ggs, sh_g, s_mm);
-        k3_dense_launch(4, sh_w[1], sh_s[1], sh_x, r, D, I, ggs, sh_u, s_mm);
+        k3_dense_launch(4, wq[0], ws[0], sh_x, r, D, I, ggs, sh_g, s_mm, resident);
+        k3_dense_launch(4, wq[1], ws[1], sh_x, r, D, I, ggs, sh_u, s_mm, resident);
         k3_situ_rows<<<(unsigned)((n + 255) / 256), 256, 0, s_mm>>>(sh_g, sh_u, n, b1, b2);
-        k3_dense_launch(4, sh_w[2], sh_s[2], sh_g, r, I, D, dgs, sh_y, s_mm);
+        k3_dense_launch(4, wq[2], ws[2], sh_g, r, I, D, dgs, sh_y, s_mm, resident);
         // the kernels done before the outputs' copy is queued: queued behind them, it would hold up the
         // copies the engine's other threads queue meanwhile (the routed experts', beside these)
         if (!checked(cudaGetLastError(), "shared kernels") || !checked(cudaStreamSynchronize(s_mm), "shared") ||
@@ -2316,6 +2495,16 @@ extern "C" int k3cu_shared(float *sd, const float *x, int S, int D, int I, const
     if (!checked(cudaStreamSynchronize(s_mm), "shared")) return 0;
     n_sh++; t_sh += now_s() - t0;
     return 1;
+}
+
+extern "C" int k3cu_shared(float *sd,const float *x,int S,int D,int I,const uint8_t *gq,const float *gs,
+                           const uint8_t *uq,const float *us,int ggs,const uint8_t *dq,const float *ds,int dgs,float b1,float b2){
+    return shared_prompt(sd,x,S,D,I,gq,gs,uq,us,ggs,dq,ds,dgs,b1,b2,0);
+}
+extern "C" int k3cu_shared_prompt40(const K3cuShared *j,const float *x,float *sd){
+    if(!j||j->D!=7168||j->I!=6144||j->gs[0]!=j->gs[1]||j->rows<32||j->rows>1048576) return 0;
+    return shared_prompt(sd,x,j->rows,j->D,j->I,(const uint8_t*)j->w[0],j->s[0],(const uint8_t*)j->w[1],
+                         j->s[1],j->gs[0],(const uint8_t*)j->w[2],j->s[2],j->gs[2],j->b1,j->b2,1);
 }
 
 // ---- a prompt step's KDA layer (k3cu_kda): kda_forward's by-step path to the bit ---------------
@@ -3061,6 +3250,8 @@ extern "C" int k3cu_vision(const K3cuVision *v, const uint8_t *rgb, int gh, int 
 extern "C" void k3cu_report(void) {
     if (!ready) return;
     kd_report();
+    if(submitted40) fprintf(stderr,"[K40-CUDA] submitted=%llu direct=%llu bytes=%llu staged=%llu stage_s=%.6f submit_s=%.6f wait_s=%.6f\n",
+        submitted40,direct40,bytes40,staged40,stage_time40,t_copy,t_wait);
     if (n_steps)
         fprintf(stderr, "[K3-CUDA] experts: %llu steps, %llu experts, %llu rows on the GPU; copying their bytes %.1fs, waiting for slots %.1fs%s\n",
                 n_steps, n_experts, n_rows, t_copy, t_wait, failed ? "; the device failed" : "");
@@ -3095,7 +3286,7 @@ extern "C" void k3cu_shutdown(void) {
     if (s_mm) { cudaStreamDestroy(s_mm); s_mm = nullptr; }
     if (s_kda) { cudaStreamDestroy(s_kda); s_kda = nullptr; }
     if (s_vis) { cudaStreamDestroy(s_vis); s_vis = nullptr; }
-    for (int b = 0; b < K3_SLOTS; b++) { cudaStreamDestroy(S[b].s); cudaEventDestroy(S[b].done); }
+    for (auto &s:S) { cudaStreamDestroy(s.s); cudaEventDestroy(s.done); cudaEventDestroy(s.copied); }
     cudaStreamDestroy(s_copy); cudaEventDestroy(e_copied);
     ready = 0;
 }

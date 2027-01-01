@@ -1,4 +1,4 @@
-﻿# Kimi K3.1 Pro r39 • RTX 4090 • Ryzen 9 7950X3D
+﻿# Kimi K3.1 Pro r40 • RTX 4090 • Ryzen 9 7950X3D
 # Меняйте значения в param(). Ключи командной строки действуют на один запуск.
 # START-KIMI-K31-PRO.cmd -ShowSettings выводит итоговые настройки без загрузки модели.
 # Порядок параметров сохранён для запуска из старых скриптов.
@@ -156,7 +156,20 @@ param(
     [ValidateSet(0,1,2)][int]$PromptHeat = 1,
     # При обработке запроса GPU получает крупные задания первым.
     # В режиме 2 CPU также выбирает самые короткие задания.
-    [ValidateRange(0,2)][int]$PromptOrder = 1
+    [ValidateRange(0,2)][int]$PromptOrder = 1,
+
+    # r40. Порог задаётся в токенах одной порции входа, 0 отключает порог.
+    # До порога включительно CPU считает маршрутизируемых экспертов.
+    [ValidateRange(0,65536)][int]$PromptCutoff = 640,
+    # Веса общих экспертов, уже находящиеся на видеокарте.
+    [ValidateSet(0,1)][int]$PromptShared = 1,
+    # Эксперименты. 0 сохраняет обычный путь r39 для длинных входов.
+    [ValidateRange(0,4)][int]$Upload = 0,
+    [ValidateRange(0,12)][int]$UploadRows = 0,
+    [ValidateSet(0,1)][int]$UploadTail = 0,
+    [ValidateRange(0,2)][int]$PromptBias = 0,
+    [ValidateRange(1,16)][int]$PromptWave = 4,
+    [ValidateRange(0,2)][int]$DecodeJobs = 0
 )
 
 # Ограничения для автоматического выбора. Явный -RamGB задаёт лимит вручную.
@@ -244,6 +257,7 @@ $pairEngine = $engineText.Contains('[K37-PAIR]') -and $engineText.Contains('K3_V
 $threeEngine = $engineText.Contains('K36_EFC')
 $scaleEngine = $engineText.Contains('[K38-BANK]') -and $engineText.Contains('K3_SCALE_BIAS')
 $r39Engine = $engineText.Contains('[K39-CACHE]') -and $engineText.Contains('[K39-PROMPT]')
+$r40Engine = $engineText.Contains('[K40-POLICY]') -and $engineText.Contains('[K40-TURN]')
 $fullEngine = $engineText.Contains('K3_TILE_FULL')
 Remove-Variable engineText
 
@@ -257,6 +271,7 @@ $indexerOnGpu = !$CpuExperts -and $dllText.Contains('k3cu_dsa_mask')
 $chainDll = !$CpuExperts -and $dllText.Contains('k3cu_chain_ready') -and $dllText.Contains('k3cu_chain_mla') -and
     $dllText.Contains('k3cu_chain_pick') -and $dllText.Contains('k3cu_chain_kda') -and $dllText.Contains('k3cu_chain_route')
 $scaleCuda = $dllText.Contains('k3cu_moe_scale24')
+$r40Cuda = $dllText.Contains('k3cu_shared_prompt40') -and $dllText.Contains('k3cu_moe_submit40') -and $dllText.Contains('k3cu_trim40')
 $fullCuda = $dllText.Contains('k3cu_moe_tile16')
 Remove-Variable dllText
 if (!$Cpu -and !$CpuExperts -and !$indexerOnGpu -and !$AllowCpuIndexer) {
@@ -456,6 +471,14 @@ $safeBudget = if ($roomForProfile) { $legacyRamGB } else { $fallbackRamGB }
 Select-ProfileSettings RamGB ($fullBudget -or $RamGB -le $safeBudget) $safeBudget
 Select-ProfileSettings Prefetch,PrefetchAdapt $useR39 $legacyPrefetch
 Select-ProfileSettings IoPace,PromptOrder $useR39
+$useR40 = $useR39 -and $r40Engine -and $r40Cuda -and !$Cpu -and !$CpuExperts
+Select-ProfileSettings PromptCutoff,PromptShared,Upload,UploadRows,UploadTail,PromptBias,DecodeJobs $useR40
+Select-ProfileSettings PromptWave $useR40 4
+if (!$useR40 -and ($run.PromptCutoff -or $run.PromptShared -or $run.Upload -or $run.UploadRows -or
+                   $run.UploadTail -or $run.PromptBias -or $run.DecodeJobs -or $explicit.ContainsKey('PromptWave'))) {
+    throw 'r40 requires a matching host, CUDA DLL and compact E/F/C profile'
+}
+if (($run.UploadRows -or $run.UploadTail) -and !$run.PromptOrder) { throw 'UploadRows and UploadTail require PromptOrder 1 or 2' }
 Select-ProfileSettings AdmitSlots,PromptHeat ($useR39 -and $run.CachePolicy -eq 2)
 if (($run.IoPace -or $run.PromptOrder -or $run.AdmitSlots -or $run.PromptHeat) -and (!$compact -or !$r39Engine)) {
     throw 'Use an r39 build and the compact r38 bank for r39 settings'
@@ -544,6 +567,19 @@ $engineOptions += @{
     K3_ADMIT_SLOTS = $(if ($compact -and $r39Engine) { [string]$run.AdmitSlots })
     K3_PROMPT_HEAT = $(if ($compact -and $r39Engine) { [string]$run.PromptHeat })
     K3_PROMPT_ORDER = $(if ($compact -and $r39Engine) { [string]$run.PromptOrder })
+    K3_PROMPT_CUTOFF = $(if ($useR40) { [string]$run.PromptCutoff })
+    K3_PROMPT_SHARED = $(if ($useR40) { [string]$run.PromptShared })
+    K3_UPLOAD = $(if ($useR40) { [string]$run.Upload })
+    K3_UPLOAD_ROWS = $(if ($useR40) { [string]$run.UploadRows })
+    K3_UPLOAD_TAIL = $(if ($useR40) { [string]$run.UploadTail })
+    K3_PROMPT_BIAS = $(if ($useR40) { [string]$run.PromptBias })
+    K3_GPU_CPU_WAVE = $(if ($useR40) { [string]$run.PromptWave })
+    K3_DECODE_JOBS = $(if ($useR40) { [string]$run.DecodeJobs })
+    # Эти параметры предназначены только для тестов.
+    K3_PROMPT_CPU = $null
+    K3_UPLOAD_PIECES = $null
+    K3_UPLOAD_WAKE = $null
+    K3_UPLOAD_ORDER = $null
     K3_CACHE_STATS = [string]$run.CacheStats
     K3_CUDA_DENSE = $(if ($Cpu -or $DenseGB -le 0) { '0' } else { '1' })
     K3_CUDA_DENSE_GB = [string]$DenseGB
@@ -637,6 +673,7 @@ foreach ($key in @('K3_LAYERS', 'K3_TRACE', 'K3_LOGITS', 'K3_X0', 'K3_MMAP', 'K3
 if ($run.VramExtraMB) { Write-Host "Additional VRAM requested for dense weights $($run.VramExtraMB) MiB" }
 if ($compact) { Write-Host "r38 compact tile16, bias cache $($run.ScaleBias), fixed capacity $($run.ScaleFixedCache), host cache, no CUDA pinning" }
 if ($compact -and $r39Engine) { Write-Host "r39 prompt order $($run.PromptOrder), temporary slots $($run.AdmitSlots), prompt heat $($run.PromptHeat), IO pace $($run.IoPace)" }
+if ($useR40) { Write-Host "r40 prompt CPU cutoff $($run.PromptCutoff), resident shared $($run.PromptShared), upload $($run.Upload), decode jobs $($run.DecodeJobs)" }
 if ($full37) { Write-Host "tile16 fast mode $($run.TileFast)" }
 if ($useMask) { Write-Host "Tile16 row mask $TileMask" }
 if ($bank) { Write-Host "Tile kernel $($run.TileKernel), draft curve $($run.DraftCurve), Windows BypassIO request $($run.TileBypass)" }

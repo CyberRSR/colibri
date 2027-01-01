@@ -16,6 +16,8 @@ static int (*p_exact_eval)(int, uint32_t, uint32_t, uint32_t *);
 static int (*p_moe_begin)(const int8_t *, const float *, int, int, int, float, float, size_t, const size_t *, float *, int);
 static int (*p_moe_expert)(const uint8_t *, const int *, int, int, int);
 static int (*p_moe_scale24)(const uint8_t *, const int *, int, int, int, int);
+static int (*p_moe_submit40)(const uint8_t *, const int *, int, int, int, int, int);
+static int (*p_moe_piece40)(const uint8_t *, size_t, size_t, int, int);
 static int (*p_moe_tile16)(const uint8_t *, const int *, int, int, int);
 static int (*p_moe_poll)(int *, int);
 static int (*p_moe_wait)(void);
@@ -33,6 +35,8 @@ static int (*p_chain_pick)(const K33Pick *);
 static int (*p_chain_route)(const K33Route *);
 static int (*p_chain_ready)(void);
 static int (*p_shared_submit)(const K3cuShared *, const float *);
+static int (*p_shared_prompt40)(const K3cuShared *, const float *, float *);
+static size_t (*p_trim40)(void);
 static int (*p_shared_finish)(float *);
 static int (*p_kda)(const K3cuKda *, const float *, float *);   /* optional: an older DLL lacks it */
 static int (*p_mla_layer)(const K3cuMlaLayer *, const float *, float *);   /* optional too */
@@ -82,6 +86,10 @@ int k3cu_init(int device) {
 #define K33_BIND_OPTIONAL(n) do { FARPROC fn=GetProcAddress(h,"k3cu_" #n); if(fn) memcpy(&p_##n,&fn,sizeof fn); } while(0)
     K33_BIND_OPTIONAL(moe_tile16);
     K33_BIND_OPTIONAL(moe_scale24);
+    K33_BIND_OPTIONAL(moe_submit40);
+    K33_BIND_OPTIONAL(moe_piece40);
+    K33_BIND_OPTIONAL(shared_prompt40);
+    K33_BIND_OPTIONAL(trim40);
     K33_BIND_OPTIONAL(chain_ready); K33_BIND_OPTIONAL(chain_kda); K33_BIND_OPTIONAL(chain_mla); K33_BIND_OPTIONAL(chain_pick); K33_BIND_OPTIONAL(chain_route);
 #undef K33_BIND_OPTIONAL
     {
@@ -139,6 +147,12 @@ int k3cu_moe_tile16(const uint8_t *bytes, const int *rows, int r, int pair0, int
 int k3cu_moe_scale24(const uint8_t *bytes, const int *rows, int r, int pair0, int tag, int bits) {
     return module && p_moe_scale24 ? p_moe_scale24(bytes,rows,r,pair0,tag,bits) : 0;
 }
+int k3cu_moe_submit40(const uint8_t *bytes,const int *rows,int r,int pair0,int tag,int bits,int mode) {
+    return module && p_moe_submit40 ? p_moe_submit40(bytes,rows,r,pair0,tag,bits,mode) : 0;
+}
+int k3cu_moe_piece40(const uint8_t *bytes,size_t offset,size_t length,int tag,int bits) {
+    return module && p_moe_piece40 ? p_moe_piece40(bytes,offset,length,tag,bits) : 0;
+}
 int k3cu_moe_poll(int *tags, int cap) { return module ? p_moe_poll(tags, cap) : -1; }
 int k3cu_moe_wait(void) { return module ? p_moe_wait() : -1; }
 int k3cu_moe_end(void) { return module ? p_moe_end() : 0; }
@@ -180,6 +194,10 @@ int k3cu_chain_kda(const K33Kda *j){ return module&&p_chain_kda&&p_chain_kda(j);
 int k3cu_chain_mla(const K33Mla *j){ return module&&p_chain_mla&&p_chain_mla(j); }
 int k3cu_chain_pick(const K33Pick *j){ return module&&p_chain_pick&&p_chain_pick(j); }
 int k3cu_chain_route(const K33Route *j){ return module&&p_chain_route&&p_chain_route(j); }
+size_t k3cu_trim40(void){ return module && p_trim40 ? p_trim40() : 0; }
+int k3cu_shared_prompt40(const K3cuShared *job, const float *x, float *sd) {
+    return module && p_shared_prompt40 && p_shared_prompt40(job,x,sd);
+}
 int k3cu_shared_submit(const K3cuShared *job, const float *x) {
     return module && p_shared_submit && p_shared_submit(job,x);
 }

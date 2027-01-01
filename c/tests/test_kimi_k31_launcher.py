@@ -39,8 +39,12 @@ class LauncherTests(unittest.TestCase):
                         out.write(b" [K38-BANK] K3_SCALE_BIAS")
                         if "TEST_K39" in overrides:
                             out.write(b" [K39-CACHE] [K39-PROMPT]")
+                            if "TEST_K40" in overrides:
+                                out.write(b" [K40-POLICY] [K40-TURN]")
                     with (root/"coli_cuda_k3.dll").open("ab") as out:
                         out.write(b" k3cu_moe_scale24")
+                        if overrides.get("TEST_K40")=="1":
+                            out.write(b" k3cu_shared_prompt40 k3cu_moe_submit40 k3cu_trim40")
                     script=script.replace("e968e1b889b18ad6ecd3d584cf8fd3d07be24d5f4e3f538a5fa619532d25d9b8",
                                           hashlib.sha256(b"scale").hexdigest())
                     script=script.replace("3297360","5").replace("1385637765120","6")
@@ -240,6 +244,19 @@ function python {
                 for flag in ["K3_PREFETCH=0","K3_PROMPT_HEAT=1","K3_IO_PACE=2","K3_ADMIT_SLOTS=32",
                              "K3_PROMPT_ORDER=1","K3_TILE_BYPASS=1","K3_PREFETCH_ADAPT=0"]:
                     self.assertIn(flag,auto)
+
+    def test_r40_compact(self):
+        opts=dict(mirrors=2, TEST_PREVIEW="1", TEST_K37="1", TEST_K38="none", TEST_K39="1", TEST_FREE_GIB="180")
+        flags="-CheckpointDir origin -ShowSettings"
+        manual=self.launch(flags+" -PromptCutoff 0 -Upload 4 -PromptWave 8 -PromptShared 0",TEST_K40="1",**opts)
+        for flag in ["K3_PROMPT_CUTOFF=0","K3_UPLOAD=4","K3_GPU_CPU_WAVE=8","K3_PROMPT_SHARED=0"]:
+            self.assertIn(flag,manual)
+        old=self.launch(flags,TEST_K40="old-dll",**opts)
+        self.assertNotIn("K3_PROMPT_SHARED=1",old)
+        auto=self.launch(flags,TEST_K40="1",**opts)
+        for flag in ["K3_PROMPT_SHARED=1","K3_PROMPT_CUTOFF=640","K3_UPLOAD=0","K3_DECODE_JOBS=0",
+                     "K3_TILE_BYPASS=1","K3_GPU_PIN_GB=0","K3_MIRROR_SPLITS=1.1;1.1;1.0"]:
+            self.assertIn(flag,auto)
 
     def test_r38_auto_and_fallback(self):
         import hashlib

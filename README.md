@@ -15,14 +15,37 @@
 
 ## Kimi K3.1 Pro full, on one RTX 4090
 
-**[Download r39 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r39)**
+**[Download r40 for Windows](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r40)**
+· [r39 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r39)
 · [r38 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r38)
 · [r37 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r37)
 · [r36.1 release](https://github.com/CyberRSR/colibri/releases/tag/kimi-k31-pro-4090-r36.1)
-· [Timed runs and hashes](docs/experiments/kimi-k31-coding-r39/speed.csv)
+· [Timed runs and hashes](docs/experiments/kimi-k31-coding-r40/README.md)
 · [Setup and tuning](docs/kimi_k31_4090.md)
 
 ### Latest Kimi K3.1 speed results
+
+**r40 returned the first token 4.58 seconds sooner** on a 3,537-token C++
+input. In [four consecutive pairs](docs/experiments/kimi-k31-coding-r40/long.csv)
+with 64 output tokens, the complete request took 146.92 s instead of
+151.24 s on average, **2.86% less time**. All four pairs improved.
+
+| Same 7950X3D, 192 GiB DDR5 and RTX 4090 | r39 | r40 | Change |
+|---|---:|---:|---:|
+| 3,537 tokens, prompt processing | 103.53 s | 99.53 s | −3.86% |
+| 3,537 tokens, first token including startup | 117.99 s | 113.41 s | −3.88% |
+| C++ and Python, mean prompt processing | 44.95 s | 41.04 s | −8.70% |
+| C++ and Python, mean first token including startup | 59.36 s | 56.16 s | −5.39% |
+| C++ and Python, mean complete request | 722.35 s | 719.00 s | −0.46% |
+| Generation over 9,704 tokens per version | 1.84227 tok/s | 1.84258 tok/s | +0.017% |
+
+The gain comes from processing the input. [Complete coding answers](docs/experiments/kimi-k31-coding-r40/speed.csv)
+showed essentially unchanged generation speed. All [6,886 FP32 rows](docs/experiments/kimi-k31-coding-r40/quality.csv)
+matched r39 byte for byte. The r38 compact banks, three SSD weights and
+186 GB process budget stay in place. The [report](docs/experiments/kimi-k31-coding-r40/README.md)
+includes the 320-token slowdown during generation and excluded control runs.
+
+### r39 scheduling and expert cache
 
 **r39 returned the first token 19.1 seconds sooner** on a 3,537-token
 C++ input. In [two paired runs](docs/experiments/kimi-k31-coding-r39/long.csv)

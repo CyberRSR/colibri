@@ -275,12 +275,19 @@ static int k33_room(K33Mirror *r,int N,int width){
     int cap=(N+1023)&~1023;
     if(cap<2*r->cap) cap=2*r->cap;
     size_t bytes=(size_t)cap*width*4, old=(size_t)r->cap*width*4;
+    size_t available=k3cu_free_bytes();
     if(k33.mirror_bytes<old||k33.mirror_bytes-old>k33.mirror_limit||
        bytes>k33.mirror_limit-(k33.mirror_bytes-old)||
-       k3cu_free_bytes()<bytes+(512u<<20)) return 0;
+       available<bytes+(512u<<20)){
+        if(!k33.stats.fallback) fprintf(stderr,"[K33] no mirror room rows=%d bytes=%zu free=%zu\n",N,bytes,available);
+        return 0;
+    }
     float *p=coli_cuda_pipe_alloc(g_k3_cuda_dev,bytes);
     if(!p) return 0;
-    if(k3cu_free_bytes()<(512u<<20)){ coli_cuda_pipe_free(g_k3_cuda_dev,p); return 0; }
+    if(k3cu_free_bytes()<(512u<<20)){
+        if(!k33.stats.fallback) fprintf(stderr,"[K33] mirror reserve rows=%d bytes=%zu free=%zu\n",N,bytes,k3cu_free_bytes());
+        coli_cuda_pipe_free(g_k3_cuda_dev,p); return 0;
+    }
     if(r->valid&&!coli_cuda_pipe_copy2d(g_k3_cuda_dev,p,width,r->data,width,width,r->valid)){
         coli_cuda_pipe_free(g_k3_cuda_dev,p); return 0;
     }
@@ -329,7 +336,10 @@ static int k33_mla(Model *m,int i,const float *x,int pos,int C,float *out){
     j->a.C=C; j->a.pos0=pos; j->a.Lc=m->Lc[i]; j->a.Rc=m->Rc[i];
     j->input=x; j->output=out;
     j->keys=N>K?k33_keys(a,i,pos,C,j->hd):NULL;
-    if((N>K&&!j->keys)||!k3cu_chain_mla(j)) goto fallback;
+    if((N>K&&!j->keys)||!k3cu_chain_mla(j)){
+        if(!k33.stats.fallback) fprintf(stderr,"[K33] MLA declined layer=%d pos=%d rows=%d free=%zu\n",i,pos,C,k3cu_free_bytes());
+        goto fallback;
+    }
     double dt=now_s()-t;
     u->lr.valid=N;
     k33.stats.kv_up+=pos-j->from; k33.stats.kv_reuse+=j->from;

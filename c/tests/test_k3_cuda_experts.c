@@ -194,6 +194,12 @@ static int check_experts(int LT, int MI, float b1, float b2, const int *rs, int 
             memset(yt,0xff,(size_t)tot*LT*4);
             k3_wave(m,wave,ne,sl,first,rs,XQ,XS,NULL,G,GQ,GS,yt);
             if(memcmp(yt,Yc,(size_t)tot*LT*4)) return 1;
+            prompt40=1; k34.decode=0; corrected40=0;
+            memset(yt,0xff,(size_t)tot*LT*4);
+            k3_wave(m,wave,ne,sl,first,rs,XQ,XS,NULL,G,GQ,GS,yt);
+            if(corrected40!=(unsigned)tot||memcmp(yt,Yc,(size_t)tot*LT*4)) return 1;
+            printf("K40 CPU corrections: %zu outputs identical\n",(size_t)tot*LT);
+            prompt40=0; k34.decode=1;
             memset(Yg,0xff,(size_t)tot*LT*4);
             if(!k3cu_moe_begin(zq,zs,nrows,LT,MI,b1,b2,eb,off,Yg,tot)) return 1;
             if(k3cu_moe_scale24(slots[0].buf,pos,1,0,0,3)) return 1;
@@ -211,6 +217,52 @@ static int check_experts(int LT, int MI, float b1, float b2, const int *rs, int 
                 count+=k;
             }
             if(!k3cu_moe_end()||count!=ne||memcmp(Yg,Yc,(size_t)tot*LT*4)) return 1;
+            const uint8_t *src=slots[0].buf;
+            if(!k3cu_moe_begin(zq,zs,nrows,LT,MI,b1,b2,eb,off,Yg,tot)||
+               k3cu_moe_piece40(src,0,4097,77,2)||k3cu_moe_piece40(src,0,eb,77,2)||
+               !k3cu_moe_piece40(src,0,4096,77,2)||k3cu_moe_piece40(src,0,8192,77,2)||
+               k3cu_moe_piece40(src,4096,4096,78,2)||k3cu_moe_piece40(src,4096,4096,77,4)||
+               k3cu_moe_submit40(src,pos,1,0,77,2,4)||!k3cu_moe_end()) return 1;
+            for(int mode=1;mode<=4;mode++){
+                /* Drain a cancelled step without polling. Its tags must
+                 * never alias the next generation, even on slot wrap. */
+                if(!k3cu_moe_begin(zq,zs,nrows,LT,MI,b1,b2,eb,off,Yg,tot)) return 1;
+                if(k3cu_moe_submit40(slots[0].buf,pos,1,0,0,3,mode)||
+                   k3cu_moe_submit40(slots[0].buf,pos,1,tot,0,2,mode)||
+                   !k3cu_moe_submit40(slots[0].buf,pos,rs[0],0,1234,2,mode)||
+                   !k3cu_moe_end()) return 1;
+                memset(Yg,0xff,(size_t)tot*LT*4);
+                memset(got,0,sizeof(int)*ne);
+                if(!k3cu_moe_begin(zq,zs,nrows,LT,MI,b1,b2,eb,off,Yg,tot)) return 1;
+                count=0;
+                for(int e=0;e<ne;e++){
+                    if(mode==4&&!(e&1)){
+                        int bits=slots[e].scale_bits;
+                        const uint8_t *p=slots[e].buf;
+                        size_t n=eb/136*(128+bits), cut=n/3&~(size_t)4095;
+                        if(!k3cu_moe_piece40(p,cut,cut,e,bits)||!k3cu_moe_piece40(p,2*cut,n-2*cut,e,bits)||
+                           !k3cu_moe_piece40(p,0,cut,e,bits)||k3cu_moe_submit40(p,pos,1,0,e+1,bits,4)) return 1;
+                    }
+                    if(!k3cu_moe_submit40(slots[e].buf,pos+first[e],rs[e],first[e],e,slots[e].scale_bits,mode)) return 1;
+                    if((e&3)!=3) continue;
+                    int k=k3cu_moe_poll(tags,64);
+                    if(k<0) return 1;
+                    for(int i=0;i<k;i++) if((unsigned)tags[i]>=(unsigned)ne||got[tags[i]]++) return 1;
+                    count+=k;
+                }
+                while(count<ne){
+                    if(k3cu_moe_wait()!=1) return 1;
+                    int k=k3cu_moe_poll(tags,64);
+                    if(k<=0) return 1;
+                    for(int i=0;i<k;i++) if((unsigned)tags[i]>=(unsigned)ne||got[tags[i]]++) return 1;
+                    count+=k;
+                }
+                if(!k3cu_moe_end()||count!=ne||memcmp(Yg,Yc,(size_t)tot*LT*4)){
+                    fprintf(stderr,"K40 mismatch mode=%d rows=%d\n",mode,tot);
+                    return 1;
+                }
+                printf("K40 mode=%d jobs=%d %zu outputs identical\n",mode,ne,(size_t)tot*LT);
+            }
             if(scale_test==1)
                 printf("K38 S=1..8 x 2/4 bits, 18 decode variants, CPU and CUDA prompt vs native: %zu outputs identical\n",(size_t)tot*LT);
             else printf("K38 S=9..1100, CPU and CUDA prompt vs native: %zu outputs identical\n",(size_t)tot*LT);
@@ -456,6 +508,25 @@ static int check_shared_decode(void){
         if(!k3cu_shared_finish(out)||k3cu_shared_finish(out)||memcmp(out,ref,bytes)) ok=0;
         if(!ok) fprintf(stderr,"shared decode failed at %d rows\n",j.rows);
         free(ref);
+    }
+    if(ok){
+        j.rows=31;
+        if(k3cu_shared_prompt40(&j,x,out)) return 1;
+        free(x); free(out);
+        const int rows[]={33,1025};
+        for(int i=0;i<2;i++){
+            j.rows=rows[i];
+            size_t count=(size_t)j.rows*D;
+            x=falloc(count); out=falloc(count);
+            for(size_t p=0;p<count;p++) x[p]=rndf();
+            float *ref=k3_shared(m,&o,x,j.rows);
+            if(i&&(!k3cu_host_register(x,count*4)||!k3cu_host_register(out,count*4))) return 1;
+            if(!k3cu_shared_prompt40(&j,x,out)||memcmp(ref,out,count*4)) return 1;
+            if(i){ k3cu_host_unregister(x); k3cu_host_unregister(out); }
+            printf("resident shared prompt %d rows, %zu outputs identical\n",j.rows,count);
+            free(ref);
+            if(!i){ free(x); free(out); }
+        }
     }
     for(int k=0;k<3;k++){
         if(t[k]) coli_cuda_tensor_free(t[k]);
